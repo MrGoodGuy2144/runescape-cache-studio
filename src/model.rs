@@ -339,15 +339,20 @@ impl Material {
             }
         }
         let skip = [(13, 4), (14, 4), (15, 4), (18, 4), (16, 4), (12, 4), (11, 12), (19, 20), (6, 4), (17, 4), (8, 2), (9, 2)];
+        // How much the vertex colours count. Mostly given to say that they do not.
+        let mut tint = 1.0;
         for (b, n) in skip {
             if on(b) {
-                r.take(n)?;
+                let d = r.take(n)?;
+                if b == 14 {
+                    tint = f32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+                }
             }
         }
         r.take(3)?;
         let alpha = r.u8()?;
         let cutoff = if alpha == 1 { r.u8()? } else { 128 };
-        Ok(Self { texture, tinted: on(14), alpha, cutoff })
+        Ok(Self { texture, tinted: tint >= 0.5, alpha, cutoff })
     }
     fn parse_old(r: &mut Reader, id: u32) -> Result<Self> {
         r.take(3)?;
@@ -399,6 +404,17 @@ impl Material {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tint_of_materials() {
+        let of = |flags: u32, tint: &[u8]| {
+            let d = [&[1u8][..], &flags.to_be_bytes(), &[1, 0, 0, 0, 7], tint, &[9, 1, 0, 0, 255, 255, 1]].concat();
+            let m = Material::parse(&d, 5).unwrap();
+            (m.texture, m.tinted)
+        };
+        assert_eq!(of(1 << 5, &[]), (Some(7), true));
+        assert_eq!(of(1 << 5 | 1 << 14, &0f32.to_be_bytes()), (Some(7), false));
+        assert_eq!(of(1 << 5 | 1 << 14, &1f32.to_be_bytes()), (Some(7), true));
+    }
     #[test]
     fn numbers() {
         assert_eq!((half(0x3c00), half(0xc000), half(0)), (1.0, -2.0, 0.0));

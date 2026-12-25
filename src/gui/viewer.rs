@@ -88,6 +88,8 @@ impl Act {
 
 #[derive(Default)]
 pub struct Viewer {
+    /// Height the controls took the last time.
+    below: f32,
     pub act: Option<Act>,
     pub shown: Option<Shown>,
     base: Option<Shown>,
@@ -140,6 +142,24 @@ impl Viewer {
             v.load(ctx, c, a);
         }
         v
+    }
+    /// Another model for the same bones: the movement goes on, or changes with what is held.
+    pub fn change(&mut self, ctx: &egui::Context, c: &Arc<Cache>, s: Shown, own: Named, play: bool) {
+        let first = self.shown.is_none();
+        self.shown = Some(s);
+        if self.own != own {
+            let was = self.own.iter().find(|x| Some(x.1) == self.wanted).map(|x| x.0.clone());
+            self.own = own;
+            if first {
+                (self.playing, self.speed) = (play, 1.0);
+            }
+            if first || was.is_some() {
+                let to = self.own.iter().find(|x| Some(&x.0) == was.as_ref()).or(self.own.first()).map(|x| x.1);
+                if let Some(a) = to.filter(|a| Some(*a) != self.wanted) {
+                    self.load(ctx, c, a);
+                }
+            }
+        }
     }
     pub fn busy(&self) -> bool {
         self.look_task.is_some() || self.anim_task.is_some() || self.fit_task.is_some() || self.users_task.is_some() || self.act.as_ref().is_some_and(|a| a.task.is_some())
@@ -247,6 +267,10 @@ impl Viewer {
         self.own.iter().chain(self.users.iter().flatten()).cloned().collect()
     }
 
+    /// Height for the view so that everything below it still fits.
+    pub fn room(&self, all: f32) -> f32 {
+        (all - 10.0 - self.below.max(102.0)).max(160.0)
+    }
     /// The view and its controls. Returns what should be saved.
     pub fn ui(&mut self, ui: &mut egui::Ui, c: &Arc<Cache>, page: Page, id: u32, view: &mut View, height: f32, stage: &mut Stage, settings: &mut Settings) -> Option<Save> {
         let s = self.shown.clone()?;
@@ -259,6 +283,7 @@ impl Viewer {
         }
         view.ui(ui, &s, height, pose.as_deref().map(|a| (a, self.time)), self.playing && pose.is_some(), stage);
         let mut save = None;
+        let top = ui.cursor().top();
         ui.horizontal_wrapped(|ui| {
             if !self.looks.is_empty() {
                 let mut to = self.look;
@@ -330,8 +355,9 @@ impl Viewer {
             ui.checkbox(&mut view.cam.wire, "Wireframe");
             ui.checkbox(&mut view.spin, "Turn");
             stage.ui(ui, settings);
-            ui.label(RichText::new(format!("{} triangles", self.act.as_ref().map_or(s.scene.model.triangles(), |a| a.show.triangles(self.time)))).weak());
+            ui.add(egui::Label::new(RichText::new(format!("{} triangles", self.act.as_ref().map_or(s.scene.model.triangles(), |a| a.show.triangles(self.time)))).weak()).extend());
         });
+        self.below = ui.cursor().top() - top;
         save
     }
 
@@ -415,7 +441,9 @@ impl Viewer {
             Save::Glb(moving) => {
                 let look = (self.look > 0).then(|| self.looks[self.look - 1].1.clone());
                 let (c, anim, name) = (c.clone(), anim.filter(|_| moving), self.anim_name.clone());
-                ("glb", Box::new(move || export::glb_moving(&c.scene(model(&c, page, id, look.as_deref())?, 2048), anim.as_deref().map(|a| (a, name.as_str())))))
+                // A dressed character exists only here.
+                let own = (page == Page::Dress).then(|| s.scene.model.clone());
+                ("glb", Box::new(move || export::glb_moving(&c.scene(own.map_or_else(|| model(&c, page, id, look.as_deref()), Ok)?, 2048), anim.as_deref().map(|a| (a, name.as_str())))))
             }
             Save::Stl => ("stl", Box::new(move || export::stl(&s.scene.model, pose(&s).as_deref()))),
             Save::Png => (

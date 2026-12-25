@@ -29,11 +29,11 @@ fn main() -> anyhow::Result<()> {
         let b = if a[1] == "sky" {
             let Some(x) = s.get(first + k) else { break };
             println!("{k} {} {}", x.name, x.model);
-            Backdrop { sky: Some(Sky::dome(&c, x.model, 512)?.into()), floor: grass.filter(|_| k % 2 == 1).map(|g| Floor::ground(&c, g)).transpose()?.map(Into::into) }
+            Backdrop { sky: Some(Sky::dome(&c, x.model, 512)?.into()), floor: grass.filter(|_| k % 2 == 1).map(|g| Floor::ground(&c, g)).transpose()?.map(Into::into), grid: false }
         } else {
             let Some(x) = g.get(first + k) else { break };
             println!("{k} {x:?}");
-            Backdrop { sky: None, floor: Some(Floor::ground(&c, x)?.into()) }
+            Backdrop { sky: None, floor: Some(Floor::ground(&c, x)?.into()), grid: false }
         };
         let cam = Camera { zoom: 0.8, pitch: if a[1] == "sky" { 0.1 } else { 0.35 }, ..Default::default() };
         let mut i = man.render(w - 4, h - 4, &cam, 1);

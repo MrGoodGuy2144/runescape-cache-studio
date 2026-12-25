@@ -36,6 +36,8 @@ pub struct Data {
     act: Option<Act>,
     pub images: Vec<Img>,
     pub files: Vec<(u32, Vec<u8>)>,
+    /// Can be put on.
+    pub looks_worn: bool,
 }
 pub struct Detail {
     pub page: Page,
@@ -159,6 +161,7 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
         lines: vec![],
         json: String::new(),
         scene: None,
+        looks_worn: false,
         camera: camera_for(c, page, id),
         looks: vec![],
         own: vec![],
@@ -226,6 +229,7 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
                         Arc::new(s)
                     }));
                     d.looks = c.looks(kind, id);
+                    d.looks_worn = raw.contains_key("equip_slot") && d.looks.iter().any(|l| l.0.starts_with("Worn"));
                     d.own = c.own_animations(kind, id);
                 }
                 Kind::Quest | Kind::Achievement => {
@@ -342,7 +346,7 @@ impl Detail {
             id,
             task: Some(task),
             data: None,
-            view: View { cam: Camera::default(), start: Camera::default(), shown: None, spin: false, cost: 0.0 },
+            view: View::new(),
             viewer: Viewer::default(),
             cache,
             play,
@@ -373,6 +377,9 @@ impl Detail {
 }
 
 impl View {
+    pub fn new() -> Self {
+        View { cam: Camera::default(), start: Camera::default(), shown: None, spin: false, cost: 0.0 }
+    }
     pub fn ui(&mut self, ui: &mut egui::Ui, s: &Shown, height: f32, anim: Option<(&dyn Motion, f32)>, playing: bool, stage: &Stage) {
         let scene = &*s.scene;
         let size = vec2(ui.available_width(), height);

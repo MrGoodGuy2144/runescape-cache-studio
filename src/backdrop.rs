@@ -102,7 +102,6 @@ pub fn skies(c: &Cache) -> Result<Vec<SkyBox>> {
 }
 
 pub enum Floor {
-    Grid([u8; 3]),
     Plain([u8; 3]),
     /// Smaller and smaller versions with their final colours, and the size of one repeat.
     Texture(Vec<Tile>, f32),
@@ -269,10 +268,12 @@ fn clip(t: &[Vertex; 3], near: f32) -> Vec<Vertex> {
 pub struct Backdrop {
     pub floor: Option<Arc<Floor>>,
     pub sky: Option<Arc<Sky>>,
+    /// Lines around the tiles, on the floor or without one.
+    pub grid: bool,
 }
 impl Backdrop {
     pub fn is_empty(&self) -> bool {
-        self.floor.is_none() && self.sky.is_none()
+        self.floor.is_none() && self.sky.is_none() && !self.grid
     }
     /// Paints floor and sky wherever the picture of the model lets them through.
     pub fn paint(&self, img: &mut Img, s: &Scene, cam: &Camera) {
@@ -299,6 +300,8 @@ impl Backdrop {
         let up = eye[1] - s.floor;
         // Under a sky the ground goes on to the horizon, otherwise it is a round patch.
         let (solid, end) = if self.sky.is_some() { (TILE * 25.0 + s.radius * 8.0, TILE * 90.0 + s.radius * 30.0) } else { (s.radius * 1.6 + TILE, s.radius * 3.2 + TILE * 2.5) };
+        // Lines that can be seen on this floor; one colour for all of it, so that they stay calm.
+        let (line, strong) = self.floor.as_ref().map_or((128.0, 0.7), |f| if f.brightness() > 95.0 { (10.0, 0.6) } else { (235.0, 0.5) });
         let wide = img.w;
         let half = block as f32 / 2.0;
         let under = |x: usize, y: usize| -> [f32; 4] {
@@ -310,7 +313,7 @@ impl Backdrop {
                     })
                 };
                 let mut under = None;
-                if let (Some(f), true) = (&self.floor, d[1] < -1e-6 && up > 0.0) {
+                if (self.floor.is_some() || self.grid) && d[1] < -1e-6 && up > 0.0 {
                     let t = up / -d[1];
                     let at = [eye[0] + d[0] * t, eye[2] + d[2] * t];
                     let far = (at[0] - s.centre[0]).hypot(at[1] - s.centre[2]);
@@ -319,7 +322,12 @@ impl Backdrop {
                         // World units one pixel covers, along the slope of the ground.
                         let len = dot(d, d).sqrt();
                         let step = t / scale * block as f32 * (len / -d[1]).sqrt();
-                        let (c, a) = f.at(at, step);
+                        let (mut c, mut a) = self.floor.as_ref().map_or(([line; 3], 0.0), |f| (f.at(at, step), 1.0));
+                        if self.grid {
+                            let k = strong * lines(at, step);
+                            c = c.map(|c| c + (line - c) * k);
+                            a += (1.0 - a) * k;
+                        }
                         let a = a * fade * fade * (3.0 - 2.0 * fade);
                         // The sky is only looked up where it shows through.
                         let u = if a > 0.999 { [0.0; 4] } else { sky() };
@@ -357,29 +365,39 @@ impl Backdrop {
     }
 }
 impl Floor {
-    /// Colour and cover at a place on the ground.
-    fn at(&self, p: [f32; 2], step: f32) -> ([f32; 3], f32) {
-        // The model stands in the middle of a tile.
-        let q = p.map(|v| v / TILE + 0.5);
+    /// Average brightness, 0 to 255.
+    fn brightness(&self) -> f32 {
+        let c = match self {
+            Floor::Plain(c) => c.map(|c| c as f32),
+            // The smallest version is one or a few pixels.
+            Floor::Texture(map, _) => map.last().and_then(|t| t.px.first()).copied().unwrap_or_default(),
+        };
+        c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11
+    }
+    /// Colour at a place on the ground.
+    fn at(&self, p: [f32; 2], step: f32) -> [f32; 3] {
         match self {
-            Floor::Plain(c) => (c.map(|c| c as f32), 1.0),
-            Floor::Grid(c) => {
-                let line = q.map(|v| (v - v.round()).abs() * TILE / step);
-                (c.map(|c| c as f32), 0.7 * (1.2 - line[0].min(line[1])).clamp(0.0, 1.0) * (TILE / step / 6.0).min(1.0))
-            }
+            Floor::Plain(c) => c.map(|c| c as f32),
             Floor::Texture(map, size) => {
                 let level = (step / size * map[0].w as f32).max(1.0).log2().min((map.len() - 1) as f32);
                 let (a, k) = (level as usize, level.fract());
                 let (u, v) = (p[0] / size, p[1] / size);
                 let x = map[a].at(u, v);
                 if k < 0.02 || a + 1 >= map.len() {
-                    return (x, 1.0);
+                    return x;
                 }
                 let y = map[a + 1].at(u, v);
-                (std::array::from_fn(|i| x[i] * (1.0 - k) + y[i] * k), 1.0)
+                std::array::from_fn(|i| x[i] * (1.0 - k) + y[i] * k)
             }
         }
     }
+}
+
+/// How much of a pixel the edge of a tile covers. Fades out where tiles get too small to see.
+fn lines(p: [f32; 2], step: f32) -> f32 {
+    // The model stands in the middle of a tile.
+    let line = p.map(|v| v / TILE + 0.5).map(|v| (v - v.round()).abs() * TILE / step);
+    (1.2 - line[0].min(line[1])).clamp(0.0, 1.0) * (TILE / step / 6.0).min(1.0)
 }
 
 #[cfg(test)]
@@ -392,7 +410,7 @@ mod tests {
     #[test]
     fn floor_and_sky() {
         let s = scene();
-        let b = Backdrop { floor: Some(Arc::new(Floor::Plain([200, 0, 0]))), sky: Some(Arc::new(Sky::Plain([0, 0, 200]))) };
+        let b = Backdrop { floor: Some(Arc::new(Floor::Plain([200, 0, 0]))), sky: Some(Arc::new(Sky::Plain([0, 0, 200]))), grid: false };
         let cam = Camera { yaw: 0.3, pitch: 0.1, ..Default::default() };
         let mut i = Img::new(60, 60);
         b.paint(&mut i, &s, &cam);
@@ -413,10 +431,20 @@ mod tests {
         // The foot of the model must be drawn where the floor says it is.
         let s = scene();
         let cam = Camera { yaw: 0.7, pitch: 0.5, roll: 0.2, pan: [0.1, -0.05], ..Default::default() };
-        let b = Backdrop { floor: Some(Arc::new(Floor::Grid([255; 3]))), sky: None };
-        let mut i = Img::new(400, 400);
-        b.paint(&mut i, &s, &Camera { zoom: 0.1, ..cam });
-        assert!(i.px.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        let draw = |floor: Option<Floor>, grid| {
+            let mut i = Img::new(400, 400);
+            Backdrop { floor: floor.map(Arc::new), sky: None, grid }.paint(&mut i, &s, &Camera { zoom: 0.1, ..cam });
+            i
+        };
+        let near = |i: &Img, c: u8| i.px.as_chunks::<4>().0.iter().filter(|p| p[3] == 255 && p[0].abs_diff(c) < 3).count();
+        let alone = draw(None, true);
+        assert!(alone.px.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        // On a floor most of it stays as it was, with dark lines on light and light lines on dark.
+        for (c, darker) in [(220, true), (30, false)] {
+            let (bare, both) = (draw(Some(Floor::Plain([c; 3])), false), draw(Some(Floor::Plain([c; 3])), true));
+            assert!(near(&both, c) * 2 > near(&bare, c) && near(&both, c) < near(&bare, c));
+            assert!(both.px.as_chunks::<4>().0.iter().any(|p| p[3] == 255 && if darker { p[0] < c - 60 } else { p[0] > c + 60 }));
+        }
     }
     #[test]
     fn cube_faces_meet() {

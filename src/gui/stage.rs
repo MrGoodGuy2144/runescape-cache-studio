@@ -17,6 +17,7 @@ const GRASS: u32 = 11191;
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum FloorKind {
     None,
+    /// Only in settings of versions before 1.7, see `Around::renew`.
     Grid,
     Plain,
     /// Material number of a ground.
@@ -36,10 +37,20 @@ pub struct Around {
     pub floor_colour: [u8; 3],
     pub sky: SkyKind,
     pub sky_colour: [u8; 3],
+    /// Lines around the tiles, together with any floor.
+    pub grid: bool,
+}
+impl Around {
+    /// The lines used to be a kind of floor.
+    pub fn renew(&mut self) {
+        if self.floor == FloorKind::Grid {
+            (self.floor, self.grid) = (FloorKind::None, true);
+        }
+    }
 }
 impl Default for Around {
     fn default() -> Self {
-        Self { floor: FloorKind::None, floor_colour: [96, 112, 72], sky: SkyKind::None, sky_colour: [126, 170, 210] }
+        Self { floor: FloorKind::None, floor_colour: [96, 112, 72], sky: SkyKind::None, sky_colour: [126, 170, 210], grid: false }
     }
 }
 
@@ -104,8 +115,7 @@ impl Stage {
         if old.is_none_or(|o| (o.floor, o.floor_colour) != (want.floor, want.floor_colour)) {
             self.floor_task = None;
             match want.floor {
-                FloorKind::None => self.set(|b| b.floor = None),
-                FloorKind::Grid => self.set(|b| b.floor = Some(Arc::new(Floor::Grid([128; 3])))),
+                FloorKind::None | FloorKind::Grid => self.set(|b| b.floor = None),
                 FloorKind::Plain => self.set(|b| b.floor = Some(Arc::new(Floor::Plain(want.floor_colour)))),
                 FloorKind::Ground(m) => match grounds.iter().find(|g| g.material == m).cloned() {
                     Some(g) => {
@@ -127,6 +137,9 @@ impl Stage {
                 }
             }
         }
+        if want.grid != self.backdrop.grid {
+            self.set(|b| b.grid = want.grid);
+        }
         self.wanted = Some(*want);
     }
 
@@ -136,13 +149,13 @@ impl Stage {
         let (grounds, skies) = self.lists.as_ref().map_or((&[][..], &[][..]), |l| (&l.0[..], &l.1[..]));
         let grass = grounds.iter().find(|g| g.material == GRASS).or_else(|| grounds.iter().find(|g| g.name.to_lowercase().contains("grass")));
 
+        ui.checkbox(&mut a.grid, "Grid").on_hover_text("Lines on the floor, one square is one game tile");
         let title = match a.floor {
-            FloorKind::None => "Floor".into(),
-            FloorKind::Grid => "Floor: tiles".into(),
+            FloorKind::None | FloorKind::Grid => "Floor".into(),
             FloorKind::Plain => "Floor: colour".into(),
             FloorKind::Ground(m) => format!("Floor: {}", grounds.iter().find(|g| g.material == m).map_or("ground", |g| &g.name)),
         };
-        let mut fixed = vec![("None", FloorKind::None), ("Lines, one square is one tile", FloorKind::Grid), ("Plain colour", FloorKind::Plain)];
+        let mut fixed = vec![("None", FloorKind::None), ("Plain colour", FloorKind::Plain)];
         fixed.extend(grass.map(|g| ("Grass, as in the game", FloorKind::Ground(g.material))));
         let rows: Vec<_> = grounds.iter().map(|g| (g.name.as_str(), g.material, Some(g.colour))).collect();
         menu(ui, &title, a.floor != FloorKind::None, &mut self.find, &fixed, &rows, "grounds of the game", &mut a.floor, FloorKind::Ground, GROUNDS, fav);

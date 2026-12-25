@@ -6,6 +6,7 @@ use crate::cache::{Cache, Kind, Row, groups};
 use crate::core::{guess_ext, index_name};
 use crate::export::{self, Sound, What};
 use crate::history::{self, Change};
+use crate::search::Query;
 use crate::source::*;
 use eframe::egui::{self, Color32, RichText, Sense, vec2};
 use std::path::PathBuf;
@@ -32,15 +33,15 @@ fn card<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let fill = ui.visuals().faint_bg_color;
     egui::Frame::new().fill(fill).corner_radius(10).inner_margin(14.0).show(ui, f).inner
 }
-fn title(ui: &mut egui::Ui, t: &str) {
+pub(super) fn title(ui: &mut egui::Ui, t: &str) {
     ui.label(RichText::new(t).size(16.0).strong());
 }
 
-fn label_of(page: Page, row: &Row) -> String {
+pub(super) fn label_of(page: Page, row: &Row) -> String {
     if row.title() == "(no name)" { format!("{} {}", page.single(), row.id) } else { row.title().to_string() }
 }
 /// A star that can be clicked. Empty ones are only shown when asked.
-fn star(ui: &mut egui::Ui, at: egui::Pos2, id: egui::Id, on: bool, show: bool) -> bool {
+pub(super) fn star(ui: &mut egui::Ui, at: egui::Pos2, id: egui::Id, on: bool, show: bool) -> bool {
     let r = ui.interact(egui::Rect::from_center_size(at, vec2(26.0, 26.0)), id.with("star"), Sense::click());
     if on || show || r.hovered() {
         let c = if on || r.hovered() { ACCENT } else { ui.visuals().weak_text_color() };
@@ -72,11 +73,13 @@ impl App {
         match self.page {
             Page::Compare => self.compare(ui, cache),
             Page::Export => self.export_page(ui, cache),
+            Page::Search => self.search_page(ui, cache),
+            Page::Dress => self.dress_page(ui, cache),
             _ => self.browse(ui, cache),
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn header(&mut self, ui: &mut egui::Ui) {
         if ui.add_enabled(!self.back.is_empty(), egui::Button::new("⬅")).on_hover_text("Back (Alt+Left)").clicked() {
             self.step(true);
         }
@@ -88,22 +91,25 @@ impl App {
 
     // ----------------------------------------------------------------- lists
 
+    /// Start loading a list; false when that has been done already.
+    pub(super) fn load(&mut self, page: Page, cache: &Arc<Cache>) -> bool {
+        let l = self.lists.entry(page).or_default();
+        if l.rows.is_some() || l.task.is_some() {
+            return false;
+        }
+        let cache = cache.clone();
+        l.task = Some(Task::new(&self.ctx, move || {
+            let rows = page.rows(&cache)?;
+            let g = groups(&rows);
+            Ok((rows, g))
+        }));
+        true
+    }
+
     fn browse(&mut self, ui: &mut egui::Ui, cache: Arc<Cache>) {
         let page = self.page;
         let ctx = ui.ctx().clone();
-        let l = self.lists.entry(page).or_default();
-        if l.rows.is_none() && l.task.is_none() {
-            l.task = Some(Task::new(&ctx, move || {
-                let rows = match page {
-                    Page::Data(k) => cache.list(k)?.to_vec(),
-                    Page::Transmogs => crate::transmog::rows(&cache)?,
-                    Page::Music => cache.tracks()?,
-                    p => cache.index_rows(p.index())?,
-                };
-                let g = groups(&rows);
-                Ok((rows, g))
-            }));
-        }
+        self.load(page, &cache);
         // The large view hides the list. Things without a 3D model still show it.
         let has_view = |d: &Detail| d.data.as_ref().is_none_or(|x| matches!(x, Ok(Data { scene: Some(Ok(_)), .. })));
         if self.large && self.detail.as_ref().is_some_and(has_view) {
@@ -163,13 +169,13 @@ impl App {
         };
         let want = (l.find.trim().to_lowercase(), l.hide_missing, l.picked.clone(), l.only_favorites.then(|| self.settings.favorites.ids(&page.key())));
         if l.applied.as_ref() != Some(&want) {
-            let words: Vec<&str> = want.0.split_whitespace().collect();
+            let q = Query::new(&want.0);
             let number = want.0.parse::<u32>().ok();
             let hit = |r: &Row| {
                 (!want.1 || r.note != "not downloaded")
                     && want.3.as_ref().is_none_or(|f| f.binary_search(&r.id).is_ok())
                     && want.2.iter().all(|(g, n)| r.tags.iter().any(|t| t.group == *g && t.name == *n))
-                    && (number == Some(r.id) || words.iter().all(|w| r.find.contains(w)))
+                    && q.fits(r)
             };
             l.shown = rows.iter().enumerate().filter(|(_, r)| hit(r)).map(|(i, _)| i as u32).collect();
             // An exact number or name comes first.
@@ -274,7 +280,7 @@ impl App {
         }
     }
 
-    fn thumb(&mut self, ui: &egui::Ui, page: Page, id: u32, r: egui::Rect) {
+    pub(super) fn thumb(&mut self, ui: &egui::Ui, page: Page, id: u32, r: egui::Rect) {
         match self.thumbs.as_mut().and_then(|t| t.get(page, id)) {
             Some(Some(t)) => {
                 let s = t.resolution_vec2();
@@ -503,6 +509,9 @@ impl App {
                     self.save_file(name("png"), move || i.png());
                 }
             }
+            if page == Page::Data(Kind::Item) && data.looks_worn && ui.button("Put on").on_hover_text("Show it on a character in the model viewer").clicked() {
+                self.try_on(id);
+            }
             if !data.json.is_empty() && ui.button("Copy JSON").clicked() {
                 ui.ctx().copy_text(data.json.clone());
                 self.say("Copied", false);
@@ -517,7 +526,7 @@ impl App {
         ui.add_space(4.0);
         match &data.scene {
             Some(Ok(_)) => {
-                let h = if self.large { (ui.available_height() - 112.0).max(160.0) } else { (ui.available_height() * 0.5).clamp(160.0, 900.0) };
+                let h = if self.large { d.viewer.room(ui.available_height()) } else { (ui.available_height() * 0.5).clamp(160.0, 900.0) };
                 if let Some(what) = d.viewer.ui(ui, &cache, page, id, &mut d.view, h, &mut self.stage, &mut self.settings) {
                     let c = ui.visuals().extreme_bg_color;
                     if let Some((ext, make)) = d.viewer.save(&cache, page, id, &d.view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), what) {
@@ -802,6 +811,37 @@ impl App {
         out
     }
 
+    /// A thing on a page that mixes kinds, with its star. True when it was clicked.
+    pub(super) fn tile(&mut self, ui: &mut egui::Ui, page: Option<Page>, kind: &str, id: u32, name: &str, below: &str) -> bool {
+        let (r, resp) = ui.allocate_exact_size(vec2(260.0, 48.0), Sense::click());
+        if !ui.is_rect_visible(r) {
+            return false;
+        }
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        let v = ui.visuals().clone();
+        ui.painter().rect_filled(r, 8.0, if resp.hovered() { v.widgets.hovered.weak_bg_fill } else { v.faint_bg_color });
+        let mut x = r.left() + 12.0;
+        if let Some(p) = page.filter(|p| p.has_thumbs()) {
+            self.thumb(ui, p, id, egui::Rect::from_center_size(egui::pos2(r.left() + 27.0, r.center().y), vec2(40.0, 40.0)));
+            x += 42.0;
+        }
+        let width = r.right() - 32.0 - x;
+        for (text, size, y, colour) in [(name, 14.0, -8.0, v.text_color()), (below, 11.0, 10.0, v.weak_text_color())] {
+            let mut job = egui::text::LayoutJob::simple_singleline(text.into(), egui::FontId::proportional(size), colour);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(egui::pos2(x, r.center().y + y - g.size().y / 2.0), g, colour);
+        }
+        let on = self.settings.favorites.has(kind, id);
+        if star(ui, egui::pos2(r.right() - 17.0, r.center().y), resp.id, on, resp.hovered()) {
+            self.settings.favorites.toggle(kind, id, name);
+            return false;
+        }
+        let clicked = resp.clicked();
+        resp.on_hover_text(format!("{name}\n{below}"));
+        clicked
+    }
+
     fn favorites_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             self.header(ui);
@@ -816,7 +856,7 @@ impl App {
             ui.label("Nothing here yet. Click the star next to something in a list, above its details, or in the Floor and Sky menus of the 3D view.");
             return;
         }
-        let (mut open, mut remove) = (None, None);
+        let mut open = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (kind, m) in &all.0 {
                 let page = Page::parse(kind);
@@ -834,24 +874,7 @@ impl App {
                 for line in list.chunks(cols) {
                     ui.horizontal(|ui| {
                         for (id, name) in line {
-                            let (r, resp) = ui.allocate_exact_size(vec2(260.0, 48.0), Sense::click());
-                            if !ui.is_rect_visible(r) {
-                                continue;
-                            }
-                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name.as_str()));
-                            let v = ui.visuals().clone();
-                            ui.painter().rect_filled(r, 8.0, if resp.hovered() { v.widgets.hovered.weak_bg_fill } else { v.faint_bg_color });
-                            let mut x = r.left() + 12.0;
-                            if let Some(p) = page.filter(|p| p.has_thumbs()) {
-                                self.thumb(ui, p, **id, egui::Rect::from_center_size(egui::pos2(r.left() + 27.0, r.center().y), vec2(40.0, 40.0)));
-                                x += 42.0;
-                            }
-                            let p = ui.painter_at(egui::Rect::from_min_max(egui::pos2(x, r.top()), egui::pos2(r.right() - 32.0, r.bottom())));
-                            p.text(egui::pos2(x, r.center().y - 8.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), v.text_color());
-                            p.text(egui::pos2(x, r.center().y + 10.0), egui::Align2::LEFT_CENTER, id, egui::FontId::proportional(11.0), v.weak_text_color());
-                            if star(ui, egui::pos2(r.right() - 17.0, r.center().y), resp.id, true, true) {
-                                remove = Some((kind.clone(), **id));
-                            } else if resp.clicked() {
+                            if self.tile(ui, page, kind, **id, name, &id.to_string()) {
                                 open = Some((page, kind.clone(), **id));
                             }
                         }
@@ -860,9 +883,6 @@ impl App {
                 ui.add_space(12.0);
             }
         });
-        if let Some((kind, id)) = remove {
-            self.settings.favorites.toggle(&kind, id, "");
-        }
         match open {
             Some((Some(p), _, id)) => self.go(p, Some(id)),
             Some((None, kind, id)) => {

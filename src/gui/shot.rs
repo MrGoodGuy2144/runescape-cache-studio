@@ -19,13 +19,14 @@ pub struct Shot {
     pub click: Vec<String>,
     /// Ground material and dome model.
     pub around: [Option<u32>; 2],
+    pub grid: bool,
     /// Favorites as kind=number=name.
     pub star: Vec<String>,
 }
 
 pub fn shoot(o: &Shot) -> Result<Img> {
     let ctx = egui::Context::default();
-    let mut around = Around::default();
+    let mut around = Around { grid: o.grid, ..Default::default() };
     if let Some(m) = o.around[0] {
         around.floor = FloorKind::Ground(m);
     }
@@ -89,7 +90,12 @@ pub fn shoot(o: &Shot) -> Result<Img> {
             moved = true;
             app.show(page, id);
             app.large = o.large;
-            if !o.find.is_empty() {
+            if page == Page::Dress {
+                app.dress.next = Some(super::dress::Next::Outfit(o.find.clone()));
+            } else if page == Page::Search {
+                app.search.find = o.find.clone();
+                app.search.inside = o.large;
+            } else if !o.find.is_empty() {
                 // "Group=Category,... text" also sets the filter menus.
                 let l = app.lists.entry(page).or_default();
                 let (set, text) = o.find.split_once(' ').unwrap_or((&o.find, ""));
@@ -229,7 +235,7 @@ mod tests {
         assert!(h.app.cache.is_some());
         // Every entry of the menu can be reached with the mouse.
         let mut seen = std::collections::HashSet::new();
-        for y in (75..730).step_by(14) {
+        for y in (75..786).step_by(14) {
             h.click(60.0, y as f32);
             let p = h.app.page;
             if !seen.insert(p) || !p.is_list() {
@@ -241,7 +247,7 @@ mod tests {
             assert_ne!(h.app.selected(), Some(first), "arrow key on {p:?}");
             assert!(h.app.detail.as_ref().unwrap().data.is_some());
         }
-        assert_eq!(seen.len(), 21, "{seen:?}");
+        assert_eq!(seen.len(), 23, "{seen:?}");
         // Search, open a result, follow history back and forward.
         h.app.go(Page::parse("items").unwrap(), None);
         h.settle();
@@ -350,9 +356,17 @@ mod tests {
         };
         h.app.detail.as_mut().unwrap().viewer.playing = false;
         assert_eq!((picture(&h).0[3], picture(&h).1[3]), (0, 0), "nothing around it");
-        h.app.settings.around = Around { floor: FloorKind::Plain, floor_colour: [200, 10, 10], sky: SkyKind::Plain, sky_colour: [10, 10, 200] };
+        h.app.settings.around = Around { floor: FloorKind::Plain, floor_colour: [200, 10, 10], sky: SkyKind::Plain, sky_colour: [10, 10, 200], grid: false };
         h.settle();
         assert_eq!((picture(&h).0.0, picture(&h).1.0), ([10, 10, 200, 255], [200, 10, 10, 255]));
+        // The grid goes on top of a floor, and works without one.
+        let version = h.app.stage.version;
+        h.app.settings.around.grid = true;
+        h.settle();
+        assert!(h.app.stage.version > version && h.app.stage.backdrop.grid && h.app.stage.backdrop.floor.is_some());
+        h.app.settings.around.floor = FloorKind::None;
+        h.settle();
+        assert!(h.app.stage.backdrop.grid && h.app.stage.backdrop.floor.is_none());
         h.app.settings.around.floor = FloorKind::Ground(11191);
         h.app.settings.around.sky = SkyKind::Dome(99113);
         h.settle();
@@ -369,9 +383,168 @@ mod tests {
         h.settle();
         assert!(h.app.stage.backdrop.is_empty());
         // Settings written by an older version still load.
+        let old: Settings = serde_json::from_str(r#"{"around": {"floor": "Grid"}}"#).unwrap();
+        let app = App::new(&h.ctx, Settings { cache: h.app.settings.cache.clone(), ..old }, false);
+        assert_eq!((app.settings.around.floor, app.settings.around.grid), (FloorKind::None, true));
         let old: Settings = serde_json::from_str(r#"{"light": true}"#).unwrap();
         assert!(old.light && old.around == Around::default());
     }
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn dress_up() {
+        use super::super::dress::Tab;
+        use super::super::viewer::Save;
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        h.app.go(Page::Dress, None);
+        h.settle();
+        let w = h.app.dress.wardrobe.as_ref().unwrap().as_ref().unwrap().clone();
+        for (name, items) in crate::outfit::CLASSIC {
+            let p = w.presets.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(p.items[0].len(), items.len(), "{name}");
+        }
+        assert!(w.presets.len() > 1000 && crate::outfit::GROUPS.iter().all(|g| w.presets.iter().any(|p| p.group == *g)));
+        assert!(w.colours.iter().all(|c| c.len() >= 12) && w.kits.iter().flatten().filter(|k| k.is_empty()).count() == 1, "only women have no beard");
+        // The second outfit of the list, then as a woman, then nothing.
+        let bare = h.app.dress.viewer.shown.as_ref().unwrap().scene.model.triangles();
+        h.click(300.0, 373.0);
+        h.settle();
+        assert_eq!((h.app.dress.last.as_str(), h.app.settings.look.worn.len()), ("Abyssal fighter", 9));
+        assert_ne!(h.app.dress.viewer.shown.as_ref().unwrap().scene.model.triangles(), bare);
+        h.click(502.0, 27.0);
+        h.settle();
+        assert!(h.app.settings.look.woman && h.app.dress.built.as_ref() == Some(&h.app.settings.look));
+        // What is seen can be saved, also as a model.
+        let cache = h.app.cache.clone().unwrap();
+        for what in [Save::Glb(true), Save::Stl, Save::Png] {
+            let d = &h.app.dress;
+            let (_, make) = d.viewer.save(&cache, Page::Dress, 0, d.view.as_ref().unwrap(), [0; 3], h.app.stage.backdrop.clone(), what).unwrap();
+            assert!(make().unwrap().len() > 10_000);
+        }
+        // Kept under a name.
+        h.click(350.0, 249.0);
+        h.frame(vec![Event::Text("My fighter".into())]);
+        h.click(551.0, 249.0);
+        assert_eq!(h.app.settings.outfits.len(), 1);
+        h.click(724.0, 27.0);
+        h.settle();
+        assert!(h.app.settings.look.worn.is_empty());
+        h.click(300.0, 331.0);
+        h.settle();
+        assert_eq!((h.app.dress.last.as_str(), h.app.settings.look.worn.len()), ("My fighter", 9));
+        let text = serde_json::to_string(&h.app.settings).unwrap();
+        assert!(serde_json::from_str::<Settings>(&text).unwrap() == h.app.settings);
+        // A place opens the pieces for it; right-click takes off.
+        h.click(217.0, 78.0);
+        assert_eq!((h.app.dress.tab, h.app.dress.slot), (Tab::Pieces, Some(0)));
+        h.settle();
+        let was = h.app.settings.look.worn[&0];
+        h.click(330.0, 300.0);
+        h.settle();
+        assert_ne!(h.app.settings.look.worn[&0], was);
+        // From the page of an item, over what is worn. A two-handed sword takes the shield's place.
+        h.app.try_on(11694);
+        h.settle();
+        let worn = &h.app.settings.look.worn;
+        assert!(worn[&3] == 11694 && !worn.contains_key(&5) && worn.len() == 8, "{worn:?}");
+        // The body page, clicked all over, and random outfits.
+        h.app.dress.tab = Tab::Body;
+        for (x, y) in (200..570).step_by(34).flat_map(|x| (205..780).step_by(16).map(move |y| (x, y))) {
+            h.click(x as f32, y as f32);
+        }
+        h.key(Key::Escape, Modifiers::NONE);
+        h.settle();
+        for _ in 0..12 {
+            h.click(598.0, 27.0);
+            h.settle();
+            assert!(!h.app.settings.look.worn.is_empty() && h.app.dress.built.as_ref() == Some(&h.app.settings.look), "{}", h.app.dress.last);
+        }
+        // Another cache starts over, with the same clothes.
+        let look = h.app.settings.look.clone();
+        h.app.open_cache();
+        h.settle();
+        h.app.go(Page::Dress, None);
+        h.settle();
+        assert!(h.app.dress.built == Some(look));
+    }
+
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn search_everything() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        let items = Page::parse("items").unwrap();
+        // From another page with the keyboard, typing at once.
+        h.app.go(items, Some(1127));
+        h.settle();
+        h.key(Key::F, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(h.app.page, Page::Search);
+        h.frame(vec![Event::Text("abyssal whip".into())]);
+        h.settle();
+        assert_eq!(h.app.lists.values().filter(|l| l.rows.is_some()).count(), Page::lists().len(), "all lists are loaded");
+        let found = |h: &Hand, p: Page| h.app.search.hits.iter().find(|x| x.0 == p).map_or(0, |x| x.3);
+        assert!(found(&h, items) > 3 && found(&h, Page::Models) > 0);
+        // Enter opens the best one, Back returns to the results.
+        h.key(Key::Enter, Modifiers::NONE);
+        h.settle();
+        assert_eq!((h.app.page, h.app.selected()), (items, Some(4151)));
+        h.key(Key::ArrowLeft, Modifiers::ALT);
+        h.settle();
+        assert_eq!((h.app.page, h.app.search.find.as_str()), (Page::Search, "abyssal whip"));
+        // The first tile, its star, and the link to the whole list.
+        h.click(300.0, 110.0);
+        assert_eq!((h.app.page, h.app.selected()), (items, Some(4151)));
+        h.app.go(Page::Search, None);
+        h.settle();
+        h.click(434.0, 110.0);
+        assert_eq!((h.app.page, h.app.settings.favorites.ids("items")), (Page::Search, vec![4151]));
+        for x in (190..330).step_by(10) {
+            if h.app.page == Page::Search {
+                h.click(x as f32, 66.0);
+            }
+        }
+        h.settle();
+        assert_eq!((h.app.page, h.app.lists[&items].find.as_str()), (items, "abyssal whip"));
+        assert_eq!(h.app.lists[&items].shown.len(), found(&h, items), "both searches agree");
+        // Numbers and media.
+        h.app.go(Page::Search, None);
+        h.app.search.find = "4151".into();
+        h.settle();
+        assert!([items, Page::Models, Page::Sprites].iter().all(|p| found(&h, *p) > 0));
+        h.app.search.find = "harmony".into();
+        h.settle();
+        assert!(found(&h, Page::Music) > 0);
+        // Text that is only in properties.
+        h.app.search.find = "beer (or 2 coins)".into();
+        h.settle();
+        assert_eq!(h.app.search.inside_count(), 0);
+        h.app.search.inside = true;
+        h.settle();
+        assert!(h.app.search.inside_count() > 0);
+        // Nothing is left of an older search, and nothing found is no problem.
+        h.app.search.find = "zzzzqqq".into();
+        h.settle();
+        assert!(h.app.search.hits.is_empty() && h.app.search.inside_count() == 0);
+        // Very common letters stay quick.
+        h.app.search.inside = false;
+        let t = Instant::now();
+        h.app.search.find = "a".into();
+        h.frame(vec![]);
+        println!("everything with an a: {} ms", t.elapsed().as_millis());
+        assert!(t.elapsed().as_millis() < 1500);
+        // Another cache starts over.
+        h.app.open_cache();
+        assert!(h.app.search.hits.is_empty());
+        h.settle();
+        assert!(found(&h, items) > 1000);
+    }
+
     #[test]
     #[ignore = "needs a game cache: set RSCT_CACHE"]
     fn favorites_and_export() {
@@ -583,7 +756,8 @@ mod tests {
         for start in ["achievements=1", "items=4151", "npcs=2745", "objects=409", "quests=1", "quests=100", "effects=100", "enums=1351", "structs=100", "models=5409", "achievements=400"] {
             let (p, id) = start.split_once('=').unwrap();
             let (p, id) = (Page::parse(p).unwrap(), id.parse().unwrap());
-            for y in (120..790).step_by(22) {
+            // Rows are 22 high: this meets them at different heights.
+            for y in (120..790).step_by(15) {
                 h.app.go(p, Some(id));
                 h.settle();
                 h.click(1010.0, y as f32);

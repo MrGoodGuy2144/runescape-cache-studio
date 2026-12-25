@@ -37,6 +37,16 @@ pub enum Command {
         #[arg(long)]
         category: Option<String>,
     },
+    /// Search all game data, music, sounds, models, sprites and textures by name or number
+    Search {
+        text: String,
+        /// Also look at the text of properties, such as descriptions
+        #[arg(long)]
+        inside: bool,
+        /// At most this many of each kind
+        #[arg(long, default_value_t = 20)]
+        most: usize,
+    },
     /// Print one thing as JSON
     Show { kind: String, id: u32 },
     /// Export: all, one of the list kinds, or sprites, textures, models, sounds, music, raw:INDEX
@@ -60,7 +70,7 @@ pub enum Command {
     Compare { old: PathBuf },
     /// Draws the window to a picture without opening it (for tests)
     #[command(hide = true)]
-    Shot { page: String, out: PathBuf, #[arg(default_value = "")] find: String, #[arg(long, default_value_t = 1280)] width: u32, #[arg(long, default_value_t = 800)] height: u32, #[arg(long)] light: bool, #[arg(long)] large: bool, #[arg(long)] click: Vec<String>, #[arg(long)] ground: Option<u32>, #[arg(long)] sky: Option<u32>, #[arg(long)] star: Vec<String> },
+    Shot { page: String, out: PathBuf, #[arg(default_value = "")] find: String, #[arg(long, default_value_t = 1280)] width: u32, #[arg(long, default_value_t = 800)] height: u32, #[arg(long)] light: bool, #[arg(long)] large: bool, #[arg(long)] click: Vec<String>, #[arg(long)] ground: Option<u32>, #[arg(long)] sky: Option<u32>, #[arg(long)] grid: bool, #[arg(long)] star: Vec<String> },
 }
 
 pub fn kind(s: &str) -> Result<Kind> {
@@ -120,6 +130,33 @@ pub fn run(a: Args) -> Result<()> {
             let fits = |r: &&crate::cache::Row| category.as_ref().is_none_or(|c| r.tags.iter().any(|t| t.name.eq_ignore_ascii_case(c)));
             for r in rows.iter().filter(|r| r.find.contains(&find)).filter(fits) {
                 println!("{}\t{}\t{}\t{}", r.id, r.name, r.internal, r.note);
+            }
+        }
+        Command::Search { text, inside, most } => {
+            use rayon::prelude::*;
+            let q = crate::search::Query::new(&text);
+            let pages = crate::gui::Page::lists();
+            let lists: Vec<_> = pages.par_iter().map(|p| p.rows(&c)).collect();
+            for (p, rows) in pages.iter().zip(lists) {
+                match rows {
+                    Ok(rows) => {
+                        let (best, _, all) = q.best(&rows, most);
+                        for r in best.iter().map(|i| &rows[*i as usize]) {
+                            println!("{}\t{}\t{}\t{}\t{}", p.key(), r.id, r.name, r.internal, r.note);
+                        }
+                        if all > best.len() {
+                            eprintln!("{}: {} of {all} shown", p.key(), best.len());
+                        }
+                    }
+                    Err(e) => eprintln!("{}: {e:#}", p.key()),
+                }
+            }
+            for k in Kind::ALL.into_iter().filter(|_| inside) {
+                let (list, all) = crate::search::inside(&c, k, &q, most, &Default::default())?;
+                list.iter().for_each(|x| println!("{}\t{}\t{}\t\t{}", k.key(), x.id, x.title, x.place));
+                if all > list.len() {
+                    eprintln!("inside {}: {} of {all} shown", k.key(), list.len());
+                }
             }
         }
         Command::Show { kind: k, id } => {

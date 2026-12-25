@@ -1,5 +1,7 @@
 //! The window.
 mod detail;
+mod dress;
+mod find;
 mod viewer;
 mod pages;
 pub mod shot;
@@ -32,7 +34,10 @@ fn accent(ui: &egui::Ui) -> Color32 {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Page {
     Home,
+    Search,
     Favorites,
+    /// The model viewer with a character to dress.
+    Dress,
     Data(Kind),
     Transmogs,
     Models,
@@ -49,7 +54,9 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Home => "Overview",
+            Page::Search => "Search everything",
             Page::Favorites => "Favorites",
+            Page::Dress => "Model viewer",
             Page::Data(k) => k.plural(),
             Page::Transmogs => "Transmogrifications",
             Page::Models => "3D models",
@@ -84,7 +91,22 @@ impl Page {
         }
     }
     fn is_list(self) -> bool {
-        !matches!(self, Page::Home | Page::Favorites | Page::Compare | Page::Export | Page::Settings)
+        !matches!(self, Page::Home | Page::Search | Page::Favorites | Page::Dress | Page::Compare | Page::Export | Page::Settings)
+    }
+    /// Every list the search looks through. Raw files have no names.
+    pub(crate) fn lists() -> Vec<Page> {
+        let media = [Page::Transmogs, Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures];
+        Kind::ALL.into_iter().map(Page::Data).chain(media).collect()
+    }
+    /// What the list of this page shows.
+    pub(crate) fn rows(self, c: &Cache) -> Result<Arc<Vec<Row>>> {
+        // Game data is shared with the cache, not copied.
+        Ok(match self {
+            Page::Data(k) => c.list(k)?,
+            Page::Transmogs => Arc::new(crate::transmog::rows(c)?),
+            Page::Music => Arc::new(c.tracks()?),
+            p => Arc::new(c.index_rows(p.index())?),
+        })
     }
     fn is_grid(self) -> bool {
         matches!(self, Page::Models | Page::Sprites | Page::Textures)
@@ -106,7 +128,7 @@ impl Page {
         }
     }
     /// Name in the settings file; `parse` reads it back.
-    fn key(self) -> String {
+    pub(crate) fn key(self) -> String {
         match self {
             Page::Data(k) => k.key().into(),
             Page::Files(i) => format!("files:{i}"),
@@ -115,7 +137,7 @@ impl Page {
     }
     /// Page by the name used on the command line.
     pub fn parse(s: &str) -> Option<Page> {
-        let all = [Page::Home, Page::Favorites, Page::Transmogs, Page::Models, Page::Sprites, Page::Textures, Page::Music, Page::Sounds, Page::Compare, Page::Export, Page::Settings];
+        let all = [Page::Home, Page::Search, Page::Favorites, Page::Dress, Page::Transmogs, Page::Models, Page::Sprites, Page::Textures, Page::Music, Page::Sounds, Page::Compare, Page::Export, Page::Settings];
         let short = |p: &Page| format!("{p:?}").to_lowercase();
         if let Some(i) = s.strip_prefix("files:") {
             return Some(Page::Files(i.parse().ok()?));
@@ -142,6 +164,9 @@ pub struct Settings {
     /// Floor and sky of the 3D view.
     pub around: stage::Around,
     pub favorites: Favorites,
+    /// The character of the model viewer, and outfits with a name.
+    pub look: crate::outfit::Look,
+    pub outfits: Vec<(String, Vec<u32>)>,
 }
 
 /// Starred things: for each kind of page the numbers and their names.
@@ -170,7 +195,7 @@ impl Favorites {
 impl Default for Settings {
     fn default() -> Self {
         let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
-        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default() }
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), look: Default::default(), outfits: vec![] }
     }
 }
 impl Settings {
@@ -187,7 +212,7 @@ impl Settings {
 
 #[derive(Default)]
 struct List {
-    task: Option<Task<Result<(Vec<Row>, Groups)>>>,
+    task: Option<Task<Result<(Arc<Vec<Row>>, Groups)>>>,
     groups: Groups,
     /// Chosen category of each group.
     picked: BTreeMap<&'static str, String>,
@@ -254,6 +279,8 @@ pub struct App {
     report_find: String,
     export: pages::ExportForm,
     stage: stage::Stage,
+    search: find::Search,
+    dress: dress::Dress,
 }
 
 fn style(ctx: &egui::Context, light: bool) {
@@ -303,7 +330,8 @@ fn style(ctx: &egui::Context, light: bool) {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, settings: Settings, persist: bool) -> Self {
+    pub fn new(ctx: &egui::Context, mut settings: Settings, persist: bool) -> Self {
+        settings.around.renew();
         style(ctx, settings.light);
         let mut a = Self {
             ctx: ctx.clone(),
@@ -342,6 +370,8 @@ impl App {
             report_find: String::new(),
             export: Default::default(),
             stage: Default::default(),
+            search: Default::default(),
+            dress: Default::default(),
             settings,
         };
         a.player.set_volume(a.settings.volume);
@@ -357,6 +387,8 @@ impl App {
         self.info_task = None;
         self.count_task = None;
         self.lists.clear();
+        self.search.reset();
+        self.dress = Default::default();
         self.detail = None;
         self.thumbs = None;
         self.report = None;
@@ -399,7 +431,7 @@ impl App {
             l.jump = true;
             // Make sure the target is not hidden by an old search.
             if let Some(Ok(r)) = &l.rows {
-                let visible = r.binary_search_by_key(&id, |r| r.id).is_ok_and(|i| l.shown.contains(&(i as u32)));
+                let visible = l.shown.iter().any(|i| r[*i as usize].id == id);
                 if !visible {
                     l.find.clear();
                     l.hide_missing = false;
@@ -426,6 +458,8 @@ impl App {
             || self.report_task.is_some()
             || self.lists.values().any(|l| l.task.is_some())
             || self.stage.busy()
+            || self.search.busy()
+            || self.dress.busy()
             || self.detail.as_ref().is_some_and(|d| d.busy())
             || self.thumbs.as_ref().is_some_and(|t| t.busy())
     }
@@ -480,7 +514,7 @@ impl App {
             if let Some(r) = take(&mut l.task) {
                 l.rows = Some(r.map(|(rows, groups)| {
                     l.groups = groups;
-                    Arc::new(rows)
+                    rows
                 }));
                 l.applied = None;
             }
@@ -623,13 +657,19 @@ impl App {
         let ctx = self.ctx.clone();
         ctx.set_zoom_factor(self.settings.zoom);
         let typing = ctx.memory(|m| m.focused().is_some());
-        let (mut back, mut fwd, mut space) = (false, false, false);
+        let (mut back, mut fwd, mut space, mut search) = (false, false, false, false);
         ctx.input_mut(|i| {
+            // First, because the shorter one also matches with Shift held.
+            search = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F);
             self.focus_find |= i.consume_key(Modifiers::COMMAND, Key::F);
             back = i.consume_key(Modifiers::ALT, Key::ArrowLeft) || i.pointer.button_pressed(egui::PointerButton::Extra1);
             fwd = i.consume_key(Modifiers::ALT, Key::ArrowRight) || i.pointer.button_pressed(egui::PointerButton::Extra2);
             space = !typing && i.consume_key(Modifiers::NONE, Key::Space);
         });
+        if search {
+            self.go(Page::Search, None);
+            self.focus_find = true;
+        }
         if back { self.step(true) }
         if fwd { self.step(false) }
         if space && self.now.is_some() {
@@ -654,7 +694,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let files = Page::Files(match self.page { Page::Files(i) => i, _ => 2 });
                 let groups: [(&str, Vec<Page>); 4] = [
-                    ("", vec![Page::Home, Page::Favorites]),
+                    ("", vec![Page::Home, Page::Search, Page::Favorites, Page::Dress]),
                     ("GAME DATA", Kind::ALL.map(Page::Data).to_vec()),
                     ("MEDIA", vec![Page::Transmogs, Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures]),
                     ("TOOLS", vec![files, Page::Compare, Page::Export, Page::Settings]),
@@ -679,6 +719,7 @@ impl App {
                         if resp.clicked() && !on {
                             let id = self.lists.get(&p).and_then(|l| l.selected);
                             self.go(p, id);
+                            self.focus_find |= p == Page::Search;
                         }
                     }
                 }

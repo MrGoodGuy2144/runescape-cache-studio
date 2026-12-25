@@ -112,7 +112,7 @@ impl Kind {
             Kind::Param => schema::param(),
         }
     }
-    fn names(self) -> u32 {
+    pub fn names(self) -> u32 {
         match self {
             Kind::Item => 36,
             Kind::Npc => 35,
@@ -216,7 +216,7 @@ impl Names {
         }
         Ok(Self { at, data })
     }
-    fn by_name(&self) -> HashMap<String, u32> {
+    pub fn by_name(&self) -> HashMap<String, u32> {
         self.at.keys().filter_map(|id| Some((self.get(*id)?.to_lowercase(), *id))).collect()
     }
     pub fn get(&self, id: u32) -> Option<String> {
@@ -356,7 +356,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub fn text<'a>(m: &'a Map<String, Value>, k: &str) -> &'a str {
     m.get(k).and_then(Value::as_str).unwrap_or("")
 }
-fn num(m: &Map<String, Value>, k: &str) -> Option<u32> {
+pub fn num(m: &Map<String, Value>, k: &str) -> Option<u32> {
     m.get(k).and_then(Value::as_u64).map(|v| v as u32)
 }
 fn pairs(m: &Map<String, Value>, k: &str) -> Vec<(u16, u16)> {
@@ -904,10 +904,27 @@ impl Cache {
         for (i, a) in m.get("animations").and_then(Value::as_array).into_iter().flatten().enumerate() {
             add(&format!("Animation {}", i + 1), &a["animation"]);
         }
-        let set = num(&m, "animation_set").and_then(|s| {
-            let list = self.entries(idx::CONFIG, 32).ok()?;
-            schema::animset().decode(&list.iter().find(|e| e.0 == s)?.1).ok()
-        });
+        if let Some(s) = num(&m, "animation_set") {
+            out.extend(self.set_animations(s).into_iter().filter(|x| !out.iter().any(|o| o.1 == x.1)).collect::<Vec<_>>());
+        }
+        Self::sort_animations(&mut out);
+        out
+    }
+    fn sort_animations(out: &mut [(String, u32)]) {
+        let first = |n: &str| ["Animation", "Stand", "Walk", "Run"].iter().position(|p| n.starts_with(p)).unwrap_or(9);
+        out.sort_by_key(|x| first(&x.0));
+    }
+    /// Standing, walking and so on, as creatures and weapons have them.
+    pub fn set_animations(&self, id: u32) -> Vec<(String, u32)> {
+        let mut out: Vec<(String, u32)> = vec![];
+        let mut add = |name: &str, v: &Value| {
+            if let Some(a) = v.as_u64().map(|a| a as u32).filter(|a| *a != 0x7fff && *a != 0xffff && *a != 0x7fff_ffff) {
+                if !out.iter().any(|x| x.1 == a) {
+                    out.push((nice(name), a));
+                }
+            }
+        };
+        let set = self.entries(idx::CONFIG, 32).ok().and_then(|list| schema::animset().decode(&list.iter().find(|e| e.0 == id)?.1).ok());
         for (k, v) in set.iter().flatten() {
             match v {
                 Value::Object(o) if k == "stand_walk" => o.iter().filter(|x| matches!(x.0.as_str(), "stand" | "walk")).for_each(|(k, v)| add(k, v)),
@@ -916,8 +933,7 @@ impl Cache {
                 v => add(k, v),
             }
         }
-        let first = |n: &str| ["Animation", "Stand", "Walk", "Run"].iter().position(|p| n.starts_with(p)).unwrap_or(9);
-        out.sort_by_key(|x| first(&x.0));
+        Self::sort_animations(&mut out);
         out
     }
     /// Animations of the things that are made with a model.
@@ -992,6 +1008,22 @@ impl Cache {
         }
         out.retain(|x| !x.1.is_empty());
         out
+    }
+    /// An item as a man or woman wears it. A few exist for one of them only.
+    pub fn worn_model(&self, id: u32, woman: bool) -> Result<Model> {
+        let m = self.config(Kind::Item, id)?;
+        let of = |sex: &str| -> Vec<u32> { ["", "_2", "_3"].iter().filter_map(|n| num(&m, &format!("{sex}_model{n}"))).collect() };
+        let (mut sex, other) = if woman { ("female", "male") } else { ("male", "female") };
+        if of(sex).is_empty() {
+            sex = other;
+        }
+        let mut whole = self.look_model(Kind::Item, id, &of(sex))?;
+        if let Some(o) = m.get(&format!("{sex}_offset")) {
+            // The game counts height downwards.
+            let by = ["x", "y", "z"].map(|k| o[k].as_f64().unwrap_or(0.0) as f32);
+            whole.verts.iter_mut().for_each(|v| v.pos = [v.pos[0] + by[0], v.pos[1] - by[1], v.pos[2] + by[2]]);
+        }
+        Ok(whole)
     }
     /// The model of one of the [`Self::looks`].
     pub fn look_model(&self, kind: Kind, id: u32, models: &[u32]) -> Result<Model> {
