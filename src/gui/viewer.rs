@@ -336,7 +336,7 @@ impl Viewer {
                 item(ui, moving && !act, "3D model with this animation (GLB)", "With bones, for Blender and other 3D programs", Save::Glb(true));
                 item(ui, true, "3D print (STL)", if act { "The shape of what it turns into, without colours" } else { "The shape as shown now, without colours" }, Save::Stl);
                 item(ui, true, "Picture (PNG)", "As shown now, 1600 x 1600; transparent without floor and sky", Save::Png);
-                item(ui, true, if moving { "Moving picture of this animation (GIF)" } else { "Moving picture, turning round (GIF)" }, &format!("{0} x {0}, {1} frames per second, seen from where you look now. Can be changed in the settings.", settings.gif.size, settings.gif.fps), Save::Gif);
+                item(ui, true, if moving { "Moving picture of this animation (GIF)" } else { "Moving picture, turning round (GIF)" }, &format!("{0} x {0}, {1} frames per second, {2}. Can be changed in the settings.", settings.gif.size, settings.gif.fps, if settings.gif.turn || !moving { "one full turn from where you look now" } else { "seen from where you look now" }), Save::Gif);
             });
         });
         if let Some(a) = pose {

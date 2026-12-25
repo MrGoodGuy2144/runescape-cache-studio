@@ -4,6 +4,7 @@ use crate::audio;
 use crate::backdrop::Backdrop;
 use crate::cache::{Cache, Kind};
 use crate::core::{guess_ext, idx};
+use crate::image2d::Img;
 use crate::palette::Palette;
 use crate::particles::Cloud;
 use crate::model::{Model, Vertex, hsl_to_rgb};
@@ -559,19 +560,32 @@ pub struct GifLook {
     /// Width and height.
     pub size: u32,
     pub quality: GifQuality,
+    /// The camera goes round once, while the animation repeats as often as fits.
+    pub turn: bool,
+    /// Seconds that takes, about.
+    pub turn_seconds: f32,
+    /// Start again at the end.
+    pub repeat: bool,
 }
 impl Default for GifLook {
     fn default() -> Self {
-        Self { fps: 25, size: 500, quality: GifQuality::Normal }
+        Self { fps: 25, size: 500, quality: GifQuality::Normal, turn: false, turn_seconds: 4.0, repeat: true }
     }
 }
 impl GifLook {
     /// Programs that show them slow down when it is more than 50.
     pub const FPS: [u32; 6] = [10, 15, 20, 25, 30, 50];
+    pub const TURNS: [f32; 6] = [2.0, 4.0, 6.0, 8.0, 12.0, 16.0];
     pub const SIZES: [u32; 6] = [250, 350, 500, 750, 1000, 1200];
     /// Whatever stands in the settings file: something that works.
     fn sane(self) -> Self {
         Self { fps: self.fps.clamp(1, 50), size: self.size.clamp(16, 2000), ..self }
+    }
+    /// How long the turn takes when something lasts `once`: whole repeats of it, or it would
+    /// jump at the end.
+    fn turn_time(self, once: Option<f32>) -> f32 {
+        let want = if self.turn_seconds.is_finite() { self.turn_seconds.clamp(0.5, 60.0) } else { 4.0 };
+        once.map_or(want, |l| (want / l).round().max(1.0) * l)
     }
     /// How many pictures, and how long each is shown in hundredths of a second. Together they
     /// take as long as the animation, as exactly as a GIF can.
@@ -599,19 +613,22 @@ impl GifQuality {
 /// A looping picture of an animation, or of the model turning round once.
 #[allow(clippy::too_many_arguments)]
 pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: GifLook, back: [u8; 3], around: &Backdrop, particles: bool) -> Result<Vec<u8>> {
-    use image::codecs::gif::{GifEncoder, Repeat};
-    let length = anim.map_or(crate::particles::LOOP, |a| a.0.length());
-    let cloud = particles.then(|| Cloud::new(s, anim));
     let how = how.sane();
+    let once = anim.map(|a| a.0.length()).or((particles && !s.sparks.is_empty()).then_some(crate::particles::LOOP));
+    let turn = how.turn || anim.is_none();
+    let length = if turn { how.turn_time(once) } else { once.unwrap_or(crate::particles::LOOP) };
+    let cloud = particles.then(|| Cloud::new(s, anim));
     let (size, best) = (how.size as usize, how.quality == GifQuality::Best);
-    let colours = if how.quality == GifQuality::Small { 64 } else { 256 };
+    // One is needed for "as before".
+    let colours = if how.quality == GifQuality::Small { 63 } else { 255 };
     let times = how.times(length);
     let n = times.len();
     let draw = |i: usize, size: usize, aa: usize| {
         let k = i as f32 / n as f32;
-        let dots = cloud.as_ref().map(|c| c.at(k * length)).unwrap_or_default();
-        let turned = Camera { yaw: cam.yaw + if anim.is_none() { k * std::f32::consts::TAU } else { 0.0 }, ..*cam };
-        let pose = anim.map(|(a, r)| a.pose(&s.model, r, k * length));
+        let time = k * length % once.unwrap_or(length);
+        let dots = cloud.as_ref().map(|c| c.at(time)).unwrap_or_default();
+        let turned = Camera { yaw: cam.yaw + if turn { k * std::f32::consts::TAU } else { 0.0 }, ..*cam };
+        let pose = anim.map(|(a, r)| a.pose(&s.model, r, time));
         let mut img = s.render_posed(size, size, &turned, aa, pose.as_deref(), &dots);
         around.paint(&mut img, s, &turned);
         for p in img.px.as_chunks_mut::<4>().0 {
@@ -626,28 +643,63 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
     let palette = (!best).then(|| Palette::new(&look, Some(back), colours));
     drop(look);
     let mut out = vec![];
-    // With no more than 256 colours the encoder keeps them as they are.
-    let mut enc = GifEncoder::new_with_speed(&mut out, 10);
-    enc.set_repeat(Repeat::Infinite)?;
+    let common = palette.as_ref().map(|p| p.bytes()).unwrap_or_default();
+    let mut enc = gif::Encoder::new(&mut out, size as u16, size as u16, &common)?;
+    if how.repeat {
+        enc.set_repeat(gif::Repeat::Infinite)?;
+    }
+    // What can be seen so far.
+    let mut seen: Vec<[u8; 3]> = vec![];
     // A few at a time: drawing uses all cores, memory stays small.
     for part in (0..n).collect::<Vec<_>>().chunks(16) {
-        let frames: Vec<image::Frame> = part
+        let pictures: Vec<_> = part
             .par_iter()
             .map(|i| {
-                let mut img = draw(*i, size, if best { 3 } else { 2 });
-                match &palette {
-                    Some(p) => p.apply(&mut img, how.quality != GifQuality::Small),
-                    None => Palette::new(std::slice::from_ref(&img), Some(back), colours).apply(&mut img, true),
-                }
-                let delay = image::Delay::from_numer_denom_ms(times[*i] * 10, 1);
-                let img = image::RgbaImage::from_raw(size as u32, size as u32, img.px).expect("size fits");
-                image::Frame::from_parts(img, 0, 0, delay)
+                let img = draw(*i, size, if best { 3 } else { 2 });
+                let own = palette.is_none().then(|| Palette::new(std::slice::from_ref(&img), Some(back), colours));
+                let index = own.as_ref().or(palette.as_ref()).map(|p| p.index(&img, how.quality != GifQuality::Small)).unwrap_or_default();
+                (img, own, index)
             })
             .collect();
-        enc.encode_frames(frames)?;
+        for (i, (img, own, index)) in part.iter().zip(pictures) {
+            let p = own.as_ref().or(palette.as_ref()).ok_or_else(|| anyhow!("no colours"))?;
+            let mut f = changes(&mut seen, &img, p, own.is_some(), index);
+            f.delay = times[*i] as u16;
+            f.palette = own.as_ref().map(|p| p.bytes());
+            enc.write_frame(&f)?;
+        }
     }
     drop(enc);
     Ok(out)
+}
+/// Only what differs from the picture before. Viewers have to unpack every point that is in the
+/// file, and with whole pictures big ones are too slow for many frames per second.
+fn changes(seen: &mut Vec<[u8; 3]>, img: &Img, p: &Palette, own: bool, mut index: Vec<u8>) -> gif::Frame<'static> {
+    let (w, h) = (img.w, img.h);
+    let first = seen.is_empty();
+    if first {
+        *seen = index.iter().map(|i| p.colour(*i)).collect();
+        return gif::Frame { width: w as u16, height: h as u16, buffer: index.into(), ..Default::default() };
+    }
+    let same = p.unused();
+    let (mut left, mut right, mut top, mut end) = (w, 0, h, 0);
+    for (n, (i, was)) in index.iter_mut().zip(seen.iter_mut()).enumerate() {
+        let (new, want) = (p.colour(*i), [img.px[n * 4], img.px[n * 4 + 1], img.px[n * 4 + 2]]);
+        // The colour that is there may be as good as the new one.
+        if *was == new || own && Palette::apart(*was, want) <= Palette::apart(new, want) + 12.0 {
+            *i = same;
+            continue;
+        }
+        *was = new;
+        let (x, y) = (n % w, n / w);
+        (left, right, top, end) = (left.min(x), right.max(x + 1), top.min(y), end.max(y + 1));
+    }
+    if right == 0 {
+        // Nothing moved, but the time must pass.
+        (left, right, top, end) = (0, 1, 0, 1);
+    }
+    let buffer: Vec<u8> = (top..end).flat_map(|y| &index[y * w + left..y * w + right]).copied().collect();
+    gif::Frame { left: left as u16, top: top as u16, width: (right - left) as u16, height: (end - top) as u16, transparent: Some(same), buffer: buffer.into(), ..Default::default() }
 }
 
 #[cfg(test)]
@@ -666,13 +718,42 @@ mod tests {
         assert!(serde_json::from_str::<GifLook>("{\"fps\":0}").unwrap().sane().fps == 1);
     }
     #[test]
+    fn turns_take_whole_repeats() {
+        let g = GifLook { turn: true, turn_seconds: 4.0, ..Default::default() };
+        assert!((g.turn_time(Some(0.72)) - 4.32).abs() < 1e-4);
+        assert_eq!((g.turn_time(Some(9.0)), g.turn_time(None)), (9.0, 4.0));
+        assert_eq!(GifLook { turn_seconds: f32::NAN, ..g }.turn_time(None), 4.0);
+    }
+    /// Pictures with only the changes look like the whole ones.
+    #[test]
+    fn changes_add_up() {
+        let mut seen = vec![];
+        let mut shown = vec![[0u8; 3]; 40 * 30];
+        for k in 0..5usize {
+            let mut img = Img::new(40, 30);
+            for (n, p) in img.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (n % 40, n / 40);
+                *p = if (5 + k * 3..12 + k * 3).contains(&x) && (8..20).contains(&y) { [200, (x * 6) as u8, (y * 8) as u8, 255] } else { [30, 31, 32, 255] };
+            }
+            let p = Palette::new(std::slice::from_ref(&img), Some([30, 31, 32]), 255);
+            let index = p.index(&img, true);
+            let f = changes(&mut seen, &img, &p, true, index);
+            assert!(k == 0 || f.width < 14 && f.height == 12 && f.top == 8);
+            for (n, i) in f.buffer.iter().enumerate().filter(|i| Some(*i.1) != f.transparent) {
+                shown[(f.top as usize + n / f.width as usize) * 40 + f.left as usize + n % f.width as usize] = p.colour(*i);
+            }
+            assert!(shown == seen && shown.iter().zip(img.px.as_chunks::<4>().0).all(|(a, b)| (0..3).all(|c| a[c].abs_diff(b[c]) < 14)));
+        }
+    }
+    #[test]
     fn gif_follows_the_settings() {
         use image::AnimationDecoder;
         let v = |x: f32, y: f32, hsl| crate::model::Vertex { pos: [x, y, 0.0], normal: [0.3, 0.2, -1.0], hsl, alpha: 255, ..Default::default() };
         let part = crate::model::Part { material: -1, index: vec![0, 1, 2] };
         let s = Scene::new(Model { verts: vec![v(-50.0, 0.0, 960), v(50.0, 0.0, 22000), v(0.0, 90.0, 44000)], parts: vec![part], ..Default::default() }, Default::default());
-        for (quality, most) in [(GifQuality::Small, 64), (GifQuality::Normal, 256), (GifQuality::Best, 256)] {
-            let d = gif(&s, None, &Camera::default(), GifLook { fps: 10, size: 90, quality }, [9, 8, 7], &Default::default(), false).unwrap();
+        // The best ones keep colours of earlier pictures, so more than 256 can be seen at once.
+        for (quality, most) in [(GifQuality::Small, 64), (GifQuality::Normal, 256), (GifQuality::Best, 90 * 90)] {
+            let d = gif(&s, None, &Camera::default(), GifLook { fps: 10, size: 90, quality, ..Default::default() }, [9, 8, 7], &Default::default(), false).unwrap();
             let f = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(d)).unwrap().into_frames().collect_frames().unwrap();
             assert_eq!(f.len(), (crate::particles::LOOP * 10.0).round() as usize);
             for f in &f {

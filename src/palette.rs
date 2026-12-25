@@ -82,28 +82,44 @@ impl Palette {
         }
         Self { colours: all.iter().map(|c| c.map(|v| v.round() as u8)).collect(), near }
     }
-    /// The nearest colours. With `mix`, those in between become a fine, steady pattern of two
-    /// that are there: that looks better, but makes bigger files.
-    pub fn apply(&self, img: &mut Img, mix: bool) {
+    /// Red, green and blue of all colours, and of the unused one.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.colours.iter().chain([&[0; 3]]).flatten().copied().collect()
+    }
+    pub fn colour(&self, i: u8) -> [u8; 3] {
+        self.colours[i as usize]
+    }
+    /// A number no colour has, when it was made with less than 256.
+    pub fn unused(&self) -> u8 {
+        self.colours.len().min(255) as u8
+    }
+    pub fn apart(a: [u8; 3], b: [u8; 3]) -> f32 {
+        apart(a.map(|v| v as f32), b.map(|v| v as f32))
+    }
+    /// The number of the nearest colour for each point. With `mix`, those in between become a
+    /// fine, steady pattern of two that are there: that looks better, but makes bigger files.
+    pub fn index(&self, img: &Img, mix: bool) -> Vec<u8> {
         const ORDER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
         let w = img.w;
-        for (n, p) in img.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let one = |(n, p): (usize, &[u8; 4])| {
             let c = [p[0], p[1], p[2]];
-            let a = self.colours[self.near[cell(c)] as usize];
-            let mut pick = a;
+            let i = self.near[cell(c)];
+            let a = self.colours[i as usize];
             let f = |c: [u8; 3]| c.map(|v| v as f32);
             if mix && apart(f(a), f(c)) > 30.0 {
                 // The one on the other side of the wanted colour.
-                let b = self.colours[self.near[cell(std::array::from_fn(|i| (c[i] as i32 * 2 - a[i] as i32).clamp(0, 255) as u8))] as usize];
+                let j = self.near[cell(std::array::from_fn(|i| (c[i] as i32 * 2 - a[i] as i32).clamp(0, 255) as u8))];
+                let b = self.colours[j as usize];
                 let (d, e): (Colour, Colour) = (std::array::from_fn(|i| b[i] as f32 - a[i] as f32), std::array::from_fn(|i| c[i] as f32 - a[i] as f32));
                 let l = d.iter().map(|v| v * v).sum::<f32>();
                 let k = if l > 0.0 { (d[0] * e[0] + d[1] * e[1] + d[2] * e[2]) / l } else { 0.0 };
                 if k > (ORDER[n / w % 4 * 4 + n % w % 4] as f32 + 0.5) / 16.0 {
-                    pick = b;
+                    return j;
                 }
             }
-            *p = [pick[0], pick[1], pick[2], 255];
-        }
+            i
+        };
+        img.px.as_chunks::<4>().0.iter().enumerate().map(one).collect()
     }
 }
 
@@ -120,7 +136,10 @@ mod tests {
         }
         let before = i.clone();
         let p = Palette::new(std::slice::from_ref(&i), Some([20, 21, 22]), 256);
-        p.apply(&mut i, true);
+        for (n, k) in p.index(&i.clone(), true).into_iter().enumerate() {
+            let c = p.colour(k);
+            i.px[n * 4..n * 4 + 3].copy_from_slice(&c);
+        }
         let mut seen = std::collections::HashSet::new();
         for (a, b) in before.px.as_chunks::<4>().0.iter().zip(i.px.as_chunks::<4>().0) {
             seen.insert(*b);

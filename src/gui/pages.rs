@@ -1083,8 +1083,25 @@ impl App {
                 ui.label("Quality");
                 ui.horizontal(|ui| GifQuality::ALL.into_iter().for_each(|(q, name, tip)| drop(ui.selectable_value(&mut g.quality, q, name).on_hover_text(tip))));
                 ui.end_row();
+                ui.label("Camera");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut g.turn, false, "Stands still").on_hover_text("One round of the animation. Things without one are always turned round.");
+                    ui.selectable_value(&mut g.turn, true, "Turns once around").on_hover_text("A full circle of 360 degrees while the animation plays, then it ends.");
+                });
+                ui.end_row();
+                ui.label("Time for a turn");
+                ui.horizontal(|ui| GifLook::TURNS.into_iter().for_each(|t| drop(ui.selectable_value(&mut g.turn_seconds, t, format!("{t} s")))))
+                    .response
+                    .on_hover_text("About: the animation always plays to its end, as often as fits best.");
+                ui.end_row();
+                ui.label("At the end");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut g.repeat, true, "Start again");
+                    ui.selectable_value(&mut g.repeat, false, "Stop");
+                });
+                ui.end_row();
             });
-            ui.label(RichText::new("Used by Save > Moving picture below the 3D view. More frames, a bigger picture and better quality make bigger files.").weak());
+            ui.label(RichText::new("Used by Save > Moving picture below the 3D view. More frames, a bigger picture and better quality make bigger files. Some programs cannot show big ones with 50 frames per second smoothly.").weak());
             if ui.add_enabled(*g != GifLook::default(), egui::Button::new("Back to the usual")).clicked() {
                 *g = GifLook::default();
             }
