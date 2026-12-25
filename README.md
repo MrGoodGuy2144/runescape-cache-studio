@@ -1,0 +1,53 @@
+# RuneScape Cache Studio
+
+Look inside the RuneScape 3 cache: browse items, NPCs and objects in 3D, play and save the
+soundtrack, export sprites, textures and models, and see what a game update changed.
+One program for Linux, Windows and macOS, nothing else to install.
+
+A modern successor to [Viller's RuneScape Cache Tools](https://github.com/villermen/runescape-cache-tools).
+
+## What it does
+
+- **Game data:** items, NPCs, objects, quests, achievements, visual effects, enums, structs and
+  parameters, with search, readable properties and links between them.
+- **3D view** of every model, with textures. Save as GLB (Blender) or as a transparent picture.
+- **Music:** all titled tracks with a player. Save as OGG, FLAC or WAV with tags.
+- **Sound effects, sprites, textures** and every raw file.
+- **What changed:** save a snapshot, compare after an update, or compare two cache folders.
+- **Export** in bulk: JSON, CSV, PNG, GLB, OGG/FLAC/WAV or raw files.
+- **Missing files** are downloaded from Jagex's content server on request, or use the program
+  without the game installed ("Live from Jagex").
+
+The game's own files are only read, never changed. Downloads, snapshots and settings are kept in
+the program's own data folder. The older Java cache format (`main_file_cache.dat2`) can be opened too;
+only its raw files, sprites and similar are likely to be useful, because the data formats have changed.
+
+## Keys
+
+Ctrl+F search, arrow keys walk through a list, Space play or pause, Alt+Left / Alt+Right back and forward.
+Drag to turn a model, right-drag to move it, scroll to zoom.
+
+## Command line
+
+    runescape-cache-studio info
+    runescape-cache-studio list items whip
+    runescape-cache-studio show item 4151
+    runescape-cache-studio --download export music --format flac --out Music
+    runescape-cache-studio snapshot before-update
+    runescape-cache-studio compare before-update
+
+`--cache FOLDER` picks a cache, `--live` reads everything from Jagex. `--help` shows the rest.
+
+## Building
+
+Install [Rust](https://rustup.rs) and a C compiler, then `cargo build --release`.
+Linux also needs the ALSA headers (`libasound2-dev` on Debian and Ubuntu, `alsa-lib` on Arch).
+`./install-linux.sh` adds it to the application menu.
+
+## Credits
+
+Based on the ideas of RuneScape Cache Tools by Villermen (MIT). The data layouts were checked
+against [rsmv](https://github.com/skillbert/rsmv) by Skillbert; no code was taken from it.
+
+Not made or supported by Jagex. RuneScape and its content belong to Jagex Ltd.
+MIT license.

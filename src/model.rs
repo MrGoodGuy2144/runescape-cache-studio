@@ -1,0 +1,367 @@
+//! 3D models and materials.
+use crate::core::Reader;
+use anyhow::{Result, bail, ensure};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    /// Jagex packed HSL colour.
+    pub hsl: u16,
+    pub alpha: u8,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Part {
+    /// Material number, or -1 for plain vertex colours.
+    pub material: i32,
+    pub index: Vec<u32>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Model {
+    pub verts: Vec<Vertex>,
+    pub parts: Vec<Part>,
+}
+
+fn half(v: u16) -> f32 {
+    let sign = if v & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let (e, m) = ((v >> 10 & 31) as i32, (v & 1023) as f32);
+    sign * match e {
+        0 => m * 2f32.powi(-24),
+        31 => 0.0,
+        e => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// Reads `left` parts (returned last first), or None if they do not end `tail` bytes before the end.
+fn read_parts(r: &Reader, left: u8, verts: usize, tail: usize, tries: &mut u32) -> Option<Vec<Option<Part>>> {
+    if left == 0 {
+        return (r.remaining() == tail).then(Vec::new);
+    }
+    let mut r = r.clone();
+    let flags = r.u8().ok()?;
+    r.u32().ok()?;
+    let material = r.u16le().ok()? as i32 - 1;
+    r.u8().ok()?;
+    let mut count = r.u16le().ok()? as usize;
+    let width = if verts <= 0xffff { 2 } else { 4 };
+    while count * width <= r.remaining() && *tries > 0 {
+        *tries -= 1;
+        let mut next = r.clone();
+        let raw = next.take(count * width).ok()?;
+        if let Some(mut rest) = read_parts(&next, left - 1, verts, tail, tries) {
+            let index = if width == 2 {
+                raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as u32).collect()
+            } else {
+                raw.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).collect()
+            };
+            rest.push((flags & 16 == 0 && count > 0).then_some(Part { material, index }));
+            return Some(rest);
+        }
+        count += 0x10000;
+    }
+    None
+}
+
+impl Model {
+    pub fn parse(d: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(d);
+        let (format, version) = (r.u8()?, r.u8()?);
+        ensure!(format == 2, "model format {format} is not supported");
+        r.u8()?;
+        let meshes = r.u8()?;
+        let extra = r.take(if version >= 5 { 5 } else { 4 })?;
+        let tail = extra[1] as usize * 39 + extra[2] as usize * 50 + extra[3] as usize * 18;
+        let mut m = Model::default();
+        if version > 3 {
+            m.read_shared(&mut r, meshes, tail)?;
+        } else {
+            for _ in 0..meshes {
+                m.read_mesh(&mut r)?;
+            }
+        }
+        let n = m.verts.len() as u32;
+        for p in &mut m.parts {
+            p.index.truncate(p.index.len() / 3 * 3);
+            ensure!(p.index.iter().all(|i| *i < n), "model refers to a missing vertex");
+        }
+        Ok(m)
+    }
+
+    fn read_verts(&mut self, r: &mut Reader, n: usize, float_pos: bool) -> Result<usize> {
+        let first = self.verts.len();
+        let bytes = n * if float_pos { 12 } else { 6 };
+        ensure!(bytes <= r.remaining(), "model is cut off");
+        self.verts.resize(first + n, Vertex { alpha: 255, ..Default::default() });
+        let v = &mut self.verts[first..];
+        for x in v.iter_mut() {
+            for p in &mut x.pos {
+                *p = if float_pos { r.f32()? } else { r.i16le()? as f32 };
+            }
+        }
+        for x in v.iter_mut() {
+            for p in &mut x.normal {
+                *p = r.i8()? as f32 / 127.0;
+            }
+        }
+        r.take(n * 4)?; // tangents
+        for x in v.iter_mut() {
+            x.uv = [half(r.u16le()?), half(r.u16le()?)];
+        }
+        Ok(first)
+    }
+
+    /// Version 4 and up: one vertex list shared by all parts.
+    fn read_shared(&mut self, r: &mut Reader, meshes: u8, tail: usize) -> Result<()> {
+        let flags = r.u8()?;
+        let floats = match r.u8()? {
+            0 => false,
+            1 => true,
+            f => bail!("vertex format {f} is not supported"),
+        };
+        r.u16le()?;
+        let n = r.u32le()? as usize;
+        ensure!(n <= r.remaining(), "model is cut off");
+        if flags & 1 != 0 {
+            self.read_verts(r, n, floats)?;
+        }
+        if flags & 8 != 0 {
+            r.take(n * 2)?;
+        }
+        if flags & 32 != 0 {
+            for _ in 0..n {
+                let k = r.u16le()? as usize;
+                r.take(k * 2)?;
+                let k = r.u16le()? as usize;
+                r.take(k)?;
+            }
+        }
+        if flags & 1 != 0 {
+            for v in &mut self.verts {
+                v.hsl = r.u16le()?;
+            }
+            for v in &mut self.verts {
+                v.alpha = r.u8()?;
+            }
+        }
+        if flags & 4 != 0 {
+            r.take(n * 2)?;
+        }
+        // The 16 bit length of a part overflows in very large models. Only a reading that ends
+        // exactly at the closing blocks is right, so try the longer lengths until one does.
+        let mut tries = 2000;
+        let parts = match read_parts(r, meshes, n, tail, &mut tries) {
+            Some(p) => p,
+            None => bail!("the parts of this model do not fit together"),
+        };
+        self.parts.extend(parts.into_iter().rev().flatten());
+        Ok(())
+    }
+
+    /// Version 3 and below: every part has its own vertices and per-face colours.
+    fn read_mesh(&mut self, r: &mut Reader) -> Result<()> {
+        let flags = r.u8()?;
+        r.u32()?;
+        let material = r.u16le()? as i32 - 1;
+        let faces = r.u16le()? as usize;
+        let mut colours = vec![];
+        if flags & 1 != 0 {
+            for _ in 0..faces {
+                colours.push(r.u16le()?);
+            }
+        }
+        let alphas = if flags & 2 != 0 { r.take(faces)? } else { &[] };
+        if flags & 4 != 0 {
+            r.take(faces * 2)?;
+        }
+        let mut index = vec![];
+        for lod in 0..r.u8()? {
+            let n = r.u16le()? as usize;
+            let raw = r.take(n * 2)?;
+            if lod == 0 {
+                index = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as u32).collect();
+            }
+        }
+        if flags & 1 == 0 {
+            return Ok(());
+        }
+        let n = r.u16le()? as usize;
+        let first = self.read_verts(r, n, false)?;
+        if flags & 8 != 0 {
+            r.take(n * 2)?;
+        }
+        if flags & 32 != 0 {
+            let k = r.u32le()? as usize;
+            r.take(k.saturating_mul(3))?;
+        }
+        ensure!(index.iter().all(|i| (*i as usize) < n), "model refers to a missing vertex");
+        for (f, tri) in index.chunks(3).enumerate() {
+            for i in tri {
+                let v = &mut self.verts[first + *i as usize];
+                v.hsl = colours.get(f).copied().unwrap_or(0);
+                v.alpha = alphas.get(f).copied().unwrap_or(255);
+            }
+        }
+        if flags & 16 == 0 {
+            index.iter_mut().for_each(|i| *i += first as u32);
+            self.parts.push(Part { material, index });
+        }
+        Ok(())
+    }
+
+    pub fn merge(&mut self, o: Model) {
+        let first = self.verts.len() as u32;
+        self.verts.extend(o.verts);
+        self.parts.extend(o.parts.into_iter().map(|mut p| {
+            p.index.iter_mut().for_each(|i| *i += first);
+            p
+        }));
+    }
+    pub fn recolour(&mut self, colours: &[(u16, u16)], materials: &[(u16, u16)]) {
+        for v in &mut self.verts {
+            if let Some(c) = colours.iter().find(|c| c.0 == v.hsl) {
+                v.hsl = c.1;
+            }
+        }
+        for p in &mut self.parts {
+            if let Some(m) = materials.iter().find(|m| m.0 as i32 == p.material) {
+                p.material = m.1 as i32;
+            }
+        }
+    }
+    pub fn triangles(&self) -> usize {
+        self.parts.iter().map(|p| p.index.len() / 3).sum()
+    }
+    /// Smallest and largest corner of everything that is drawn.
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for i in self.parts.iter().flat_map(|p| &p.index) {
+            for a in 0..3 {
+                let v = self.verts[*i as usize].pos[a];
+                lo[a] = lo[a].min(v);
+                hi[a] = hi[a].max(v);
+            }
+        }
+        if lo[0] > hi[0] { ([0.0; 3], [0.0; 3]) } else { (lo, hi) }
+    }
+}
+
+pub fn hsl_to_rgb(c: u16) -> [f32; 3] {
+    let h = (c >> 10 & 63) as f32 / 63.0;
+    let s = (c >> 7 & 7) as f32 / 7.0;
+    let l = (c & 127) as f32 / 127.0;
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let f = |t: f32| {
+        let t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0)]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Material {
+    pub texture: Option<u32>,
+    /// True when the texture is multiplied with the vertex colours.
+    pub tinted: bool,
+    /// 0 solid, 1 cut-out, 2 see-through.
+    pub alpha: u8,
+    pub cutoff: u8,
+}
+
+impl Material {
+    pub fn parse(d: &[u8], id: u32) -> Result<Self> {
+        let mut r = Reader::new(d);
+        if r.u8()? == 0 {
+            return Self::parse_old(&mut r, id);
+        }
+        let f = r.u32()?;
+        let on = |b: u32| f >> b & 1 != 0;
+        let mut texture = None;
+        for b in 5..8 {
+            if on(b) {
+                r.u8()?;
+                let t = r.u32()?;
+                if b == 5 {
+                    texture = Some(t);
+                }
+            }
+        }
+        let skip = [(13, 4), (14, 4), (15, 4), (18, 4), (16, 4), (12, 4), (11, 12), (19, 20), (6, 4), (17, 4), (8, 2), (9, 2)];
+        for (b, n) in skip {
+            if on(b) {
+                r.take(n)?;
+            }
+        }
+        r.take(3)?;
+        let alpha = r.u8()?;
+        let cutoff = if alpha == 1 { r.u8()? } else { 128 };
+        Ok(Self { texture, tinted: on(14), alpha, cutoff })
+    }
+    fn parse_old(r: &mut Reader, id: u32) -> Result<Self> {
+        r.take(3)?;
+        if r.u8()? == 16 {
+            r.take(3)?;
+        }
+        let mut own = false;
+        loop {
+            match r.u8()? {
+                0 => break,
+                op => {
+                    r.u16()?;
+                    own |= op == 1;
+                }
+            }
+        }
+        let flags = r.u8()?;
+        let mut texture = if flags & 17 != 0 { Some(r.u32()?) } else { None };
+        if flags & 10 != 0 {
+            r.u32()?;
+        }
+        if own || texture == Some(0) {
+            texture = Some(id);
+        }
+        r.take(1)?;
+        let sky = [r.u8()?, r.u8()?, r.u8()?];
+        let _ = sky;
+        if r.u8()? & 16 != 0 {
+            r.take(8)?;
+        }
+        if r.u8()? == 255 {
+            r.take(19)?;
+        }
+        if flags & 16 != 0 {
+            r.u8()?;
+        }
+        if flags & 2 != 0 {
+            r.take(4)?;
+        }
+        if flags & 1 != 0 && r.u8()? == 2 {
+            r.u8()?;
+        }
+        let alpha = r.u8()?;
+        let cutoff = if alpha == 1 { r.u8()? } else { 128 };
+        Ok(Self { texture, tinted: true, alpha, cutoff })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numbers() {
+        assert_eq!((half(0x3c00), half(0xc000), half(0)), (1.0, -2.0, 0.0));
+        assert_eq!(hsl_to_rgb(127), [1.0; 3]);
+        assert_eq!(hsl_to_rgb(0), [0.0; 3]);
+        let red = hsl_to_rgb(7 << 7 | 63);
+        assert!(red[0] > 0.98 && red[1] < 0.01 && red[2] < 0.01);
+    }
+}

@@ -1,0 +1,44 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, name: linux-x64 }
+          - { os: windows-latest, name: windows-x64 }
+          - { os: macos-latest, name: macos }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked --lib
+      - run: cargo build --release --locked
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output both target/release/runescape-cache-studio target/x86_64-apple-darwin/release/runescape-cache-studio
+          mv both target/release/runescape-cache-studio
+      - shell: bash
+        run: |
+          mkdir -p out/assets
+          cp README.md LICENSE out/
+          if [ "$RUNNER_OS" = Linux ]; then cp install-linux.sh out/ && cp assets/icon.png assets/*.desktop out/assets/; else rmdir out/assets; fi
+          cp target/release/runescape-cache-studio* out/ 2>/dev/null || true
+          rm -f out/*.d out/*.pdb
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runescape-cache-studio-${{ matrix.name }}
+          path: out

@@ -1,0 +1,719 @@
+//! The game's data on top of a [`Source`]: names, lists, details, pictures, models and sound.
+use crate::audio::{self, Chunk, Pcm};
+use crate::core::*;
+use crate::image2d::{self, Img};
+use crate::model::{Material, Model};
+use crate::raster::{MipMap, Scene, Surface};
+use crate::schema::{self, Schema};
+use crate::source::{LiveSource, Source};
+use anyhow::{Context, Result, anyhow, bail};
+use rayon::prelude::*;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum Kind {
+    Item,
+    Npc,
+    Object,
+    Effect,
+    Quest,
+    Achievement,
+    Enum,
+    Struct,
+    Param,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 9] = [
+        Kind::Item,
+        Kind::Npc,
+        Kind::Object,
+        Kind::Quest,
+        Kind::Achievement,
+        Kind::Effect,
+        Kind::Enum,
+        Kind::Struct,
+        Kind::Param,
+    ];
+    pub fn plural(self) -> &'static str {
+        match self {
+            Kind::Item => "Items",
+            Kind::Npc => "NPCs",
+            Kind::Object => "Objects",
+            Kind::Effect => "Visual effects",
+            Kind::Quest => "Quests",
+            Kind::Achievement => "Achievements",
+            Kind::Enum => "Enums",
+            Kind::Struct => "Structs",
+            Kind::Param => "Parameters",
+        }
+    }
+    /// Short name for files and the command line.
+    pub fn key(self) -> &'static str {
+        match self {
+            Kind::Item => "items",
+            Kind::Npc => "npcs",
+            Kind::Object => "objects",
+            Kind::Effect => "effects",
+            Kind::Quest => "quests",
+            Kind::Achievement => "achievements",
+            Kind::Enum => "enums",
+            Kind::Struct => "structs",
+            Kind::Param => "params",
+        }
+    }
+    pub fn index(self) -> u8 {
+        match self {
+            Kind::Item => idx::ITEMS,
+            Kind::Npc => idx::NPCS,
+            Kind::Object => idx::OBJECTS,
+            Kind::Effect => idx::EFFECTS,
+            Kind::Quest | Kind::Param => idx::CONFIG,
+            Kind::Achievement => idx::ACHIEVEMENTS,
+            Kind::Enum => idx::ENUMS,
+            Kind::Struct => idx::STRUCTS,
+        }
+    }
+    /// The one archive that holds everything, for kinds stored that way.
+    fn archive(self) -> Option<u32> {
+        match self {
+            Kind::Quest => Some(35),
+            Kind::Param => Some(11),
+            _ => None,
+        }
+    }
+    fn bits(self) -> u32 {
+        match self {
+            Kind::Npc | Kind::Achievement => 7,
+            Kind::Struct => 5,
+            _ => 8,
+        }
+    }
+    fn place(self, id: u32) -> (u32, u32) {
+        match self.archive() {
+            Some(a) => (a, id),
+            None => (id >> self.bits(), id & ((1 << self.bits()) - 1)),
+        }
+    }
+    pub fn schema(self) -> &'static Schema {
+        match self {
+            Kind::Item => schema::item(),
+            Kind::Npc => schema::npc(),
+            Kind::Object => schema::object(),
+            Kind::Effect => schema::effect(),
+            Kind::Quest => schema::quest(),
+            Kind::Achievement => schema::achievement(),
+            Kind::Enum => schema::enums(),
+            Kind::Struct => schema::structs(),
+            Kind::Param => schema::param(),
+        }
+    }
+    fn names(self) -> u32 {
+        match self {
+            Kind::Item => 36,
+            Kind::Npc => 35,
+            Kind::Object => 28,
+            Kind::Effect => u32::MAX, // no name list exists
+            Kind::Quest => 41,
+            Kind::Achievement => 89,
+            Kind::Enum => 16,
+            Kind::Struct => 50,
+            Kind::Param => 37,
+        }
+    }
+    pub fn from_target(t: &str) -> Option<Kind> {
+        Some(match t {
+            "item" => Kind::Item,
+            "npc" => Kind::Npc,
+            "object" => Kind::Object,
+            "quest" => Kind::Quest,
+            "achievement" => Kind::Achievement,
+            "effect" => Kind::Effect,
+            "enum" => Kind::Enum,
+            "struct" => Kind::Struct,
+            _ => return None,
+        })
+    }
+}
+
+/// Name list for things that are not a [`Kind`].
+fn name_file(target: &str) -> Option<u32> {
+    Some(match target {
+        "model" => 34,
+        "sprite" => 49,
+        "sound" => 64,
+        "music" => 69,
+        "animation" => 44,
+        "animset" => 5,
+        "category" => 9,
+        "cursor" => 12,
+        "material" => 32,
+        "varp" => 61,
+        "param" => 37,
+        t => return Kind::from_target(t).map(Kind::names),
+    })
+}
+
+pub const SKILLS: [&str; 29] = [
+    "Attack", "Defence", "Strength", "Constitution", "Ranged", "Prayer", "Magic", "Cooking", "Woodcutting",
+    "Fletching", "Fishing", "Firemaking", "Crafting", "Smithing", "Mining", "Herblore", "Agility", "Thieving",
+    "Slayer", "Farming", "Runecrafting", "Hunter", "Construction", "Summoning", "Dungeoneering", "Divination",
+    "Invention", "Archaeology", "Necromancy",
+];
+
+/// What a script value type number stands for.
+pub fn var_type(t: u32) -> &'static str {
+    match t {
+        0 => "number",
+        1 => "boolean",
+        3 => "quest",
+        6 => "animation",
+        11 => "music",
+        13 | 33 => "item",
+        14 | 57 => "sound",
+        17 => "skill",
+        22 => "position",
+        23 => "sprite",
+        26 => "enum",
+        30 => "object",
+        31 => "model",
+        32 => "npc",
+        36 => "text",
+        37 => "effect",
+        41 => "category",
+        73 => "struct",
+        102 => "material",
+        131 => "achievement",
+        _ => "",
+    }
+}
+
+/// Text ids and their Jagex names.
+#[derive(Default)]
+pub struct Names {
+    data: Vec<u8>,
+    at: HashMap<u32, u32>,
+}
+impl Names {
+    fn parse(data: Vec<u8>) -> Result<Self> {
+        let mut r = Reader::new(&data);
+        let (format, n) = (r.u32()?, r.u32()? as usize);
+        let base = 8 + n * if format == 2 { 8 } else { 4 };
+        if base > data.len() {
+            bail!("name list is cut off");
+        }
+        let mut at = HashMap::with_capacity(n);
+        for i in 0..n as u32 {
+            let id = if format == 2 { r.u32()? } else { i };
+            let o = r.u32()?;
+            if o != u32::MAX && base + (o as usize) < data.len() {
+                at.insert(id, base as u32 + o);
+            }
+        }
+        Ok(Self { at, data })
+    }
+    pub fn get(&self, id: u32) -> Option<String> {
+        let mut r = Reader { data: &self.data, pos: *self.at.get(&id)? as usize };
+        r.string().ok().filter(|s| !s.is_empty())
+    }
+}
+
+/// One line of a list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub id: u32,
+    pub name: String,
+    pub internal: String,
+    /// Lower case text the search looks through.
+    pub find: String,
+    pub note: String,
+}
+impl Row {
+    pub fn new(id: u32, name: String, internal: String, note: String) -> Self {
+        let find = format!("{} {} {}", name.to_lowercase(), internal.to_lowercase(), internal.replace('_', " ").to_lowercase());
+        Self { id, name, internal, find, note }
+    }
+    pub fn title(&self) -> &str {
+        if !self.name.is_empty() {
+            &self.name
+        } else if !self.internal.is_empty() {
+            &self.internal
+        } else {
+            "(no name)"
+        }
+    }
+}
+
+type Entries = Arc<Vec<(u32, Vec<u8>)>>;
+
+pub struct Cache {
+    pub src: Arc<dyn Source>,
+    pub live: Option<Arc<LiveSource>>,
+    /// Fetch files the local cache lacks from Jagex.
+    pub download: AtomicBool,
+    tables: Mutex<HashMap<(bool, u8), Arc<RefTable>>>,
+    recent: Mutex<(u64, HashMap<(u8, u32), (u64, Entries)>)>,
+    names: Mutex<HashMap<u32, Arc<Names>>>,
+    lists: Mutex<HashMap<Kind, Arc<Vec<Row>>>>,
+    pub errors: Mutex<BTreeMap<Kind, Vec<String>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn text<'a>(m: &'a Map<String, Value>, k: &str) -> &'a str {
+    m.get(k).and_then(Value::as_str).unwrap_or("")
+}
+fn num(m: &Map<String, Value>, k: &str) -> Option<u32> {
+    m.get(k).and_then(Value::as_u64).map(|v| v as u32)
+}
+fn pairs(m: &Map<String, Value>, k: &str) -> Vec<(u16, u16)> {
+    let one = |v: &Value| Some((v["from"].as_u64()? as u16, v["to"].as_u64()? as u16));
+    m.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(one).collect()).unwrap_or_default()
+}
+fn numbers(v: Option<&Value>) -> Vec<u32> {
+    v.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(|x| x as u32).collect()
+}
+
+impl Cache {
+    pub fn new(src: Arc<dyn Source>, live: Option<Arc<LiveSource>>) -> Self {
+        Self {
+            src,
+            live,
+            download: AtomicBool::new(false),
+            tables: Default::default(),
+            recent: Default::default(),
+            names: Default::default(),
+            lists: Default::default(),
+            errors: Default::default(),
+        }
+    }
+
+    fn table_of(&self, live: bool, index: u8) -> Result<Arc<RefTable>> {
+        if let Some(t) = lock(&self.tables).get(&(live, index)) {
+            return Ok(t.clone());
+        }
+        let raw = match (live, &self.live) {
+            (true, Some(l)) => l.table(index)?,
+            // An index the game never downloaded can still be looked at live.
+            (_, Some(l)) if self.download.load(Relaxed) => self.src.table(index).or_else(|e| l.table(index).map_err(|_| e))?,
+            _ => self.src.table(index)?,
+        };
+        let t = Arc::new(RefTable::parse(&unpack(&raw)?).with_context(|| format!("file list of index {index}"))?);
+        lock(&self.tables).insert((live, index), t.clone());
+        Ok(t)
+    }
+    pub fn table(&self, index: u8) -> Result<Arc<RefTable>> {
+        self.table_of(false, index)
+    }
+
+    /// Raw file, its entry numbers and whether it uses the NXT archive layout.
+    fn fetch(&self, index: u8, id: u32) -> Result<(Vec<u8>, Vec<u32>, bool)> {
+        let info = self.table(index).ok().and_then(|t| t.files.get(&id).cloned());
+        if let Some(raw) = self.src.file(index, id, info.as_ref())? {
+            return Ok((raw, info.map(|i| i.entries).unwrap_or_default(), self.src.nxt_layout()));
+        }
+        if let Some(l) = self.live.as_ref().filter(|_| self.download.load(Relaxed)) {
+            let t = self.table_of(true, index)?;
+            if let Some(i) = t.files.get(&id) {
+                if let Some(raw) = l.file(index, id, Some(i))? {
+                    return Ok((raw, i.entries.clone(), false));
+                }
+            }
+        }
+        bail!("file {index}/{id} is not in this cache (the game has not downloaded it yet)")
+    }
+    pub fn file(&self, index: u8, id: u32) -> Result<Vec<u8>> {
+        unpack(&self.fetch(index, id)?.0).with_context(|| format!("file {index}/{id}"))
+    }
+    pub fn entries(&self, index: u8, id: u32) -> Result<Entries> {
+        {
+            let mut r = lock(&self.recent);
+            r.0 += 1;
+            let now = r.0;
+            if let Some(e) = r.1.get_mut(&(index, id)) {
+                e.0 = now;
+                return Ok(e.1.clone());
+            }
+        }
+        let (raw, ids, nxt) = self.fetch(index, id)?;
+        let e = Arc::new(split(unpack(&raw)?, &ids, nxt).with_context(|| format!("file {index}/{id}"))?);
+        let mut r = lock(&self.recent);
+        if r.1.len() >= 48 {
+            if let Some(old) = r.1.iter().min_by_key(|x| x.1.0).map(|x| *x.0) {
+                r.1.remove(&old);
+            }
+        }
+        let now = r.0;
+        r.1.insert((index, id), (now, e.clone()));
+        Ok(e)
+    }
+
+    pub fn names(&self, file: u32) -> Arc<Names> {
+        if let Some(n) = lock(&self.names).get(&file) {
+            return n.clone();
+        }
+        let n = if file == u32::MAX { None } else { self.file(idx::NAMES, file).and_then(Names::parse).ok() };
+        let n = Arc::new(n.unwrap_or_default());
+        lock(&self.names).insert(file, n.clone());
+        n
+    }
+    pub fn internal(&self, target: &str, id: u32) -> Option<String> {
+        self.names(name_file(target)?).get(id)
+    }
+
+    // -------------------------------------------------------------- configs
+
+    pub fn raw_config(&self, kind: Kind, id: u32) -> Result<Vec<u8>> {
+        let (a, e) = kind.place(id);
+        let list = self.entries(kind.index(), a)?;
+        list.iter().find(|x| x.0 == e).map(|x| x.1.clone()).ok_or_else(|| anyhow!("{} {id} does not exist", kind.key()))
+    }
+    pub fn config(&self, kind: Kind, id: u32) -> Result<Map<String, Value>> {
+        kind.schema().decode(&self.raw_config(kind, id)?).with_context(|| format!("{} {id}", kind.key()))
+    }
+    /// Every config of a kind that is present, raw.
+    pub fn all_raw(&self, kind: Kind) -> Result<Vec<(u32, Vec<u8>)>> {
+        let files: Vec<u32> = match kind.archive() {
+            Some(a) => vec![a],
+            None => self.table(kind.index())?.files.keys().copied().collect(),
+        };
+        let have = if self.download.load(Relaxed) { None } else { self.src.present(kind.index())? };
+        let files: Vec<u32> = files.into_iter().filter(|f| have.as_ref().is_none_or(|h| h.contains(f))).collect();
+        let parts: Vec<Result<Vec<(u32, Vec<u8>)>>> = files
+            .par_iter()
+            .map(|f| {
+                let (raw, ids, nxt) = self.fetch(kind.index(), *f)?;
+                let base = if kind.archive().is_some() { 0 } else { f << kind.bits() };
+                Ok(split(unpack(&raw)?, &ids, nxt)?.into_iter().map(|(e, d)| (base + e, d)).collect())
+            })
+            .collect();
+        let mut out = vec![];
+        for p in parts {
+            out.extend(p?);
+        }
+        Ok(out)
+    }
+
+    pub fn list(&self, kind: Kind) -> Result<Arc<Vec<Row>>> {
+        if let Some(l) = lock(&self.lists).get(&kind) {
+            return Ok(l.clone());
+        }
+        let raw = self.all_raw(kind)?;
+        let names = self.names(kind.names());
+        let mut errors = vec![];
+        let decoded: Vec<_> = raw.par_iter().map(|(id, d)| (*id, kind.schema().decode(d))).collect();
+        let mut plain: HashMap<u32, String> = HashMap::new();
+        if kind == Kind::Item {
+            for (id, m) in &decoded {
+                if let Ok(m) = m {
+                    if !text(m, "name").is_empty() {
+                        plain.insert(*id, text(m, "name").into());
+                    }
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(decoded.len());
+        for (id, m) in decoded {
+            let m = m.unwrap_or_else(|e| {
+                errors.push(format!("{id}: {e:#}"));
+                Map::new()
+            });
+            let mut name = text(&m, "name").to_string();
+            let mut note = String::new();
+            match kind {
+                Kind::Item => {
+                    for (k, what) in [("note_of", "noted"), ("lent_of", "lent"), ("bound_of", "bound"), ("shard_of", "shard")] {
+                        let from = num(&m, k).or_else(|| num(&m, &format!("{k}_old")));
+                        if let (Some(n), true) = (from.and_then(|f| plain.get(&f)), name.is_empty()) {
+                            name = format!("{n} ({what})");
+                        }
+                    }
+                    if m.contains_key("members") {
+                        note = "members".into();
+                    }
+                }
+                Kind::Npc => {
+                    if let Some(l) = num(&m, "combat_level").filter(|l| *l > 0) {
+                        note = format!("level {l}");
+                    }
+                }
+                Kind::Achievement => {
+                    if let Some(l) = num(&m, "runescore") {
+                        note = format!("{l} RuneScore");
+                    }
+                }
+                Kind::Quest => {
+                    if let Some(l) = num(&m, "quest_points") {
+                        note = format!("{l} QP");
+                    }
+                }
+                Kind::Enum => {
+                    let n = ["text_values", "number_values"].iter().find_map(|k| m.get(*k)?.as_array());
+                    let l = ["text_list", "number_list"].iter().find_map(|k| m.get(*k)?["values"].as_array());
+                    if let Some(a) = n.or(l) {
+                        note = format!("{} values", a.len());
+                    }
+                }
+                Kind::Param => {
+                    if let Some(t) = m.get("type").and_then(|t| t["type"].as_u64()) {
+                        note = var_type(t as u32).into();
+                    }
+                }
+                _ => {}
+            }
+            rows.push(Row::new(id, name, names.get(id).unwrap_or_default(), note));
+        }
+        lock(&self.errors).insert(kind, errors);
+        let rows = Arc::new(rows);
+        lock(&self.lists).insert(kind, rows.clone());
+        Ok(rows)
+    }
+
+    /// Display name of anything a config can point at.
+    pub fn name_of(&self, target: &str, id: i64) -> Option<String> {
+        if id < 0 {
+            return None;
+        }
+        let id = id as u32;
+        match target {
+            "skill" => return SKILLS.get(id as usize).map(|s| s.to_string()),
+            "position" => return Some(format!("{}, {}, level {}", id >> 14 & 0x3fff, id & 0x3fff, id >> 28 & 3)),
+            _ => {}
+        }
+        if let Some(k) = Kind::from_target(target) {
+            if let Some(l) = lock(&self.lists).get(&k) {
+                let i = l.binary_search_by_key(&id, |r| r.id).ok()?;
+                return Some(l[i].title().to_string());
+            }
+            if let Ok(m) = self.config(k, id) {
+                if !text(&m, "name").is_empty() {
+                    return Some(text(&m, "name").to_string());
+                }
+            }
+        }
+        self.internal(target, id)
+    }
+    /// In-game icon camera of an item: pitch, yaw and roll in radians.
+    pub fn icon_angles(&self, id: u32) -> Option<[f32; 3]> {
+        let m = self.config(Kind::Item, id).ok()?;
+        if let Some(f) = num(&m, "note_of").filter(|_| !m.contains_key("models")) {
+            return self.icon_angles(f);
+        }
+        let a = |k| num(&m, k).unwrap_or(0) as f32 * std::f32::consts::TAU / 2048.0;
+        Some([a("icon_pitch"), a("icon_yaw"), a("icon_roll")])
+    }
+    pub fn param_type(&self, id: u32) -> &'static str {
+        let t = self.config(Kind::Param, id).ok().and_then(|m| m.get("type")?["type"].as_u64());
+        t.map_or("", |t| var_type(t as u32))
+    }
+    /// Config with parameter numbers replaced by their names, for people and for JSON files.
+    pub fn readable(&self, kind: Kind, mut m: Map<String, Value>) -> Map<String, Value> {
+        let names = self.names(Kind::Param.names());
+        if let Some(Value::Object(p)) = m.get_mut("params") {
+            *p = std::mem::take(p)
+                .into_iter()
+                .map(|(k, v)| (k.parse().ok().and_then(|i| names.get(i)).map_or(k, |n| n.to_lowercase()), v))
+                .collect();
+        }
+        // Prices are stored in two halves nowadays.
+        if let (Some(h), Some(l)) = (m.get("big_value").and_then(|v| v["high"].as_u64()), m.get("big_value").and_then(|v| v["low"].as_u64())) {
+            m.insert("value".into(), (h << 32 | l).into());
+            m.shift_remove("big_value");
+            m.shift_remove("has_big_value");
+        }
+        if kind == Kind::Enum {
+            for k in ["key_type", "value_type"] {
+                if let Some(t) = num(&m, k) {
+                    m.insert(format!("{k}_name"), var_type(t).into());
+                }
+            }
+        }
+        m
+    }
+
+    // ------------------------------------------------------------- pictures
+
+    pub fn sprite(&self, id: u32) -> Result<Vec<Img>> {
+        image2d::sprites(&self.file(idx::SPRITES, id)?)
+    }
+    pub fn texture(&self, id: u32, max: usize) -> Result<Img> {
+        self.file(idx::TEXTURES_DDS, id)
+            .and_then(|d| image2d::texture(&d, max))
+            .or_else(|e| self.file(idx::TEXTURES_RAW, id).and_then(|d| image2d::texture(&d, max)).map_err(|_| e))
+            .map(Img::without_border)
+    }
+    pub fn material(&self, id: u32) -> Result<Material> {
+        let all = self.entries(idx::MATERIALS, 0)?;
+        let d = all.binary_search_by_key(&id, |x| x.0).map_err(|_| anyhow!("material {id} does not exist"))?;
+        Material::parse(&all[d].1, id)
+    }
+
+    // --------------------------------------------------------------- models
+
+    pub fn model(&self, id: u32) -> Result<Model> {
+        Model::parse(&self.file(idx::MODELS, id)?).with_context(|| format!("model {id}"))
+    }
+    /// Adds materials and textures to a model.
+    pub fn scene(&self, model: Model, max_texture: usize) -> Scene {
+        let used: BTreeSet<i32> = model.parts.iter().map(|p| p.material).filter(|m| *m >= 0).collect();
+        let surfaces = used
+            .into_par_iter()
+            .filter_map(|m| {
+                let material = self.material(m as u32).ok()?;
+                let texture = material.texture.and_then(|t| self.texture(t, max_texture).ok()).map(MipMap::new);
+                Some((m, Surface { material, texture }))
+            })
+            .collect();
+        Scene::new(model, surfaces)
+    }
+    /// Model numbers that show a config, with its own colours applied.
+    pub fn config_model(&self, kind: Kind, id: u32) -> Result<Model> {
+        self.config_model_depth(kind, id, 0)
+    }
+    fn config_model_depth(&self, kind: Kind, id: u32, depth: u8) -> Result<Model> {
+        let m = self.config(kind, id)?;
+        let mut ids: Vec<u32> = match kind {
+            Kind::Item | Kind::Effect => num(&m, "model").into_iter().chain(numbers(m.get("models"))).collect(),
+            Kind::Npc => numbers(m.get("models")),
+            Kind::Object => {
+                let groups = m.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
+                let g = groups.iter().find(|g| g["shape"] == 10).or(groups.first());
+                g.map(|g| numbers(g.get("models"))).unwrap_or_default()
+            }
+            _ => vec![],
+        };
+        if ids.is_empty() && depth < 3 {
+            // Noted items show the item, changing NPCs and objects show their first form.
+            if kind == Kind::Item {
+                for k in ["note_of", "lent_of", "bound_of", "shard_of"] {
+                    if let Some(f) = num(&m, k) {
+                        return self.config_model_depth(kind, f, depth + 1);
+                    }
+                }
+            }
+            let (list, none) = if kind == Kind::Npc { ("npcs", 0xffff) } else { ("objects", 0x7fff_ffff) };
+            for k in ["variants", "variants_2", "variants_old", "variants_2_old"] {
+                for f in numbers(m.get(k).and_then(|v| v.get(list))) {
+                    if f != none && f != id {
+                        if let Ok(x) = self.config_model_depth(kind, f, depth + 1) {
+                            return Ok(x);
+                        }
+                    }
+                }
+            }
+        }
+        ids.dedup();
+        if ids.is_empty() {
+            bail!("this one has no model");
+        }
+        let mut whole = Model::default();
+        for i in ids {
+            whole.merge(self.model(i)?);
+        }
+        whole.recolour(&pairs(&m, "recolour"), &pairs(&m, "retexture"));
+        Ok(whole)
+    }
+
+    // ---------------------------------------------------------------- sound
+
+    /// Named music tracks: (file, title). Tracks without a title get their internal name.
+    pub fn tracks(&self) -> Result<Vec<Row>> {
+        let values = |id: u32| -> Result<BTreeMap<i64, Value>> {
+            let m = self.config(Kind::Enum, id)?;
+            let long = ["text_values", "number_values"].iter().find_map(|k| m.get(*k)?.as_array().cloned());
+            let short = ["text_list", "number_list"].iter().find_map(|k| m.get(*k)?["values"].as_array().cloned());
+            let all = long.or(short).unwrap_or_default();
+            Ok(all.into_iter().filter_map(|v| Some((v["key"].as_i64()?, v["value"].clone()))).collect())
+        };
+        // Enum 1345 (file 5, entry 65) holds titles, enum 1351 the music files.
+        let (titles, files) = (values(5 << 8 | 65)?, values(5 << 8 | 71)?);
+        let mut seen = HashSet::new();
+        let mut out = vec![];
+        let have = self.src.present(idx::MUSIC)?;
+        let mut add = |id: u32, name: String| {
+            if seen.insert(id) {
+                let here = have.as_ref().is_none_or(|h| h.contains(&id));
+                let note = if here { "" } else { "not downloaded" };
+                out.push(Row::new(id, name, self.internal("music", id).unwrap_or_default(), note.into()));
+            }
+        };
+        for (k, v) in &files {
+            if let (Some(f), Some(t)) = (v.as_u64(), titles.get(k).and_then(Value::as_str)) {
+                if !t.trim().is_empty() {
+                    add(f as u32, t.to_string());
+                }
+            }
+        }
+        out.sort_by(|a, b| a.find.cmp(&b.find));
+        Ok(out)
+    }
+    /// The Ogg pieces of a music track or sound effect.
+    pub fn sound_pieces(&self, index: u8, id: u32) -> Result<Vec<Vec<u8>>> {
+        let d = self.file(index, id)?;
+        if d.starts_with(b"OggS") {
+            return Ok(vec![d]);
+        }
+        let chunks = audio::jaga(&d)?;
+        // Missing pieces come over the network one by one, so ask for several at a time.
+        let next = AtomicUsize::new(0);
+        let out: Vec<Mutex<Option<Result<Vec<u8>>>>> = chunks.iter().map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..chunks.len().min(8) {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        let Some(c) = chunks.get(i) else { break };
+                        let r = match c {
+                            Chunk::Here(d) => Ok(d.clone()),
+                            Chunk::File(f) => self.file(index, *f),
+                        };
+                        let failed = r.is_err();
+                        *lock(&out[i]) = Some(r);
+                        if failed {
+                            next.store(chunks.len(), Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        let mut parts = Vec::with_capacity(out.len());
+        let mut skipped = false;
+        for m in out {
+            match m.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                Some(r) => parts.push(r?),
+                None => skipped = true,
+            }
+        }
+        if skipped {
+            bail!("a piece of this sound is missing");
+        }
+        Ok(parts)
+    }
+    pub fn sound(&self, index: u8, id: u32) -> Result<Pcm> {
+        audio::decode(&self.sound_pieces(index, id)?)
+    }
+
+    /// Everything in an index with internal names, for sprites, models, sounds and textures.
+    pub fn index_rows(&self, index: u8) -> Result<Vec<Row>> {
+        let target = match index {
+            idx::SPRITES => "sprite",
+            idx::MODELS => "model",
+            idx::SOUNDS => "sound",
+            idx::MUSIC => "music",
+            _ => "",
+        };
+        let names = name_file(target).map(|f| self.names(f)).unwrap_or_default();
+        let have = self.src.present(index)?;
+        let t = self.table(index)?;
+        let row = |id: &u32| {
+            let here = have.as_ref().is_none_or(|h| h.contains(id));
+            Row::new(*id, String::new(), names.get(*id).unwrap_or_default(), if here { "" } else { "not downloaded" }.into())
+        };
+        Ok(t.files.keys().map(row).collect())
+    }
+}

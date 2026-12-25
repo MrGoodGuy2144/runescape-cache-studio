@@ -1,0 +1,769 @@
+//! The window.
+mod detail;
+mod pages;
+pub mod shot;
+mod work;
+
+use crate::audio::{Pcm, Player};
+use crate::cache::{Cache, Kind, Row};
+use crate::core::idx;
+use crate::export::{Progress, Sound, What};
+use crate::history::Report;
+use crate::source::*;
+use anyhow::{Result, anyhow};
+use detail::Detail;
+use eframe::egui::{self, Color32, CornerRadius, Key, Modifiers, RichText, Stroke, vec2};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use work::{Task, Thumbs, take};
+
+pub const ACCENT: Color32 = Color32::from_rgb(222, 165, 60);
+
+/// Gold for text, darker on a light background so that it stays readable.
+fn accent(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode { ACCENT } else { Color32::from_rgb(150, 92, 0) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Page {
+    Home,
+    Data(Kind),
+    Models,
+    Sprites,
+    Textures,
+    Music,
+    Sounds,
+    Files(u8),
+    Compare,
+    Export,
+    Settings,
+}
+impl Page {
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::Home => "Overview",
+            Page::Data(k) => k.plural(),
+            Page::Models => "3D models",
+            Page::Sprites => "Sprites",
+            Page::Textures => "Textures",
+            Page::Music => "Music",
+            Page::Sounds => "Sound effects",
+            Page::Files(_) => "All files",
+            Page::Compare => "What changed",
+            Page::Export => "Export",
+            Page::Settings => "Settings",
+        }
+    }
+    fn single(self) -> &'static str {
+        match self {
+            Page::Data(Kind::Item) => "Item",
+            Page::Data(Kind::Npc) => "NPC",
+            Page::Data(Kind::Object) => "Object",
+            Page::Data(Kind::Effect) => "Effect",
+            Page::Data(Kind::Quest) => "Quest",
+            Page::Data(Kind::Achievement) => "Achievement",
+            Page::Data(Kind::Enum) => "Enum",
+            Page::Data(Kind::Struct) => "Struct",
+            Page::Data(Kind::Param) => "Parameter",
+            Page::Models => "Model",
+            Page::Sprites => "Sprite",
+            Page::Textures => "Texture",
+            Page::Music => "Track",
+            Page::Sounds => "Sound",
+            _ => "File",
+        }
+    }
+    fn is_list(self) -> bool {
+        !matches!(self, Page::Home | Page::Compare | Page::Export | Page::Settings)
+    }
+    fn is_grid(self) -> bool {
+        matches!(self, Page::Models | Page::Sprites | Page::Textures)
+    }
+    fn has_thumbs(self) -> bool {
+        use Kind::*;
+        self.is_grid() || matches!(self, Page::Data(Item | Npc | Object | Effect | Quest | Achievement))
+    }
+    fn index(self) -> u8 {
+        match self {
+            Page::Data(k) => k.index(),
+            Page::Models => idx::MODELS,
+            Page::Sprites => idx::SPRITES,
+            Page::Textures => idx::TEXTURES_DDS,
+            Page::Music => idx::MUSIC,
+            Page::Sounds => idx::SOUNDS,
+            Page::Files(i) => i,
+            _ => 0,
+        }
+    }
+    /// Page by the name used on the command line.
+    pub fn parse(s: &str) -> Option<Page> {
+        let all = [Page::Home, Page::Models, Page::Sprites, Page::Textures, Page::Music, Page::Sounds, Page::Compare, Page::Export, Page::Settings];
+        let short = |p: &Page| format!("{p:?}").to_lowercase();
+        if let Some(i) = s.strip_prefix("files:") {
+            return Some(Page::Files(i.parse().ok()?));
+        }
+        all.into_iter().find(|p| short(p) == s).or_else(|| crate::cli::kind(s).ok().map(Page::Data))
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub cache: Option<PathBuf>,
+    pub live: bool,
+    pub download: bool,
+    pub light: bool,
+    pub zoom: f32,
+    pub volume: f32,
+    pub shuffle: bool,
+    pub repeat: bool,
+    pub out: PathBuf,
+    pub sound: String,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into() }
+    }
+}
+impl Settings {
+    fn path() -> PathBuf {
+        data_dir().join("settings.json")
+    }
+    pub fn load() -> Self {
+        std::fs::read(Self::path()).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+    }
+    fn sound(&self) -> Sound {
+        Sound::ALL.into_iter().find(|s| s.ext() == self.sound).unwrap_or(Sound::Ogg)
+    }
+}
+
+#[derive(Default)]
+struct List {
+    task: Option<Task<Result<Vec<Row>>>>,
+    rows: Option<Result<Arc<Vec<Row>>>>,
+    find: String,
+    /// Filter the visible rows were made for, and their positions.
+    applied: Option<(String, bool)>,
+    shown: Vec<u32>,
+    hide_missing: bool,
+    selected: Option<u32>,
+    /// Scroll the selected row into view.
+    jump: bool,
+}
+
+struct Job {
+    title: String,
+    progress: Arc<Progress>,
+    is_export: bool,
+}
+
+/// Index, number of files on this computer (once counted) and number of files that exist.
+type IndexInfo = Vec<(u8, Option<usize>, usize)>;
+
+pub struct App {
+    ctx: egui::Context,
+    settings: Settings,
+    saved: Settings,
+    persist: bool,
+    found: Vec<PathBuf>,
+    live: Arc<LiveSource>,
+    cache: Option<Arc<Cache>>,
+    cache_error: Option<String>,
+    opening: Option<Task<Result<Cache>>>,
+    info: Option<Result<IndexInfo>>,
+    info_task: Option<Task<Result<IndexInfo>>>,
+    count_task: Option<Task<Result<IndexInfo>>>,
+    page: Page,
+    back: Vec<(Page, Option<u32>)>,
+    forward: Vec<(Page, Option<u32>)>,
+    lists: HashMap<Page, List>,
+    detail: Option<Detail>,
+    thumbs: Option<Thumbs>,
+    focus_find: bool,
+    message: Option<(String, bool, f64)>,
+    // music
+    player: Player,
+    now: Option<(Page, u32, String)>,
+    loading: Option<Task<Result<Pcm>>>,
+    pub playlist_seed: u64,
+    // tools
+    job: Option<Job>,
+    job_task: Option<Task<Result<PathBuf>>>,
+    save_task: Option<Task<Result<Option<PathBuf>>>>,
+    folder_task: Option<(bool, Task<Option<PathBuf>>)>,
+    old: Option<PathBuf>,
+    snaps: Vec<PathBuf>,
+    snap_task: Option<Task<Result<PathBuf>>>,
+    report: Option<Result<Report>>,
+    report_task: Option<Task<Result<Report>>>,
+    report_find: String,
+    export: pages::ExportForm,
+}
+
+fn style(ctx: &egui::Context, light: bool) {
+    let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    let c = |a: u8, b: u8, c: u8| Color32::from_rgb(a, b, c);
+    if light {
+        v.panel_fill = c(246, 244, 240);
+        v.extreme_bg_color = c(255, 255, 255);
+        v.faint_bg_color = c(238, 235, 229);
+        v.window_fill = c(250, 249, 246);
+        v.selection.bg_fill = c(240, 214, 160);
+        v.selection.stroke = Stroke::new(1.0, c(60, 40, 0));
+        v.weak_text_color = Some(c(105, 102, 96));
+    } else {
+        v.panel_fill = c(24, 26, 31);
+        v.extreme_bg_color = c(15, 17, 20);
+        v.faint_bg_color = c(30, 33, 39);
+        v.window_fill = c(30, 33, 39);
+        v.selection.bg_fill = c(92, 68, 24);
+        v.selection.stroke = Stroke::new(1.0, c(255, 236, 200));
+        v.override_text_color = Some(c(222, 222, 226));
+        v.widgets.inactive.weak_bg_fill = c(42, 46, 54);
+        v.widgets.inactive.bg_fill = c(42, 46, 54);
+        v.widgets.hovered.weak_bg_fill = c(56, 61, 71);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c(42, 45, 52));
+    }
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
+        w.corner_radius = CornerRadius::same(6);
+    }
+    v.hyperlink_color = ACCENT;
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = vec2(8.0, 6.0);
+        s.spacing.button_padding = vec2(10.0, 5.0);
+        s.spacing.interact_size.y = 26.0;
+        s.interaction.selectable_labels = false;
+        for (t, f) in s.text_styles.iter_mut() {
+            f.size = match t {
+                egui::TextStyle::Heading => 20.0,
+                egui::TextStyle::Small => 11.5,
+                egui::TextStyle::Monospace => 13.0,
+                _ => 14.0,
+            };
+        }
+    });
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, settings: Settings, persist: bool) -> Self {
+        style(ctx, settings.light);
+        let mut a = Self {
+            ctx: ctx.clone(),
+            saved: settings.clone(),
+            persist,
+            found: find_caches(),
+            live: Arc::new(LiveSource::new(data_dir().join("downloads"))),
+            cache: None,
+            cache_error: None,
+            opening: None,
+            info: None,
+            info_task: None,
+            count_task: None,
+            page: Page::Home,
+            back: vec![],
+            forward: vec![],
+            lists: HashMap::new(),
+            detail: None,
+            thumbs: None,
+            focus_find: false,
+            message: None,
+            player: Player::default(),
+            now: None,
+            loading: None,
+            playlist_seed: 0x9e37_79b9_7f4a_7c15 ^ std::process::id() as u64,
+            job: None,
+            job_task: None,
+            save_task: None,
+            folder_task: None,
+            old: None,
+            snaps: crate::history::snapshots(&data_dir().join("snapshots")),
+            snap_task: None,
+            report: None,
+            report_task: None,
+            report_find: String::new(),
+            export: Default::default(),
+            settings,
+        };
+        a.player.set_volume(a.settings.volume);
+        a.open_cache();
+        a
+    }
+
+    fn open_cache(&mut self) {
+        let dir = self.settings.cache.clone().filter(|d| d.is_dir()).or_else(|| self.found.first().cloned());
+        self.cache = None;
+        self.cache_error = None;
+        self.info = None;
+        self.info_task = None;
+        self.count_task = None;
+        self.lists.clear();
+        self.detail = None;
+        self.thumbs = None;
+        self.report = None;
+        self.back.clear();
+        self.forward.clear();
+        let (live, use_live) = (self.live.clone(), self.settings.live);
+        if !use_live && dir.is_none() {
+            self.cache_error = Some("No RuneScape cache was found on this computer.".into());
+            return;
+        }
+        self.opening = Some(Task::new(&self.ctx, move || {
+            if use_live {
+                live.indexes()?;
+                return Ok(Cache::new(live, None));
+            }
+            Ok(Cache::new(open_dir(&dir.unwrap())?, Some(live)))
+        }));
+    }
+
+    fn say(&mut self, text: impl Into<String>, error: bool) {
+        self.message = Some((text.into(), error, self.ctx.input(|i| i.time)));
+    }
+
+    fn go(&mut self, page: Page, id: Option<u32>) {
+        let from = (self.page, self.selected());
+        if from != (page, id) {
+            self.back.push(from);
+            self.forward.clear();
+        }
+        self.show(page, id);
+    }
+    fn selected(&self) -> Option<u32> {
+        self.lists.get(&self.page).and_then(|l| l.selected)
+    }
+    fn show(&mut self, page: Page, id: Option<u32>) {
+        self.page = page;
+        if let Some(id) = id {
+            let l = self.lists.entry(page).or_default();
+            l.selected = Some(id);
+            l.jump = true;
+            // Make sure the target is not hidden by an old search.
+            if let Some(Ok(r)) = &l.rows {
+                let visible = r.binary_search_by_key(&id, |r| r.id).is_ok_and(|i| l.shown.contains(&(i as u32)));
+                if !visible {
+                    l.find.clear();
+                    l.hide_missing = false;
+                }
+            }
+        }
+    }
+    fn step(&mut self, back: bool) {
+        let to = if back { self.back.pop() } else { self.forward.pop() };
+        if let Some((p, id)) = to {
+            let here = (self.page, self.selected());
+            if back { self.forward.push(here) } else { self.back.push(here) }
+            self.show(p, id);
+        }
+    }
+
+    /// True while anything is still loading (used by the off-screen pictures).
+    pub fn busy(&self) -> bool {
+        self.opening.is_some()
+            || self.info_task.is_some()
+            || self.count_task.is_some()
+            || self.report_task.is_some()
+            || self.lists.values().any(|l| l.task.is_some())
+            || self.detail.as_ref().is_some_and(|d| d.busy())
+            || self.thumbs.as_ref().is_some_and(|t| t.busy())
+    }
+
+    fn update(&mut self) {
+        let ctx = self.ctx.clone();
+        if let Some(r) = take(&mut self.opening) {
+            match r {
+                Ok(c) => {
+                    c.download.store(self.settings.download, Relaxed);
+                    let c = Arc::new(c);
+                    self.thumbs = Some(Thumbs::new(&ctx, c.clone()));
+                    self.cache = Some(c.clone());
+                    self.info_task = Some(Task::new(&ctx, move || {
+                        let mut v = vec![];
+                        for i in c.src.indexes()? {
+                            // An index can be empty or damaged without spoiling the rest.
+                            if let Ok(t) = c.table(i) {
+                                v.push((i, None, t.files.len()));
+                            }
+                        }
+                        Ok(v)
+                    }));
+                }
+                Err(e) => self.cache_error = Some(format!("{e:#}")),
+            }
+        }
+        if let Some(r) = take(&mut self.info_task) {
+            // Counting reads a lot from the disk the first time, so the list is shown before that.
+            if let (Ok(v), Some(c)) = (&r, self.cache.clone()) {
+                if v.iter().any(|x| x.1.is_none()) {
+                    let mut v = v.clone();
+                    self.count_task = Some(Task::new(&ctx, move || {
+                        for (i, have, all) in &mut v {
+                            let t = c.table(*i)?;
+                            *have = Some(c.src.present(*i).ok().flatten().map_or(*all, |p| t.files.keys().filter(|k| p.contains(k)).count()));
+                        }
+                        Ok(v)
+                    }));
+                }
+            }
+            self.info = Some(r);
+        }
+        if let Some(Ok(r)) = take(&mut self.count_task) {
+            self.info = Some(Ok(r));
+        }
+        if let Some(t) = &mut self.thumbs {
+            t.update(&ctx);
+        }
+        for l in self.lists.values_mut() {
+            if let Some(r) = take(&mut l.task) {
+                l.rows = Some(r.map(Arc::new));
+                l.applied = None;
+            }
+        }
+        // Keep the detail side in step with the selection.
+        if let (Some(c), true) = (&self.cache, self.page.is_list()) {
+            match self.lists.get(&self.page).and_then(|l| l.selected) {
+                Some(id) if self.detail.as_ref().is_none_or(|d| (d.page, d.id) != (self.page, id)) => {
+                    self.detail = Some(Detail::new(&ctx, c.clone(), self.page, id));
+                }
+                None => self.detail = None,
+                _ => {}
+            }
+        }
+        if let Some(d) = &mut self.detail {
+            d.update(&ctx);
+        }
+        if let Some(r) = take(&mut self.loading) {
+            match r.and_then(|p| self.player.play(Arc::new(p))) {
+                Ok(()) => {}
+                Err(e) => {
+                    self.now = None;
+                    self.say(format!("Cannot play this: {e:#}"), true);
+                }
+            }
+        }
+        if self.player.take_ended() && self.now.as_ref().is_some_and(|n| n.0 == Page::Music) {
+            if self.settings.repeat { self.player.set_playing(true).ok(); } else { self.skip(1) }
+        }
+        if let Some(r) = take(&mut self.job_task) {
+            if let Some(j) = &self.job {
+                j.progress.finished.store(true, Relaxed);
+                *j.progress.result.lock().unwrap() = Some(r);
+            }
+        }
+        if let Some(r) = take(&mut self.save_task) {
+            match r {
+                Ok(Some(p)) => self.say(format!("Saved {}", p.display()), false),
+                Ok(None) => {}
+                Err(e) => self.say(format!("Not saved: {e:#}"), true),
+            }
+        }
+        if let Some((for_cache, t)) = &self.folder_task {
+            if let Some(r) = t.poll() {
+                let for_cache = *for_cache;
+                self.folder_task = None;
+                match (r.ok().flatten(), for_cache) {
+                    (Some(p), true) => match open_dir(&p) {
+                        Ok(_) => {
+                            self.settings.cache = Some(p);
+                            self.settings.live = false;
+                            self.open_cache();
+                        }
+                        Err(e) => self.say(format!("{e:#}"), true),
+                    },
+                    (Some(p), false) if self.page == Page::Compare => self.old = Some(p),
+                    (Some(p), false) => self.settings.out = p,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(r) = take(&mut self.snap_task) {
+            self.snaps = crate::history::snapshots(&data_dir().join("snapshots"));
+            match r {
+                Ok(p) => self.say(format!("Snapshot {} saved", p.file_name().unwrap_or_default().to_string_lossy()), false),
+                Err(e) => self.say(format!("Snapshot failed: {e:#}"), true),
+            }
+        }
+        if let Some(r) = take(&mut self.report_task) {
+            self.report = Some(r);
+        }
+        if self.persist && self.settings != self.saved && !ctx.input(|i| i.pointer.any_down()) {
+            self.saved = self.settings.clone();
+            if let Err(e) = serde_json::to_vec_pretty(&self.settings).map_err(anyhow::Error::from).and_then(|d| write_file(&Settings::path(), &d)) {
+                self.say(format!("Settings could not be saved: {e:#}"), true);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- music
+
+    fn play(&mut self, page: Page, id: u32, title: String) {
+        let Some(c) = self.cache.clone() else { return };
+        self.now = Some((page, id, title));
+        let _ = self.player.set_playing(false);
+        self.loading = Some(Task::new(&self.ctx, move || c.sound(page.index(), id)));
+    }
+    /// Next (1) or previous (-1) track of the list as it is shown.
+    fn skip(&mut self, by: i64) {
+        let Some((page, id, _)) = self.now.clone() else { return };
+        let Some(List { rows: Some(Ok(rows)), shown, .. }) = self.lists.get(&page) else { return };
+        if shown.is_empty() {
+            return;
+        }
+        let n = shown.len() as i64;
+        let at = shown.iter().position(|i| rows[*i as usize].id == id);
+        let next = if self.settings.shuffle {
+            // xorshift is random enough for this
+            let s = &mut self.playlist_seed;
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            (*s % n as u64) as i64
+        } else {
+            at.map_or(0, |a| (a as i64 + by).rem_euclid(n))
+        };
+        let r = &rows[shown[next as usize] as usize];
+        let (id, t) = (r.id, r.title().to_string());
+        self.play(page, id, t);
+    }
+
+    fn save_file(&mut self, name: String, make: impl FnOnce() -> Result<Vec<u8>> + Send + 'static) {
+        self.save_task = Some(work::dialog(&self.ctx, move || {
+            let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else { return Ok(None) };
+            write_file(&path, &make()?)?;
+            Ok(Some(path))
+        }));
+    }
+    fn start_job(&mut self, title: String, what: What, ids: Option<Vec<u32>>) {
+        let Some(c) = &self.cache else { return };
+        // A separate view on the same source, so its download setting is its own.
+        let c = Cache::new(c.src.clone(), c.live.clone());
+        c.download.store(self.export.download, Relaxed);
+        let p = Arc::new(Progress::default());
+        let (dir, q) = (self.settings.out.clone(), p.clone());
+        self.job = Some(Job { title, progress: p, is_export: true });
+        self.job_task = Some(Task::new(&self.ctx, move || crate::export::run(&c, what, ids, &dir, &q)));
+    }
+
+    // --------------------------------------------------------------- frames
+
+    pub fn frame(&mut self, ui: &mut egui::Ui) {
+        self.update();
+        let ctx = self.ctx.clone();
+        ctx.set_zoom_factor(self.settings.zoom);
+        let typing = ctx.memory(|m| m.focused().is_some());
+        let (mut back, mut fwd, mut space) = (false, false, false);
+        ctx.input_mut(|i| {
+            self.focus_find |= i.consume_key(Modifiers::COMMAND, Key::F);
+            back = i.consume_key(Modifiers::ALT, Key::ArrowLeft) || i.pointer.button_pressed(egui::PointerButton::Extra1);
+            fwd = i.consume_key(Modifiers::ALT, Key::ArrowRight) || i.pointer.button_pressed(egui::PointerButton::Extra2);
+            space = !typing && i.consume_key(Modifiers::NONE, Key::Space);
+        });
+        if back { self.step(true) }
+        if fwd { self.step(false) }
+        if space && self.now.is_some() {
+            let on = !self.player.playing();
+            let _ = self.player.set_playing(on);
+        }
+        self.nav(ui);
+        self.bottom(ui);
+        let fill = ui.visuals().panel_fill;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(fill).inner_margin(14.0)).show(ui, |ui| self.content(ui));
+        self.toast(&ctx);
+    }
+
+    fn nav(&mut self, ui: &mut egui::Ui) {
+        let fill = ui.visuals().extreme_bg_color;
+        egui::Panel::left("nav").exact_size(178.0).resizable(false).frame(egui::Frame::new().fill(fill).inner_margin(10.0)).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new("RuneScape").size(19.0).strong().color(accent(ui)));
+            ui.label(RichText::new("Cache Studio").size(13.0).weak());
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let files = Page::Files(match self.page { Page::Files(i) => i, _ => 2 });
+                let groups: [(&str, Vec<Page>); 4] = [
+                    ("", vec![Page::Home]),
+                    ("GAME DATA", Kind::ALL.map(Page::Data).to_vec()),
+                    ("MEDIA", vec![Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures]),
+                    ("TOOLS", vec![files, Page::Compare, Page::Export, Page::Settings]),
+                ];
+                for (name, list) in groups {
+                    if !name.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(name).size(10.5).weak());
+                    }
+                    for p in list {
+                        let on = p == self.page;
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), egui::Sense::click());
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, p.title()));
+                        let v = ui.visuals();
+                        if on {
+                            ui.painter().rect_filled(r, 6.0, v.selection.bg_fill);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(r, 6.0, v.widgets.hovered.weak_bg_fill);
+                        }
+                        let col = if on { v.selection.stroke.color } else { v.text_color() };
+                        ui.painter().text(r.left_center() + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, p.title(), egui::FontId::proportional(14.0), col);
+                        if resp.clicked() && !on {
+                            let id = self.lists.get(&p).and_then(|l| l.selected);
+                            self.go(p, id);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn bottom(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::new().fill(ui.visuals().extreme_bg_color).inner_margin(egui::Margin::symmetric(14, 8));
+        if let Some((title, p, export)) = self.job.as_ref().map(|j| (j.title.clone(), j.progress.clone(), j.is_export)) {
+            egui::Panel::bottom("job").resizable(false).frame(frame).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (done, total) = (p.done.load(Relaxed), p.total.load(Relaxed));
+                    if p.finished.load(Relaxed) {
+                        let res = p.result.lock().unwrap();
+                        let bad = p.errors.lock().unwrap();
+                        let missing = p.missing.load(Relaxed);
+                        let mut close = ui.button("Close").clicked();
+                        match res.as_ref() {
+                            Some(Ok(path)) => {
+                                if export && ui.button("Open folder").clicked() {
+                                    work::open_folder(path);
+                                    close = true;
+                                }
+                                let mut t = format!("{title}: finished");
+                                if missing > 0 {
+                                    t += &format!(", {missing} not in this cache");
+                                }
+                                if !bad.is_empty() {
+                                    t += &format!(", {} failed", bad.len());
+                                }
+                                ui.label(t).on_hover_text(bad.iter().take(20).cloned().collect::<Vec<_>>().join("\n"));
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(ui.visuals().error_fg_color, format!("{title}: {e:#}"));
+                            }
+                            None => {}
+                        }
+                        drop((res, bad));
+                        if close {
+                            self.job = None;
+                        }
+                    } else {
+                        if ui.button("Stop").clicked() {
+                            p.cancel.store(true, Relaxed);
+                        }
+                        ui.label(&title);
+                        if total > 1 {
+                            ui.add(egui::ProgressBar::new(done as f32 / total as f32).text(format!("{done} of {total}")).fill(ACCENT.gamma_multiply(0.6)));
+                        } else {
+                            ui.spinner();
+                        }
+                        self.ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    }
+                });
+            });
+        }
+        let Some((page, id, title)) = self.now.clone() else { return };
+        egui::Panel::bottom("player").resizable(false).frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let list = page == Page::Music;
+                if list && ui.button("⏮").on_hover_text("Previous").clicked() {
+                    self.skip(-1);
+                }
+                let playing = self.player.playing();
+                if self.loading.is_some() {
+                    ui.add_sized(vec2(36.0, 26.0), egui::Spinner::new());
+                } else if ui.add_sized(vec2(36.0, 26.0), egui::Button::new(if playing { "⏸" } else { "▶" })).on_hover_text("Play or pause (space)").clicked() {
+                    if let Err(e) = self.player.set_playing(!playing) {
+                        self.say(format!("{e:#}"), true);
+                    }
+                }
+                if list {
+                    if ui.button("⏭").on_hover_text("Next").clicked() {
+                        self.skip(1);
+                    }
+                    ui.toggle_value(&mut self.settings.shuffle, "🔀").on_hover_text("Random order");
+                    ui.toggle_value(&mut self.settings.repeat, "🔁").on_hover_text("Repeat this track");
+                }
+                let name = egui::Label::new(RichText::new(&title).strong()).truncate().sense(egui::Sense::click());
+                if ui.add_sized(vec2(190.0, 26.0), name).on_hover_text("Show in the list").clicked() {
+                    self.go(page, Some(id));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("✖").on_hover_text("Stop").clicked() {
+                        self.player.stop();
+                        self.now = None;
+                        self.loading = None;
+                    }
+                    ui.spacing_mut().slider_width = 80.0;
+                    if ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).show_value(false).trailing_fill(true)).on_hover_text("Volume").changed() {
+                        self.player.set_volume(self.settings.volume);
+                    }
+                    ui.label("🔊");
+                    let (len, mut pos) = if self.loading.is_some() { (0.0, 0.0) } else { (self.player.length(), self.player.position()) };
+                    let t = |s: f32| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
+                    ui.label(RichText::new(format!("{} / {}", t(pos), t(len))).weak());
+                    ui.spacing_mut().slider_width = (ui.available_width() - 10.0).max(40.0);
+                    if ui.add_enabled(len > 0.0, egui::Slider::new(&mut pos, 0.0..=len.max(0.1)).show_value(false).trailing_fill(true)).changed() {
+                        self.player.seek(pos);
+                    }
+                });
+            });
+            if self.player.playing() {
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        });
+    }
+
+    fn toast(&mut self, ctx: &egui::Context) {
+        let Some((text, error, at)) = self.message.clone() else { return };
+        let left = at + if error { 9.0 } else { 5.0 } - ctx.input(|i| i.time);
+        if left <= 0.0 {
+            self.message = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        let r = egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -70.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(12.0).show(ui, |ui| {
+                ui.set_max_width(440.0);
+                let c = if error { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
+                ui.colored_label(c, text);
+            });
+        });
+        if r.response.interact(egui::Sense::click()).clicked() {
+            self.message = None;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+pub fn run(cache: Option<PathBuf>, live: bool) -> Result<()> {
+    let mut s = Settings::load();
+    if cache.is_some() {
+        s.cache = cache;
+        s.live = false;
+    }
+    s.live |= live;
+    let icon = image::load_from_memory(include_bytes!("../../assets/icon.png"))?.to_rgba8();
+    let icon = egui::IconData { width: icon.width(), height: icon.height(), rgba: icon.into_raw() };
+    let view = egui::ViewportBuilder::default()
+        .with_title("RuneScape Cache Studio")
+        .with_app_id("runescape-cache-studio")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([860.0, 540.0])
+        .with_icon(icon);
+    let o = eframe::NativeOptions { viewport: view, ..Default::default() };
+    eframe::run_native("runescape-cache-studio", o, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, s, true)))))
+        .map_err(|e| anyhow!("the window could not be opened: {e}"))
+}

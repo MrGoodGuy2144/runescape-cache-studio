@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=RuneScape Cache Studio
+Comment=Browse, play and export the contents of the RuneScape cache
+Exec=runescape-cache-studio
+Icon=runescape-cache-studio
+Categories=Utility;Viewer;
+StartupWMClass=runescape-cache-studio

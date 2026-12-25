@@ -1,0 +1,192 @@
+//! Command line. Without a command the window opens.
+use crate::cache::{Cache, Kind};
+use crate::export::{self, Progress, Sound, What};
+use crate::history::{self, Snapshot};
+use crate::source::*;
+use anyhow::{Result, anyhow, bail};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+
+#[derive(Parser)]
+#[command(version, about = "Browse, play, view and export everything in the RuneScape 3 cache.\nStart without a command to open the window.")]
+pub struct Args {
+    /// Cache folder: NXT client, Java client or a snapshot (default: found automatically)
+    #[arg(long, global = true)]
+    pub cache: Option<PathBuf>,
+    /// Read everything from Jagex instead of a folder
+    #[arg(long, global = true)]
+    pub live: bool,
+    /// Download files the cache folder does not have
+    #[arg(long, global = true)]
+    pub download: bool,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+#[derive(Subcommand)]
+pub enum Command {
+    /// Show the indexes and how complete they are
+    Info,
+    /// List things by name: items, npcs, objects, quests, achievements, effects, enums, structs, params, music
+    List { kind: String, #[arg(default_value = "")] find: String },
+    /// Print one thing as JSON
+    Show { kind: String, id: u32 },
+    /// Export: one of the list kinds, or sprites, textures, models, sounds, music, raw:INDEX
+    Export {
+        what: String,
+        /// Only these numbers, for example 1-50,99
+        #[arg(long)]
+        ids: Option<String>,
+        /// Only things whose name contains this text
+        #[arg(long)]
+        find: Option<String>,
+        /// json or csv for data, ogg, flac or wav for sound
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long, default_value = "export")]
+        out: PathBuf,
+    },
+    /// Save the current game data, to compare with after an update
+    Snapshot { folder: PathBuf },
+    /// Show what changed since an older cache or snapshot
+    Compare { old: PathBuf },
+    /// Draws the window to a picture without opening it (for tests)
+    #[command(hide = true)]
+    Shot { page: String, out: PathBuf, #[arg(default_value = "")] find: String, #[arg(long, default_value_t = 1280)] width: u32, #[arg(long, default_value_t = 800)] height: u32, #[arg(long)] light: bool },
+}
+
+pub fn kind(s: &str) -> Result<Kind> {
+    let s = s.to_lowercase();
+    let hit = Kind::ALL.into_iter().find(|k| k.key() == s || k.key().trim_end_matches('s') == s);
+    hit.ok_or_else(|| anyhow!("unknown kind \"{s}\""))
+}
+
+pub fn parse_ids(s: &str) -> Result<Vec<u32>> {
+    let mut v = vec![];
+    for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = p.split_once('-').unwrap_or((p, p));
+        let (a, b): (u32, u32) = (a.trim().parse()?, b.trim().parse()?);
+        if b < a || b - a > 10_000_000 {
+            bail!("bad range {p}");
+        }
+        v.extend(a..=b);
+    }
+    Ok(v)
+}
+
+pub fn open(a: &Args) -> Result<Cache> {
+    let live = Arc::new(LiveSource::new(data_dir().join("downloads")));
+    if a.live {
+        return Ok(Cache::new(live, None));
+    }
+    let dir = match &a.cache {
+        Some(d) => d.clone(),
+        None => find_caches().into_iter().next().ok_or_else(|| anyhow!("no RuneScape cache found, use --cache FOLDER or --live"))?,
+    };
+    let c = Cache::new(open_dir(&dir)?, Some(live));
+    c.download.store(a.download, Relaxed);
+    Ok(c)
+}
+
+pub fn run(a: Args) -> Result<()> {
+    let c = open(&a)?;
+    match a.command.unwrap() {
+        Command::Shot { .. } => unreachable!(),
+        Command::Info => {
+            println!("{}", c.src.label());
+            for i in c.src.indexes()? {
+                let t = c.table(i)?;
+                let have = c.src.present(i)?.map_or(t.files.len(), |p| p.len());
+                println!("{i:3} {:24} {have:7} of {:7} files", crate::core::index_name(i), t.files.len());
+            }
+        }
+        Command::List { kind: k, find } => {
+            let rows = if k == "music" { Arc::new(c.tracks()?) } else { c.list(kind(&k)?)? };
+            let find = find.to_lowercase();
+            for r in rows.iter().filter(|r| r.find.contains(&find)) {
+                println!("{}\t{}\t{}\t{}", r.id, r.name, r.internal, r.note);
+            }
+        }
+        Command::Show { kind: k, id } => {
+            let k = kind(&k)?;
+            println!("{}", serde_json::to_string_pretty(&c.readable(k, c.config(k, id)?))?);
+        }
+        Command::Export { what, ids, find, format, out } => {
+            let f = format.as_deref();
+            let sound = || {
+                let f = f.unwrap_or("ogg");
+                Sound::ALL.into_iter().find(|s| s.ext() == f).ok_or_else(|| anyhow!("unknown sound format {f}"))
+            };
+            let w = match what.as_str() {
+                "sprites" => What::Sprites,
+                "textures" => What::Textures,
+                "models" => What::Models,
+                "sounds" => What::Sounds(sound()?),
+                "music" => What::Music(sound()?),
+                r if r.starts_with("raw:") => What::Raw(r[4..].parse()?),
+                k => match f.unwrap_or("json") {
+                    "json" => What::Json(kind(k)?),
+                    "csv" => What::Csv(kind(k)?),
+                    f => bail!("unknown format {f}"),
+                },
+            };
+            let mut ids = ids.map(|s| parse_ids(&s)).transpose()?;
+            if let Some(find) = find.map(|f| f.to_lowercase()) {
+                let rows = match w {
+                    What::Json(k) | What::Csv(k) => c.list(k)?.to_vec(),
+                    What::Music(_) => c.tracks()?,
+                    What::Sounds(_) => c.index_rows(crate::core::idx::SOUNDS)?,
+                    What::Models => c.index_rows(crate::core::idx::MODELS)?,
+                    What::Sprites => c.index_rows(crate::core::idx::SPRITES)?,
+                    _ => bail!("--find does not work for {what}"),
+                };
+                let hit: Vec<u32> = rows.iter().filter(|r| r.find.contains(&find)).map(|r| r.id).collect();
+                ids = Some(match ids {
+                    Some(i) => i.into_iter().filter(|i| hit.contains(i)).collect(),
+                    None => hit,
+                });
+            }
+            let p = Progress::default();
+            let path = std::thread::scope(|s| {
+                let t = s.spawn(|| export::run(&c, w, ids, &out, &p));
+                while !t.is_finished() {
+                    eprint!("\r{} of {}  ", p.done.load(Relaxed), p.total.load(Relaxed));
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                t.join().unwrap()
+            })?;
+            let e = p.errors.lock().unwrap();
+            eprintln!("\r{} done, {} not in the cache, {} failed", p.done.load(Relaxed), p.missing.load(Relaxed), e.len());
+            e.iter().take(20).for_each(|e| eprintln!("  {e}"));
+            println!("{}", path.display());
+            if !e.is_empty() {
+                bail!("not everything could be exported");
+            }
+        }
+        Command::Snapshot { folder } => {
+            Snapshot::save(&*c.src, &folder, &c.src.label())?;
+            println!("{}", folder.display());
+        }
+        Command::Compare { old } => {
+            let r = history::compare(&Cache::new(open_dir(&old)?, None), &c)?;
+            for (i, a, ch, rm) in &r.indexes {
+                println!("{:24} {a} new, {ch} changed, {rm} removed files", crate::core::index_name(*i));
+            }
+            for d in &r.diffs {
+                println!("{:?}\t{}\t{}\t{}\t{}", d.change, d.kind.key(), d.id, d.title, d.fields);
+            }
+            r.notes.iter().for_each(|n| println!("note: {n}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ids() {
+        assert_eq!(super::parse_ids("1-3, 9").unwrap(), [1, 2, 3, 9]);
+        assert!(super::parse_ids("5-1").is_err() && super::parse_ids("x").is_err());
+    }
+}
