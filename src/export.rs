@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Sound {
@@ -58,6 +58,12 @@ pub struct Progress {
     pub total: AtomicUsize,
     pub missing: AtomicUsize,
     pub cancel: AtomicBool,
+    /// Stopped because the disk was nearly full.
+    pub full: AtomicBool,
+    /// Bytes to leave free; 0 stands for the usual amount.
+    pub reserve: AtomicU64,
+    /// Which part of a larger export this is.
+    pub step: Mutex<String>,
     pub finished: AtomicBool,
     pub errors: Mutex<Vec<String>>,
     pub result: Mutex<Option<Result<PathBuf>>>,
@@ -87,7 +93,64 @@ pub fn sound_file(c: &Cache, index: u8, id: u32, title: &str, f: Sound) -> Resul
     }
 }
 
+/// Exports stop when less than this is free.
+const LEAST_FREE: u64 = 1_500_000_000;
+/// Free bytes on the disk that holds a folder, which need not exist yet.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    dir.ancestors().find(|d| d.is_dir()).and_then(|d| fs4::available_space(d).ok())
+}
+
+/// One part of an export: its name, what it is, and which numbers (None: all).
+pub type Step = (String, What, Option<Vec<u32>>);
+
+/// Several exports one after the other. One that fails does not stop the rest.
+pub fn run_all(c: &Cache, steps: Vec<Step>, dir: &Path, p: &Progress) -> Result<PathBuf> {
+    let n = steps.len();
+    let mut last = Ok(dir.to_path_buf());
+    for (i, (name, what, ids)) in steps.into_iter().enumerate() {
+        if n > 1 {
+            *p.step.lock().unwrap() = format!("{} of {n}, {name}", i + 1);
+        }
+        p.done.store(0, Relaxed);
+        p.total.store(0, Relaxed);
+        last = run(c, what, ids, dir, p);
+        if p.cancel.load(Relaxed) {
+            break;
+        }
+        if let (Err(e), true) = (&last, n > 1) {
+            p.errors.lock().unwrap().push(format!("{name}: {e:#}"));
+        }
+    }
+    if p.full.load(Relaxed) {
+        bail!("stopped, because less than 1.5 GB is free on this disk; what was finished is kept");
+    }
+    if p.cancel.load(Relaxed) {
+        bail!("stopped");
+    }
+    if n == 1 { last } else { Ok(dir.to_path_buf()) }
+}
+
+/// Names of the parts of `everything`.
+pub const PARTS: [&str; 6] = ["Game data", "Music", "Sound effects", "3D models", "Sprites", "Textures"];
+/// Everything that can be looked at in the program, or some of its parts.
+pub fn everything(csv: bool, f: Sound, parts: [bool; 6]) -> Vec<Step> {
+    let data = Kind::ALL.into_iter().map(|k| (0, k.plural(), if csv { What::Csv(k) } else { What::Json(k) }));
+    let rest = [(1, What::Music(f)), (2, What::Sounds(f)), (3, What::Models), (4, What::Sprites), (5, What::Textures)];
+    data.chain(rest.map(|(i, w)| (i, PARTS[i], w))).filter(|x| parts[x.0]).map(|(_, n, w)| (n.to_string(), w, None)).collect()
+}
+
 pub fn run(c: &Cache, what: What, ids: Option<Vec<u32>>, dir: &Path, p: &Progress) -> Result<PathBuf> {
+    // Checked before the first file and then every so often.
+    let room = |n: usize| {
+        if n % 50 == 0 && free_space(dir).is_some_and(|f| f < match p.reserve.load(Relaxed) { 0 => LEAST_FREE, r => r }) {
+            p.full.store(true, Relaxed);
+            p.cancel.store(true, Relaxed);
+        }
+    };
+    room(0);
+    // Never replace an earlier file by half a one.
+    let go_on = || if p.cancel.load(Relaxed) { Err(anyhow!("stopped")) } else { Ok(()) };
+    go_on()?;
     // Shared by all kinds: go over the ids, count, collect errors, stop when asked.
     let each = |list: Vec<(u32, String)>, threads: usize, f: &(dyn Fn(u32, &str) -> Result<()> + Sync)| -> Result<()> {
         p.total.store(list.len(), Relaxed);
@@ -104,7 +167,7 @@ pub fn run(c: &Cache, what: What, ids: Option<Vec<u32>>, dir: &Path, p: &Progres
                         p.errors.lock().unwrap().push(e);
                     }
                 }
-                p.done.fetch_add(1, Relaxed);
+                room(p.done.fetch_add(1, Relaxed) + 1);
             })
         });
         Ok(())
@@ -141,6 +204,7 @@ pub fn run(c: &Cache, what: What, ids: Option<Vec<u32>>, dir: &Path, p: &Progres
                     Some(Value::Object(o))
                 })
                 .collect();
+            go_on()?;
             let path = dir.join(format!("{}.json", k.key()));
             write_file(&path, &serde_json::to_vec_pretty(&list)?)?;
             p.done.store(1, Relaxed);
@@ -180,6 +244,7 @@ pub fn run(c: &Cache, what: What, ids: Option<Vec<u32>>, dir: &Path, p: &Progres
                 }
                 t.push('\n');
             }
+            go_on()?;
             let path = dir.join(format!("{}.csv", k.key()));
             write_file(&path, t.as_bytes())?;
             p.done.store(1, Relaxed);

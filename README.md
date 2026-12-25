@@ -26,7 +26,8 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 - **Music:** all titled tracks with a player. Save as OGG, FLAC or WAV with tags.
 - **Sound effects, sprites, textures** and every raw file.
 - **What changed:** save a snapshot, compare after an update, or compare two cache folders.
-- **Export** in bulk: JSON, CSV, PNG, GLB, OGG/FLAC/WAV or raw files.
+- **Favorites:** star anything, also floors and skies, and find it again on one page.
+- **Export** everything at once, your favorites, or one kind in bulk: JSON, CSV, PNG, GLB, OGG/FLAC/WAV or raw files.
 - **Missing files** are downloaded from Jagex's content server on request, or use the program
   without the game installed ("Live from Jagex").
 

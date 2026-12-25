@@ -9,7 +9,7 @@ mod work;
 use crate::audio::{Pcm, Player};
 use crate::cache::{Cache, Groups, Kind, Row};
 use crate::core::idx;
-use crate::export::{Progress, Sound, What};
+use crate::export::{Progress, Sound};
 use crate::history::Report;
 use crate::source::*;
 use anyhow::{Result, anyhow};
@@ -32,6 +32,7 @@ fn accent(ui: &egui::Ui) -> Color32 {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Page {
     Home,
+    Favorites,
     Data(Kind),
     Transmogs,
     Models,
@@ -48,6 +49,7 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Home => "Overview",
+            Page::Favorites => "Favorites",
             Page::Data(k) => k.plural(),
             Page::Transmogs => "Transmogrifications",
             Page::Models => "3D models",
@@ -82,7 +84,7 @@ impl Page {
         }
     }
     fn is_list(self) -> bool {
-        !matches!(self, Page::Home | Page::Compare | Page::Export | Page::Settings)
+        !matches!(self, Page::Home | Page::Favorites | Page::Compare | Page::Export | Page::Settings)
     }
     fn is_grid(self) -> bool {
         matches!(self, Page::Models | Page::Sprites | Page::Textures)
@@ -103,9 +105,17 @@ impl Page {
             _ => 0,
         }
     }
+    /// Name in the settings file; `parse` reads it back.
+    fn key(self) -> String {
+        match self {
+            Page::Data(k) => k.key().into(),
+            Page::Files(i) => format!("files:{i}"),
+            p => format!("{p:?}").to_lowercase(),
+        }
+    }
     /// Page by the name used on the command line.
     pub fn parse(s: &str) -> Option<Page> {
-        let all = [Page::Home, Page::Transmogs, Page::Models, Page::Sprites, Page::Textures, Page::Music, Page::Sounds, Page::Compare, Page::Export, Page::Settings];
+        let all = [Page::Home, Page::Favorites, Page::Transmogs, Page::Models, Page::Sprites, Page::Textures, Page::Music, Page::Sounds, Page::Compare, Page::Export, Page::Settings];
         let short = |p: &Page| format!("{p:?}").to_lowercase();
         if let Some(i) = s.strip_prefix("files:") {
             return Some(Page::Files(i.parse().ok()?));
@@ -131,11 +141,36 @@ pub struct Settings {
     pub play: bool,
     /// Floor and sky of the 3D view.
     pub around: stage::Around,
+    pub favorites: Favorites,
+}
+
+/// Starred things: for each kind of page the numbers and their names.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Favorites(BTreeMap<String, BTreeMap<u32, String>>);
+impl Favorites {
+    pub fn has(&self, kind: &str, id: u32) -> bool {
+        self.0.get(kind).is_some_and(|m| m.contains_key(&id))
+    }
+    pub fn toggle(&mut self, kind: &str, id: u32, name: &str) {
+        let m = self.0.entry(kind.into()).or_default();
+        if m.remove(&id).is_none() {
+            m.insert(id, name.into());
+        }
+        if m.is_empty() {
+            self.0.remove(kind);
+        }
+    }
+    pub fn ids(&self, kind: &str) -> Vec<u32> {
+        self.0.get(kind).map(|m| m.keys().copied().collect()).unwrap_or_default()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
         let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
-        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default() }
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default() }
     }
 }
 impl Settings {
@@ -160,7 +195,8 @@ struct List {
     rows: Option<Result<Arc<Vec<Row>>>>,
     find: String,
     /// Filter the visible rows were made for, and their positions.
-    applied: Option<(String, bool, BTreeMap<&'static str, String>)>,
+    applied: Option<(String, bool, BTreeMap<&'static str, String>, Option<Vec<u32>>)>,
+    only_favorites: bool,
     shown: Vec<u32>,
     hide_missing: bool,
     selected: Option<u32>,
@@ -368,6 +404,7 @@ impl App {
                     l.find.clear();
                     l.hide_missing = false;
                     l.picked.clear();
+                    l.only_favorites = false;
                 }
             }
         }
@@ -568,15 +605,15 @@ impl App {
             Ok(Some(path))
         }));
     }
-    fn start_job(&mut self, title: String, what: What, ids: Option<Vec<u32>>) {
+    fn start_job(&mut self, title: String, steps: Vec<crate::export::Step>, dir: PathBuf) {
         let Some(c) = &self.cache else { return };
         // A separate view on the same source, so its download setting is its own.
         let c = Cache::new(c.src.clone(), c.live.clone());
         c.download.store(self.export.download, Relaxed);
         let p = Arc::new(Progress::default());
-        let (dir, q) = (self.settings.out.clone(), p.clone());
+        let q = p.clone();
         self.job = Some(Job { title, progress: p, is_export: true });
-        self.job_task = Some(Task::new(&self.ctx, move || crate::export::run(&c, what, ids, &dir, &q)));
+        self.job_task = Some(Task::new(&self.ctx, move || crate::export::run_all(&c, steps, &dir, &q)));
     }
 
     // --------------------------------------------------------------- frames
@@ -617,7 +654,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let files = Page::Files(match self.page { Page::Files(i) => i, _ => 2 });
                 let groups: [(&str, Vec<Page>); 4] = [
-                    ("", vec![Page::Home]),
+                    ("", vec![Page::Home, Page::Favorites]),
                     ("GAME DATA", Kind::ALL.map(Page::Data).to_vec()),
                     ("MEDIA", vec![Page::Transmogs, Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures]),
                     ("TOOLS", vec![files, Page::Compare, Page::Export, Page::Settings]),
@@ -688,7 +725,8 @@ impl App {
                         if ui.button("Stop").clicked() {
                             p.cancel.store(true, Relaxed);
                         }
-                        ui.label(&title);
+                        let step = p.step.lock().unwrap().clone();
+                        ui.label(if step.is_empty() { title } else { format!("{title}: {step}") });
                         if total > 1 {
                             ui.add(egui::ProgressBar::new(done as f32 / total as f32).text(format!("{done} of {total}")).fill(ACCENT.gamma_multiply(0.6)));
                         } else {

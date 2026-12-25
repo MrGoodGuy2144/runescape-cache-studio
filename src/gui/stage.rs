@@ -1,6 +1,6 @@
 //! What the 3D view shows around a model: choice of floor and sky.
 use super::work::{Task, take};
-use super::{Settings, accent};
+use super::{ACCENT, Favorites, Settings, accent};
 use crate::backdrop::{self, Backdrop, Floor, Ground, Sky, SkyBox};
 use crate::cache::Cache;
 use anyhow::Result;
@@ -8,6 +8,9 @@ use eframe::egui::{self, Color32, RichText, vec2};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Names of these lists among the favorites.
+pub const GROUNDS: &str = "ground";
+pub const SKIES: &str = "sky";
 /// Light grass as in the fields of the surface.
 const GRASS: u32 = 11191;
 
@@ -129,7 +132,7 @@ impl Stage {
 
     /// The two menus.
     pub fn ui(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
-        let a = &mut s.around;
+        let (a, fav) = (&mut s.around, &mut s.favorites);
         let (grounds, skies) = self.lists.as_ref().map_or((&[][..], &[][..]), |l| (&l.0[..], &l.1[..]));
         let grass = grounds.iter().find(|g| g.material == GRASS).or_else(|| grounds.iter().find(|g| g.name.to_lowercase().contains("grass")));
 
@@ -141,8 +144,8 @@ impl Stage {
         };
         let mut fixed = vec![("None", FloorKind::None), ("Lines, one square is one tile", FloorKind::Grid), ("Plain colour", FloorKind::Plain)];
         fixed.extend(grass.map(|g| ("Grass, as in the game", FloorKind::Ground(g.material))));
-        let rows: Vec<_> = grounds.iter().map(|g| (g.name.as_str(), FloorKind::Ground(g.material), Some(g.colour))).collect();
-        menu(ui, &title, a.floor != FloorKind::None, &mut self.find, &fixed, &rows, "grounds of the game", &mut a.floor);
+        let rows: Vec<_> = grounds.iter().map(|g| (g.name.as_str(), g.material, Some(g.colour))).collect();
+        menu(ui, &title, a.floor != FloorKind::None, &mut self.find, &fixed, &rows, "grounds of the game", &mut a.floor, FloorKind::Ground, GROUNDS, fav);
         if a.floor == FloorKind::Plain {
             ui.color_edit_button_srgb(&mut a.floor_colour).on_hover_text("Colour of the floor");
         }
@@ -153,8 +156,8 @@ impl Stage {
             SkyKind::Dome(m) => format!("Sky: {}", skies.iter().find(|g| g.model == m).map_or("sky", |g| &g.name)),
         };
         let fixed = [("None", SkyKind::None), ("Plain colour", SkyKind::Plain)];
-        let rows: Vec<_> = skies.iter().map(|g| (g.name.as_str(), SkyKind::Dome(g.model), None)).collect();
-        menu(ui, &title, a.sky != SkyKind::None, &mut self.find, &fixed, &rows, "skies of the game", &mut a.sky);
+        let rows: Vec<_> = skies.iter().map(|g| (g.name.as_str(), g.model, None)).collect();
+        menu(ui, &title, a.sky != SkyKind::None, &mut self.find, &fixed, &rows, "skies of the game", &mut a.sky, SkyKind::Dome, SKIES, fav);
         if a.sky == SkyKind::Plain {
             ui.color_edit_button_srgb(&mut a.sky_colour).on_hover_text("Colour of the background");
         }
@@ -167,8 +170,10 @@ impl Stage {
     }
 }
 
+type Entry<'a> = (&'a str, u32, Option<[u8; 3]>);
+
 #[allow(clippy::too_many_arguments)]
-fn menu<T: Copy + PartialEq>(ui: &mut egui::Ui, title: &str, on: bool, find: &mut String, fixed: &[(&str, T)], rows: &[(&str, T, Option<[u8; 3]>)], what: &str, value: &mut T) {
+fn menu<T: Copy + PartialEq>(ui: &mut egui::Ui, title: &str, on: bool, find: &mut String, fixed: &[(&str, T)], rows: &[Entry], what: &str, value: &mut T, make: fn(u32) -> T, key: &str, fav: &mut Favorites) {
     let mut short: String = title.chars().take(30).collect();
     if short.len() < title.len() {
         short += "...";
@@ -184,27 +189,47 @@ fn menu<T: Copy + PartialEq>(ui: &mut egui::Ui, title: &str, on: bool, find: &mu
                 ui.close();
             }
         }
+        let mut change = None;
+        // Stays open: trying several is the point.
+        let mut line = |ui: &mut egui::Ui, (name, id, colour): &Entry, fav: &Favorites| {
+            ui.horizontal(|ui| {
+                let on = fav.has(key, *id);
+                let star = RichText::new(if on { "★" } else { "☆" }).size(15.0).color(if on { ACCENT } else { ui.visuals().weak_text_color() });
+                let tip = if on { "Remove from favorites" } else { "Add to favorites" };
+                if ui.add(egui::Button::new(star).frame(false)).on_hover_text(tip).clicked() {
+                    change = Some((*id, name.to_string()));
+                }
+                if let Some([r, g, b]) = colour {
+                    let (at, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(at, 3.0, Color32::from_rgb(*r, *g, *b));
+                }
+                let b = egui::Button::selectable(*value == make(*id), (*name, egui::Atom::grow())).truncate();
+                if ui.add(b.min_size(vec2(ui.available_width(), 20.0))).clicked() {
+                    *value = make(*id);
+                }
+            });
+        };
+        let starred: Vec<_> = rows.iter().filter(|r| fav.has(key, r.1)).collect();
+        if !starred.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Favorites").weak());
+            egui::ScrollArea::vertical().id_salt("starred").max_height(130.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                starred.iter().for_each(|r| line(ui, r, fav));
+            });
+        }
         ui.separator();
         ui.add(egui::TextEdit::singleline(find).hint_text(format!("Search the {what}")).desired_width(f32::INFINITY));
         let words = find.to_lowercase();
         let hit: Vec<_> = rows.iter().filter(|r| words.split_whitespace().all(|w| r.0.to_lowercase().contains(w))).collect();
         ui.label(RichText::new(format!("{} {what}", hit.len())).weak());
-        // Stays open: trying several is the point.
-        egui::ScrollArea::vertical().max_height(280.0).min_scrolled_height(160.0).auto_shrink([false, true]).show_rows(ui, 20.0, hit.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt("all").max_height(260.0).min_scrolled_height(160.0).auto_shrink([false, true]).show_rows(ui, 20.0, hit.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (name, v, colour) in &hit[range] {
-                ui.horizontal(|ui| {
-                    if let Some([r, g, b]) = colour {
-                        let (at, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
-                        ui.painter().rect_filled(at, 3.0, Color32::from_rgb(*r, *g, *b));
-                    }
-                    let b = egui::Button::selectable(*value == *v, (*name, egui::Atom::grow())).truncate();
-                    if ui.add(b.min_size(vec2(ui.available_width(), 20.0))).clicked() {
-                        *value = *v;
-                    }
-                });
-            }
+            hit[range].iter().for_each(|r| line(ui, r, fav));
         });
+        if let Some((id, name)) = change {
+            fav.toggle(key, id, &name);
+        }
     });
     if r.clicked() {
         find.clear();

@@ -19,6 +19,8 @@ pub struct Shot {
     pub click: Vec<String>,
     /// Ground material and dome model.
     pub around: [Option<u32>; 2],
+    /// Favorites as kind=number=name.
+    pub star: Vec<String>,
 }
 
 pub fn shoot(o: &Shot) -> Result<Img> {
@@ -32,6 +34,11 @@ pub fn shoot(o: &Shot) -> Result<Img> {
     }
     let s = Settings { cache: o.cache.clone(), light: o.light, download: false, around, ..Default::default() };
     let mut app = App::new(&ctx, s, false);
+    for s in &o.star {
+        if let [k, id, name] = s.splitn(3, '=').collect::<Vec<_>>()[..] {
+            app.settings.favorites.toggle(k, id.parse()?, name);
+        }
+    }
     let (page, id) = o.page.split_once('=').map_or((o.page.as_str(), None), |(p, i)| (p, i.parse::<u32>().ok()));
     let page = Page::parse(page).ok_or_else(|| anyhow!("unknown page {page}"))?;
     let mut textures: HashMap<egui::TextureId, Img> = HashMap::new();
@@ -222,19 +229,19 @@ mod tests {
         assert!(h.app.cache.is_some());
         // Every entry of the menu can be reached with the mouse.
         let mut seen = std::collections::HashSet::new();
-        for y in (75..690).step_by(14) {
+        for y in (75..730).step_by(14) {
             h.click(60.0, y as f32);
             let p = h.app.page;
             if !seen.insert(p) || !p.is_list() {
                 continue;
             }
-            h.click(300.0, 110.0);
+            h.click(250.0, 110.0);
             let first = h.app.selected().unwrap_or_else(|| panic!("nothing selected on {p:?}"));
             h.key(Key::ArrowDown, Modifiers::NONE);
             assert_ne!(h.app.selected(), Some(first), "arrow key on {p:?}");
             assert!(h.app.detail.as_ref().unwrap().data.is_some());
         }
-        assert_eq!(seen.len(), 20, "{seen:?}");
+        assert_eq!(seen.len(), 21, "{seen:?}");
         // Search, open a result, follow history back and forward.
         h.app.go(Page::parse("items").unwrap(), None);
         h.settle();
@@ -364,6 +371,102 @@ mod tests {
         // Settings written by an older version still load.
         let old: Settings = serde_json::from_str(r#"{"light": true}"#).unwrap();
         assert!(old.light && old.around == Around::default());
+    }
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn favorites_and_export() {
+        let ctx = egui::Context::default();
+        let out = std::env::temp_dir().join(format!("rsct-test-{}", std::process::id()));
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, out: out.clone(), ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        let items = Page::parse("items").unwrap();
+        // Stars at the right end of rows and tiles.
+        for (page, x, y) in [(items, 1250.0, 105.0), (Page::Sprites, 0.0, 0.0)] {
+            h.app.go(page, None);
+            h.settle();
+            if page == items {
+                h.click(x, y);
+            } else {
+                // Tiles are 118 wide; look for the star of the first.
+                for x in (270..320).step_by(4) {
+                    for y in (85..130).step_by(4) {
+                        if h.app.settings.favorites.ids("sprites").is_empty() {
+                            h.click(x as f32, y as f32);
+                        }
+                    }
+                }
+            }
+            h.settle();
+            assert_eq!(h.app.settings.favorites.ids(&page.key()).len(), 1, "{page:?}");
+        }
+        // Every kind of page can be found again by its name.
+        for p in [Page::Favorites, items, Page::Transmogs, Page::Models, Page::Music, Page::Files(8), Page::Textures, Page::Sounds] {
+            assert_eq!(Page::parse(&p.key()), Some(p));
+        }
+        for (k, id, n) in [("items", 4151, "Abyssal whip"), ("transmogs", 6583, "Ring of stone"), ("sprites", 5, "x"), ("sky", 99113, "Sky"), ("ground", 11191, "Grass"), ("files:8", 3, "3"), ("something new", 1, "?")] {
+            h.app.settings.favorites.toggle(k, id, n);
+        }
+        // Only favorites in a list, following every change at once.
+        h.app.go(items, None);
+        h.settle();
+        h.app.lists.get_mut(&items).unwrap().only_favorites = true;
+        h.settle();
+        assert_eq!(h.app.lists[&items].shown.len(), 2);
+        h.app.settings.favorites.toggle("items", 4151, "");
+        h.settle();
+        assert_eq!(h.app.lists[&items].shown.len(), 1);
+        h.app.settings.favorites.toggle("items", 4151, "Abyssal whip");
+        // A link to something else shows the whole list again.
+        h.app.go(items, Some(1127));
+        h.settle();
+        assert!(!h.app.lists[&items].only_favorites);
+        // The page itself, clicked all over.
+        let old = h.app.settings.favorites.clone();
+        for (x, y) in (200..1270).step_by(67).flat_map(|x| (60..790).step_by(24).map(move |y| (x, y))) {
+            h.app.go(Page::Favorites, None);
+            h.click(x as f32, y as f32);
+        }
+        h.app.go(Page::Favorites, None);
+        h.click(434.0, 106.0);
+        assert_ne!(h.app.settings.favorites, old, "stars can be taken away");
+        assert!(h.app.settings.around != Around::default(), "a sky or floor can be chosen here");
+        h.app.settings.favorites = old.clone();
+        // Kept in the settings file.
+        let text = serde_json::to_string(&h.app.settings).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap().favorites, old);
+
+        // Export of favorites and of everything, here with a few numbers of each.
+        let c = h.app.cache.clone().unwrap();
+        let steps = h.app.favorite_steps();
+        assert!(steps.iter().filter(|s| matches!(s.1, crate::export::What::Json(_))).count() == 1, "items and transmogs share a file");
+        let p = crate::export::Progress::default();
+        let few: Vec<_> = crate::export::everything(false, crate::export::Sound::Ogg, [true; 6]).into_iter().map(|(n, w, _)| {
+            let textures = c.table(crate::core::idx::TEXTURES_DDS).unwrap().files.keys().copied().take(20).collect();
+            (n, w, Some(if w == crate::export::What::Textures { textures } else { (0..40).collect() }))
+        }).collect();
+        assert_eq!(few.len(), crate::cache::Kind::ALL.len() + 5);
+        crate::export::run_all(&c, steps, &out.join("Favorites"), &p).unwrap();
+        crate::export::run_all(&c, few, &out, &p).unwrap();
+        let read = |f: &str| std::fs::read_to_string(out.join(f)).unwrap();
+        assert!(read("Favorites/items.json").contains("Abyssal whip") && read("Favorites/items.json").contains("Ring of stone"));
+        let before = read("npcs.json");
+        for d in ["models", "sprites", "textures"] {
+            assert!(out.join(d).read_dir().unwrap().count() > 5, "{d}");
+        }
+        // A disk that is nearly full: it stops and leaves finished files alone.
+        p.reserve.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        let e = crate::export::run_all(&c, crate::export::everything(false, crate::export::Sound::Ogg, [true; 6]), &out, &p).unwrap_err();
+        assert!(e.to_string().contains("free on this disk"), "{e:#}");
+        assert_eq!(read("npcs.json"), before);
+        // The export page in both new forms.
+        for choice in [6, 7] {
+            h.app.go(Page::Export, None);
+            h.app.export.choice = crate::cache::Kind::ALL.len() + choice;
+            h.settle();
+        }
+        std::fs::remove_dir_all(&out).unwrap();
     }
     #[test]
     #[ignore]

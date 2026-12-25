@@ -39,7 +39,7 @@ pub enum Command {
     },
     /// Print one thing as JSON
     Show { kind: String, id: u32 },
-    /// Export: one of the list kinds, or sprites, textures, models, sounds, music, raw:INDEX
+    /// Export: all, one of the list kinds, or sprites, textures, models, sounds, music, raw:INDEX
     Export {
         what: String,
         /// Only these numbers, for example 1-50,99
@@ -60,7 +60,7 @@ pub enum Command {
     Compare { old: PathBuf },
     /// Draws the window to a picture without opening it (for tests)
     #[command(hide = true)]
-    Shot { page: String, out: PathBuf, #[arg(default_value = "")] find: String, #[arg(long, default_value_t = 1280)] width: u32, #[arg(long, default_value_t = 800)] height: u32, #[arg(long)] light: bool, #[arg(long)] large: bool, #[arg(long)] click: Vec<String>, #[arg(long)] ground: Option<u32>, #[arg(long)] sky: Option<u32> },
+    Shot { page: String, out: PathBuf, #[arg(default_value = "")] find: String, #[arg(long, default_value_t = 1280)] width: u32, #[arg(long, default_value_t = 800)] height: u32, #[arg(long)] light: bool, #[arg(long)] large: bool, #[arg(long)] click: Vec<String>, #[arg(long)] ground: Option<u32>, #[arg(long)] sky: Option<u32>, #[arg(long)] star: Vec<String> },
 }
 
 pub fn kind(s: &str) -> Result<Kind> {
@@ -132,6 +132,27 @@ pub fn run(a: Args) -> Result<()> {
                 let f = f.unwrap_or("ogg");
                 Sound::ALL.into_iter().find(|s| s.ext() == f).ok_or_else(|| anyhow!("unknown sound format {f}"))
             };
+            if what == "all" {
+                let p = Progress::default();
+                let f = if f.is_some() { sound()? } else { Sound::Ogg };
+                if ids.is_some() || find.is_some() {
+                    bail!("--ids and --find do not work for all");
+                }
+                let steps = export::everything(false, f, [true; 6]);
+                let path = std::thread::scope(|s| {
+                    let t = s.spawn(|| export::run_all(&c, steps, &out, &p));
+                    while !t.is_finished() {
+                        eprint!("\r{}: {} of {}        ", p.step.lock().unwrap(), p.done.load(Relaxed), p.total.load(Relaxed));
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    t.join().unwrap()
+                });
+                let e = p.errors.lock().unwrap();
+                eprintln!("\n{} not in the cache, {} failed", p.missing.load(Relaxed), e.len());
+                e.iter().take(20).for_each(|e| eprintln!("  {e}"));
+                println!("{}", path?.display());
+                return Ok(());
+            }
             let w = match what.as_str() {
                 "sprites" => What::Sprites,
                 "textures" => What::Textures,

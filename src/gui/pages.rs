@@ -1,7 +1,7 @@
 //! What each page shows.
 use super::detail::{self, Data, Detail};
 use super::work::{self, Task};
-use super::{ACCENT, App, List, Page};
+use super::{ACCENT, App, List, Page, stage};
 use crate::cache::{Cache, Kind, Row, groups};
 use crate::core::{guess_ext, index_name};
 use crate::export::{self, Sound, What};
@@ -13,15 +13,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 pub struct ExportForm {
-    choice: usize,
+    pub choice: usize,
+    pub parts: [bool; 6],
     csv: bool,
     ids: String,
     raw: u8,
     pub download: bool,
+    /// Folder, time asked, free bytes.
+    free: Option<(PathBuf, f64, Option<u64>)>,
 }
 impl Default for ExportForm {
     fn default() -> Self {
-        Self { choice: 0, csv: false, ids: String::new(), raw: 2, download: false }
+        Self { choice: 0, parts: [true; 6], csv: false, ids: String::new(), raw: 2, download: false, free: None }
     }
 }
 
@@ -33,11 +36,36 @@ fn title(ui: &mut egui::Ui, t: &str) {
     ui.label(RichText::new(t).size(16.0).strong());
 }
 
+fn label_of(page: Page, row: &Row) -> String {
+    if row.title() == "(no name)" { format!("{} {}", page.single(), row.id) } else { row.title().to_string() }
+}
+/// A star that can be clicked. Empty ones are only shown when asked.
+fn star(ui: &mut egui::Ui, at: egui::Pos2, id: egui::Id, on: bool, show: bool) -> bool {
+    let r = ui.interact(egui::Rect::from_center_size(at, vec2(26.0, 26.0)), id.with("star"), Sense::click());
+    if on || show || r.hovered() {
+        let c = if on || r.hovered() { ACCENT } else { ui.visuals().weak_text_color() };
+        ui.painter().text(at, egui::Align2::CENTER_CENTER, if on { "★" } else { "☆" }, egui::FontId::proportional(17.0), c);
+    }
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Favorite"));
+    r.on_hover_text(if on { "Remove from favorites" } else { "Add to favorites" }).clicked()
+}
+/// Rough size of a full export in GB, measured on the cache of December 2026.
+/// The game itself keeps only the music that was played; with downloads it is all of it.
+fn sizes(f: Sound, download: bool) -> [f32; 6] {
+    let k = match f {
+        Sound::Ogg => 1.0,
+        Sound::Flac => 4.5,
+        Sound::Wav => 8.5,
+    };
+    [0.2, if download { 9.0 } else { 0.1 } * k, 0.1 * k, 27.0, 4.3, 3.1]
+}
+
 impl App {
     pub(super) fn content(&mut self, ui: &mut egui::Ui) {
         match self.page {
             Page::Settings => return self.settings_page(ui),
             Page::Home => return self.home(ui),
+            Page::Favorites => return self.favorites_page(ui),
             _ => {}
         }
         let Some(cache) = self.cache.clone() else { return self.home(ui) };
@@ -110,6 +138,7 @@ impl App {
             if !l.find.is_empty() && ui.button("✖").on_hover_text("Clear").clicked() {
                 l.find.clear();
             }
+            ui.toggle_value(&mut l.only_favorites, "★").on_hover_text("Only favorites");
             if let Some(Ok(rows)) = &l.rows {
                 if rows.iter().any(|r| r.note == "not downloaded") {
                     ui.checkbox(&mut l.hide_missing, "Only what is on this computer");
@@ -132,12 +161,13 @@ impl App {
             }
             Some(Ok(r)) => r.clone(),
         };
-        let want = (l.find.trim().to_lowercase(), l.hide_missing, l.picked.clone());
+        let want = (l.find.trim().to_lowercase(), l.hide_missing, l.picked.clone(), l.only_favorites.then(|| self.settings.favorites.ids(&page.key())));
         if l.applied.as_ref() != Some(&want) {
             let words: Vec<&str> = want.0.split_whitespace().collect();
             let number = want.0.parse::<u32>().ok();
             let hit = |r: &Row| {
                 (!want.1 || r.note != "not downloaded")
+                    && want.3.as_ref().is_none_or(|f| f.binary_search(&r.id).is_ok())
                     && want.2.iter().all(|(g, n)| r.tags.iter().any(|t| t.group == *g && t.name == *n))
                     && (number == Some(r.id) || words.iter().all(|w| r.find.contains(w)))
             };
@@ -244,8 +274,7 @@ impl App {
         }
     }
 
-    fn thumb(&mut self, ui: &egui::Ui, id: u32, r: egui::Rect) {
-        let page = self.page;
+    fn thumb(&mut self, ui: &egui::Ui, page: Page, id: u32, r: egui::Rect) {
         match self.thumbs.as_mut().and_then(|t| t.get(page, id)) {
             Some(Some(t)) => {
                 let s = t.resolution_vec2();
@@ -267,7 +296,7 @@ impl App {
         let l = self.lists.get_mut(&page).unwrap();
         let (n, selected) = (l.shown.len(), l.selected);
         if n == 0 {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Nothing matches this search").weak()));
+            ui.centered_and_justified(|ui| ui.label(RichText::new(if l.only_favorites && l.find.is_empty() { "No favorites here yet. Click the star of something to add it." } else { "Nothing matches this search" }).weak()));
             return;
         }
         let mut area = egui::ScrollArea::vertical().id_salt(page).auto_shrink([false, false]);
@@ -283,6 +312,7 @@ impl App {
         }
         let playing = self.now.as_ref().filter(|n| n.0 == page).map(|n| n.1);
         let mut play = None;
+        let key = page.key();
         ui.spacing_mut().item_spacing.y = 0.0;
         area.show_rows(ui, h, n, |ui, range| {
             for i in range {
@@ -298,7 +328,7 @@ impl App {
                 }
                 let mut x = r.left() + 10.0;
                 if page.has_thumbs() {
-                    self.thumb(ui, row.id, egui::Rect::from_center_size(egui::pos2(r.left() + 25.0, r.center().y), vec2(40.0, 40.0)));
+                    self.thumb(ui, page, row.id, egui::Rect::from_center_size(egui::pos2(r.left() + 25.0, r.center().y), vec2(40.0, 40.0)));
                     x += 44.0;
                 }
                 if matches!(page, Page::Music | Page::Sounds) {
@@ -311,19 +341,22 @@ impl App {
                     }
                     x += 30.0;
                 }
-                let right = ui.painter().text(egui::pos2(r.right() - 10.0, r.center().y - 7.0), egui::Align2::RIGHT_CENTER, row.id, egui::FontId::proportional(12.0), v.weak_text_color());
-                let note = ui.painter().text(egui::pos2(r.right() - 10.0, r.center().y + 9.0), egui::Align2::RIGHT_CENTER, &row.note, egui::FontId::proportional(11.0), v.weak_text_color());
+                let right = ui.painter().text(egui::pos2(r.right() - 34.0, r.center().y - 7.0), egui::Align2::RIGHT_CENTER, row.id, egui::FontId::proportional(12.0), v.weak_text_color());
+                let note = ui.painter().text(egui::pos2(r.right() - 34.0, r.center().y + 9.0), egui::Align2::RIGHT_CENTER, &row.note, egui::FontId::proportional(11.0), v.weak_text_color());
                 let clip = egui::Rect::from_min_max(egui::pos2(x, r.top()), egui::pos2(right.left().min(note.left()) - 8.0, r.bottom()));
                 let p = ui.painter_at(clip);
                 let sub = !row.internal.is_empty() && !row.name.is_empty();
                 let unnamed = row.title() == "(no name)";
-                let label = if unnamed { format!("{} {}", page.single(), row.id) } else { row.title().to_string() };
+                let label = label_of(page, row);
                 let col = if unnamed { v.weak_text_color() } else { v.text_color() };
                 p.text(egui::pos2(x, r.center().y - if sub { 8.0 } else { 0.0 }), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.5), col);
                 if sub {
                     p.text(egui::pos2(x, r.center().y + 9.0), egui::Align2::LEFT_CENTER, &row.internal, egui::FontId::proportional(11.0), v.weak_text_color());
                 }
-                if resp.clicked() {
+                let on = self.settings.favorites.has(&key, row.id);
+                if star(ui, egui::pos2(r.right() - 16.0, r.center().y), resp.id, on, resp.hovered() || selected == Some(row.id)) {
+                    self.settings.favorites.toggle(&key, row.id, &label_of(page, row));
+                } else if resp.clicked() {
                     self.lists.get_mut(&page).unwrap().selected = Some(row.id);
                 }
             }
@@ -340,7 +373,7 @@ impl App {
         let l = self.lists.get_mut(&page).unwrap();
         let (n, selected) = (l.shown.len(), l.selected);
         if n == 0 {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Nothing matches this search").weak()));
+            ui.centered_and_justified(|ui| ui.label(RichText::new(if l.only_favorites && l.find.is_empty() { "No favorites here yet. Click the star of something to add it." } else { "Nothing matches this search" }).weak()));
             return;
         }
         let mut area = egui::ScrollArea::vertical().id_salt(page).auto_shrink([false, false]);
@@ -350,6 +383,7 @@ impl App {
             }
         }
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        let key = page.key();
         area.show_rows(ui, size.y, n.div_ceil(cols), |ui, range| {
             for line in range {
                 ui.horizontal(|ui| {
@@ -367,7 +401,7 @@ impl App {
                         };
                         ui.painter().rect_filled(r, 8.0, fill);
                         let pic = egui::Rect::from_min_size(r.min + vec2(7.0, 6.0), vec2(r.width() - 14.0, 84.0));
-                        self.thumb(ui, row.id, pic);
+                        self.thumb(ui, page, row.id, pic);
                         let p = ui.painter_at(r.shrink2(vec2(6.0, 0.0)));
                         let mid = r.center().x;
                         if row.internal.is_empty() {
@@ -382,7 +416,10 @@ impl App {
                             p.galley(egui::pos2(mid, r.bottom() - 47.0), g, v.text_color());
                             p.text(egui::pos2(mid, r.bottom() - 11.0), egui::Align2::CENTER_CENTER, row.id, egui::FontId::proportional(11.0), v.weak_text_color());
                         }
-                        if resp.clicked() {
+                        let on = self.settings.favorites.has(&key, row.id);
+                        if star(ui, r.right_top() + vec2(-14.0, 14.0), resp.id, on, resp.hovered() || selected == Some(row.id)) {
+                            self.settings.favorites.toggle(&key, row.id, &label_of(page, row));
+                        } else if resp.clicked() {
                             self.lists.get_mut(&page).unwrap().selected = Some(row.id);
                         }
                         if !row.internal.is_empty() {
@@ -424,7 +461,15 @@ impl App {
             }
             Some(Ok(x)) => x,
         };
-        ui.add(egui::Label::new(RichText::new(&data.title).size(20.0).strong()).truncate());
+        ui.horizontal(|ui| {
+            let key = page.key();
+            let on = self.settings.favorites.has(&key, id);
+            let t = RichText::new(if on { "★" } else { "☆" }).size(19.0).color(if on { ACCENT } else { ui.visuals().weak_text_color() });
+            if ui.add(egui::Button::new(t).frame(false)).on_hover_text(if on { "Remove from favorites" } else { "Add to favorites" }).clicked() {
+                self.settings.favorites.toggle(&key, id, &data.title);
+            }
+            ui.add(egui::Label::new(RichText::new(&data.title).size(20.0).strong()).truncate());
+        });
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{} {id}", page.single())).weak());
             if !data.internal.is_empty() && data.internal != data.title {
@@ -723,44 +768,187 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------- favorites
+
+    /// What the favorites are as exports. Floors and skies have nothing of their own to save.
+    pub(super) fn favorite_steps(&self) -> Vec<export::Step> {
+        let mut out: Vec<export::Step> = vec![];
+        for (kind, m) in &self.settings.favorites.0 {
+            let Some(page) = Page::parse(kind) else { continue };
+            let what = match page {
+                Page::Transmogs | Page::Data(_) => {
+                    let k = if let Page::Data(k) = page { k } else { Kind::Item };
+                    if self.export.csv { What::Csv(k) } else { What::Json(k) }
+                }
+                Page::Music => What::Music(self.settings.sound()),
+                Page::Sounds => What::Sounds(self.settings.sound()),
+                Page::Models => What::Models,
+                Page::Sprites => What::Sprites,
+                Page::Textures => What::Textures,
+                Page::Files(i) => What::Raw(i),
+                _ => continue,
+            };
+            // Transmogrifications are items too: one file for both.
+            match out.iter_mut().find(|s| s.1 == what) {
+                Some(s) => {
+                    let ids = s.2.get_or_insert_default();
+                    ids.extend(m.keys());
+                    ids.sort();
+                    ids.dedup();
+                }
+                None => out.push((page.title().into(), what, Some(m.keys().copied().collect()))),
+            }
+        }
+        out
+    }
+
+    fn favorites_page(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            self.header(ui);
+            if !self.settings.favorites.is_empty() && ui.button("Export these...").clicked() {
+                self.export.choice = Kind::ALL.len() + 7;
+                self.go(Page::Export, None);
+            }
+        });
+        ui.add_space(8.0);
+        let all = self.settings.favorites.clone();
+        if all.is_empty() {
+            ui.label("Nothing here yet. Click the star next to something in a list, above its details, or in the Floor and Sky menus of the 3D view.");
+            return;
+        }
+        let (mut open, mut remove) = (None, None);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (kind, m) in &all.0 {
+                let page = Page::parse(kind);
+                let head = match (page, kind.as_str()) {
+                    (Some(Page::Files(i)), _) => format!("Files of {}", index_name(i)),
+                    (Some(p), _) => p.title().to_string(),
+                    (None, stage::GROUNDS) => "Floors".into(),
+                    (None, stage::SKIES) => "Skies".into(),
+                    _ => continue, // written by a newer version
+                };
+                title(ui, &format!("{head}  ({})", m.len()));
+                ui.add_space(4.0);
+                let cols = ((ui.available_width() + 8.0) / 268.0).floor().max(1.0) as usize;
+                let list: Vec<_> = m.iter().collect();
+                for line in list.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        for (id, name) in line {
+                            let (r, resp) = ui.allocate_exact_size(vec2(260.0, 48.0), Sense::click());
+                            if !ui.is_rect_visible(r) {
+                                continue;
+                            }
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name.as_str()));
+                            let v = ui.visuals().clone();
+                            ui.painter().rect_filled(r, 8.0, if resp.hovered() { v.widgets.hovered.weak_bg_fill } else { v.faint_bg_color });
+                            let mut x = r.left() + 12.0;
+                            if let Some(p) = page.filter(|p| p.has_thumbs()) {
+                                self.thumb(ui, p, **id, egui::Rect::from_center_size(egui::pos2(r.left() + 27.0, r.center().y), vec2(40.0, 40.0)));
+                                x += 42.0;
+                            }
+                            let p = ui.painter_at(egui::Rect::from_min_max(egui::pos2(x, r.top()), egui::pos2(r.right() - 32.0, r.bottom())));
+                            p.text(egui::pos2(x, r.center().y - 8.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), v.text_color());
+                            p.text(egui::pos2(x, r.center().y + 10.0), egui::Align2::LEFT_CENTER, id, egui::FontId::proportional(11.0), v.weak_text_color());
+                            if star(ui, egui::pos2(r.right() - 17.0, r.center().y), resp.id, true, true) {
+                                remove = Some((kind.clone(), **id));
+                            } else if resp.clicked() {
+                                open = Some((page, kind.clone(), **id));
+                            }
+                        }
+                    });
+                }
+                ui.add_space(12.0);
+            }
+        });
+        if let Some((kind, id)) = remove {
+            self.settings.favorites.toggle(&kind, id, "");
+        }
+        match open {
+            Some((Some(p), _, id)) => self.go(p, Some(id)),
+            Some((None, kind, id)) => {
+                let a = &mut self.settings.around;
+                if kind == stage::SKIES { a.sky = stage::SkyKind::Dome(id) } else { a.floor = stage::FloorKind::Ground(id) }
+                self.say("Chosen for the 3D view", false);
+            }
+            None => {}
+        }
+    }
+
     // --------------------------------------------------------------- export
 
     fn export_page(&mut self, ui: &mut egui::Ui, cache: Arc<Cache>) {
         ui.horizontal(|ui| self.header(ui));
         ui.add_space(8.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let names: Vec<String> = Kind::ALL
-                .iter()
-                .map(|k| k.plural().to_string())
-                .chain(["Music", "Sound effects", "3D models", "Sprites", "Textures", "Raw files"].map(String::from))
-                .collect();
+            let mut names: Vec<String> = Kind::ALL.iter().map(|k| k.plural().to_string()).collect();
+            names.extend(["Music", "Sound effects", "3D models", "Sprites", "Textures", "Raw files", "Everything", "Favorites"].map(String::from));
             let k = Kind::ALL.len();
             card(ui, |ui| {
                 ui.set_width(ui.available_width());
                 title(ui, "What");
                 ui.horizontal_wrapped(|ui| {
-                    for (i, n) in names.iter().enumerate() {
+                    for i in [k + 6, k + 7] {
+                        ui.selectable_value(&mut self.export.choice, i, RichText::new(&names[i]).strong());
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (i, n) in names.iter().enumerate().take(k + 6) {
                         ui.selectable_value(&mut self.export.choice, i, n);
                     }
                 });
                 ui.add_space(6.0);
                 let c = self.export.choice;
                 title(ui, "How");
-                if c < k {
-                    ui.radio_value(&mut self.export.csv, false, "JSON with everything");
-                    ui.radio_value(&mut self.export.csv, true, "CSV table for Excel and other spreadsheets (simple fields only)");
-                } else if c <= k + 1 {
+                let all = c == k + 6;
+                if all {
+                    let gb = sizes(self.settings.sound(), self.export.download);
+                    for (i, n) in export::PARTS.iter().enumerate() {
+                        ui.checkbox(&mut self.export.parts[i], format!("{n}  (about {:.1} GB)", gb[i]));
+                    }
+                    let sum: f32 = (0..6).filter(|i| self.export.parts[*i]).map(|i| gb[i]).sum();
+                    // Asked now and then, not for every picture.
+                    let now = ui.input(|i| i.time);
+                    if self.export.free.as_ref().is_none_or(|f| f.0 != self.settings.out || now - f.1 > 3.0) {
+                        self.export.free = Some((self.settings.out.clone(), now, export::free_space(&self.settings.out)));
+                    }
+                    if let Some(free) = self.export.free.as_ref().and_then(|f| f.2) {
+                        let free = free as f32 / 1e9;
+                        let t = format!("About {sum:.0} GB together, {free:.0} GB free on that disk");
+                        if sum + 1.5 > free {
+                            ui.colored_label(ui.visuals().warn_fg_color, t + ". This may not fit: leave something out or choose another disk. The export stops before the disk is full.");
+                        } else {
+                            ui.label(t);
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+                if c == k + 7 {
+                    let n: usize = self.favorite_steps().iter().map(|s| s.2.as_ref().map_or(0, Vec::len)).sum();
+                    ui.label(match n {
+                        0 => "There is nothing to export among your favorites yet.".to_string(),
+                        _ => format!("{n} favorites, into a folder called Favorites. Items, NPCs and the like become data; their 3D models are saved from the viewer."),
+                    });
+                }
+                if c < k || (all && self.export.parts[0]) || c == k + 7 {
+                    ui.radio_value(&mut self.export.csv, false, "Data as JSON with everything");
+                    ui.radio_value(&mut self.export.csv, true, "Data as CSV table for Excel and other spreadsheets (simple fields only)");
+                }
+                if c == k || c == k + 1 || (all && (self.export.parts[1] || self.export.parts[2])) || c == k + 7 {
+                    ui.add_space(4.0);
                     for f in Sound::ALL {
                         let mut on = self.settings.sound();
                         if ui.radio_value(&mut on, f, f.label()).clicked() {
                             self.settings.sound = f.ext().into();
                         }
                     }
-                } else if c == k + 2 {
+                }
+                if c == k + 2 {
                     ui.label("GLB files with textures, for Blender and other 3D programs");
-                } else if c < k + 5 {
+                }
+                if c == k + 3 || c == k + 4 {
                     ui.label("PNG files with transparency");
-                } else {
+                }
+                if c == k + 5 {
                     ui.label("Unpacked files exactly as the game stores them");
                     egui::ComboBox::from_id_salt("raw").width(240.0).height(500.0).selected_text(format!("{}  {}", self.export.raw, index_name(self.export.raw))).show_ui(ui, |ui| {
                         if let Some(Ok(info)) = &self.info {
@@ -771,11 +959,13 @@ impl App {
                     });
                 }
                 ui.add_space(6.0);
-                title(ui, "Which");
-                ui.horizontal(|ui| {
-                    ui.label("Numbers");
-                    ui.add(egui::TextEdit::singleline(&mut self.export.ids).hint_text("all, or for example 1-50, 99").desired_width(260.0));
-                });
+                if c < k + 6 {
+                    title(ui, "Which");
+                    ui.horizontal(|ui| {
+                        ui.label("Numbers");
+                        ui.add(egui::TextEdit::singleline(&mut self.export.ids).hint_text("all, or for example 1-50, 99").desired_width(260.0));
+                    });
+                }
                 if cache.live.is_some() {
                     ui.checkbox(&mut self.export.download, "Also download from Jagex what is not on this computer (can be several gigabytes)");
                 }
@@ -792,6 +982,15 @@ impl App {
             let running = self.job.as_ref().is_some_and(|j| !j.progress.finished.load(Relaxed));
             if ui.add_enabled_ui(!running, |ui| ui.add_sized(vec2(150.0, 34.0), egui::Button::new(RichText::new("Start export").strong().size(15.0)))).inner.clicked() {
                 let c = self.export.choice;
+                let out = self.settings.out.clone();
+                if c == k + 6 || c == k + 7 {
+                    let steps = if c == k + 6 { export::everything(self.export.csv, self.settings.sound(), self.export.parts) } else { self.favorite_steps() };
+                    if steps.is_empty() {
+                        return self.say("There is nothing chosen to export", true);
+                    }
+                    let dir = if c == k + 6 { out } else { out.join("Favorites") };
+                    return self.start_job(names[c].clone(), steps, dir);
+                }
                 let what = match c {
                     c if c < k && self.export.csv => What::Csv(Kind::ALL[c]),
                     c if c < k => What::Json(Kind::ALL[c]),
@@ -804,10 +1003,10 @@ impl App {
                 };
                 let ids = self.export.ids.trim();
                 if ids.is_empty() {
-                    self.start_job(names[c].clone(), what, None);
+                    self.start_job(names[c].clone(), vec![(names[c].clone(), what, None)], out);
                 } else {
                     match crate::cli::parse_ids(ids) {
-                        Ok(i) => self.start_job(names[c].clone(), what, Some(i)),
+                        Ok(i) => self.start_job(names[c].clone(), vec![(names[c].clone(), what, Some(i))], out),
                         Err(_) => self.say("Numbers must look like 1-50, 99", true),
                     }
                 }
