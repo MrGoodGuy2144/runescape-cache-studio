@@ -69,6 +69,10 @@ fn draw(c: &Cache, (page, id): Key) -> Result<Img> {
             return Ok(all.into_iter().find(|i| i.w > 0 && i.h > 0).unwrap_or(Img::new(1, 1)).shrink_to(THUMB * 2));
         }
         Page::Textures => return Ok(c.texture(id, THUMB * 2)?.shrink_to(THUMB * 2)),
+        Page::Transmogs => {
+            let t = crate::transmog::one(c, id).ok_or_else(|| anyhow::anyhow!("not on the list"))?;
+            crate::transmog::thing_model(c, &t, 0)?
+        }
         Page::Models => c.model(id)?,
         Page::Data(k) => c.config_model(k, id)?,
         _ => anyhow::bail!("no picture"),

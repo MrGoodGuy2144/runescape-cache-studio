@@ -10,6 +10,10 @@ pub struct Vertex {
     /// Jagex packed HSL colour.
     pub hsl: u16,
     pub alpha: u8,
+    /// Bone group for classic animations plus one; 0 never moves.
+    pub bone: u16,
+    /// Bones and their weights (together 255) for skeletal animations.
+    pub skin: [(u16, u8); 4],
 }
 #[derive(Clone, Debug, Default)]
 pub struct Part {
@@ -106,9 +110,18 @@ impl Model {
         }
         r.take(n * 4)?; // tangents
         for x in v.iter_mut() {
-            x.uv = [half(r.u16le()?), half(r.u16le()?)];
+            // The only numbers here with the high byte first.
+            x.uv = [half(r.u16()?), half(r.u16()?)];
         }
         Ok(first)
+    }
+
+    fn read_bones(&mut self, r: &mut Reader, first: usize, n: usize) -> Result<()> {
+        let mut ids = Reader::new(r.take(n * 2)?);
+        for v in self.verts.iter_mut().skip(first).take(n) {
+            v.bone = ids.u16le()?.wrapping_add(1);
+        }
+        Ok(())
     }
 
     /// Version 4 and up: one vertex list shared by all parts.
@@ -126,14 +139,23 @@ impl Model {
             self.read_verts(r, n, floats)?;
         }
         if flags & 8 != 0 {
-            r.take(n * 2)?;
+            self.read_bones(r, 0, n)?;
         }
         if flags & 32 != 0 {
-            for _ in 0..n {
+            for i in 0..n {
                 let k = r.u16le()? as usize;
-                r.take(k * 2)?;
-                let k = r.u16le()? as usize;
-                r.take(k)?;
+                let mut ids = Reader::new(r.take(k * 2)?);
+                let k2 = r.u16le()? as usize;
+                let weights = r.take(k2)?;
+                if let Some(v) = self.verts.get_mut(i) {
+                    let mut left = 255u8;
+                    for (slot, w) in v.skin.iter_mut().zip(weights).take(k) {
+                        // A weight of zero means: all that is left.
+                        let w = if *w == 0 { left } else { (*w).min(left) };
+                        *slot = (ids.u16le()?, w);
+                        left -= w;
+                    }
+                }
             }
         }
         if flags & 1 != 0 {
@@ -188,11 +210,24 @@ impl Model {
         let n = r.u16le()? as usize;
         let first = self.read_verts(r, n, false)?;
         if flags & 8 != 0 {
-            r.take(n * 2)?;
+            self.read_bones(r, first, n)?;
         }
         if flags & 32 != 0 {
             let k = r.u32le()? as usize;
-            r.take(k.saturating_mul(3))?;
+            let mut ids = Reader::new(r.take(k.saturating_mul(2))?);
+            let mut weights = Reader::new(r.take(k)?);
+            for v in &mut self.verts[first..] {
+                let mut left = 255u8;
+                for slot in &mut v.skin {
+                    let (id, w) = (ids.u16le()?, weights.u8()?);
+                    let real = if w == 0 { left } else { w.min(left) };
+                    *slot = (id, real);
+                    left -= real;
+                    if w == 0 {
+                        break;
+                    }
+                }
+            }
         }
         ensure!(index.iter().all(|i| (*i as usize) < n), "model refers to a missing vertex");
         for (f, tri) in index.chunks(3).enumerate() {
@@ -209,7 +244,15 @@ impl Model {
         Ok(())
     }
 
-    pub fn merge(&mut self, o: Model) {
+    pub fn merge(&mut self, mut o: Model) {
+        // Where two parts touch they must move together, or a gap opens: the first one decides.
+        let key = |v: &Vertex| v.pos.map(f32::to_bits);
+        let seam: std::collections::HashMap<_, _> = self.verts.iter().filter(|v| v.bone > 0).map(|v| (key(v), v.bone)).collect();
+        for v in &mut o.verts {
+            if let Some(b) = seam.get(&key(v)) {
+                v.bone = *b;
+            }
+        }
         let first = self.verts.len() as u32;
         self.verts.extend(o.verts);
         self.parts.extend(o.parts.into_iter().map(|mut p| {

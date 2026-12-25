@@ -200,6 +200,38 @@ materials?flags&4:[u8]{value:u8,entries:[u8]{a:u16,b:u16,from:u16@material,to:u1
 colours?flags&8:[u8]{value:u8,entries:[u8]{a:u16,b:u16,from:u16@colour,to:u16@colour}},\
 tints?flags&16:[u8]{value:u8,entries:[u8]{a:u16,b:u16,tint:u32}},default:u16}";
 
+/// Which animation is used for standing, walking and so on.
+const ANIMSET: &str = "
+1 stand_walk {stand:v32@animation,walk:v32@animation}
+2 walk_2 v32@animation
+3 walk_3 v32@animation
+4 walk_4 v32@animation
+5 walk_5 v32@animation
+6 run v32@animation
+7 run_back v32@animation
+8 run_left v32@animation
+9 run_right v32@animation
+26 unknown_26 {a:u8,b:u8}
+27 unknown_27 v32@animation
+38 turn v32@animation
+39 turn_other_way v32@animation
+40 walk_back v32@animation
+41 walk_left v32@animation
+42 walk_right v32@animation
+43 extra_43 v32@animation
+44 extra_44 v32@animation
+45 extra_45 v32@animation
+46 extra_46 v32@animation
+47 extra_47 v32@animation
+48 extra_48 v32@animation
+49 extra_49 v32@animation
+50 extra_50 v32@animation
+51 extra_51 v32@animation
+52 stand_variations [u8]{animation:v32@animation,weight:u8,unknown:u8}
+53 unknown_53 yes
+54 unknown_54 {a:u8,b:u8}
+";
+
 const ITEM: &str = "
 1 model v32@model
 2 name str
@@ -623,7 +655,7 @@ macro_rules! schemas {
         S.get_or_init(|| Schema::parse($t))
     })* };
 }
-schemas! { item ITEM npc NPC object OBJECT enums ENUM structs STRUCT param PARAM quest QUEST
+schemas! { item ITEM animset ANIMSET npc NPC object OBJECT enums ENUM structs STRUCT param PARAM quest QUEST
 achievement ACHIEVEMENT effect EFFECT }
 
 #[cfg(test)]
@@ -638,7 +670,7 @@ mod tests {
         assert_eq!(item().field_ty("model").unwrap().target(), Some("model"));
         assert!(item().decode(&[17, 0]).is_err());
         assert!(item().decode(&[2, 65]).is_err());
-        for s in [npc(), object(), enums(), structs(), param(), quest(), achievement(), effect()] {
+        for s in [npc(), object(), enums(), structs(), param(), quest(), achievement(), effect(), animset()] {
             assert!(s.decode(&[0]).unwrap().is_empty());
         }
     }

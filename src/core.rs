@@ -273,6 +273,7 @@ pub fn guess_ext(d: &[u8]) -> &'static str {
 
 /// Index numbers used by the tool.
 pub mod idx {
+    pub const SKELETONS: u8 = 1;
     pub const CONFIG: u8 = 2;
     pub const INTERFACES: u8 = 3;
     pub const SPRITES: u8 = 8;
@@ -281,12 +282,15 @@ pub mod idx {
     pub const ENUMS: u8 = 17;
     pub const NPCS: u8 = 18;
     pub const ITEMS: u8 = 19;
+    pub const ANIMATIONS: u8 = 20;
     pub const EFFECTS: u8 = 21;
     pub const STRUCTS: u8 = 22;
     pub const MATERIALS: u8 = 26;
     pub const MUSIC: u8 = 40;
     pub const MODELS: u8 = 47;
+    pub const FRAMES: u8 = 48;
     pub const TEXTURES_DDS: u8 = 52;
+    pub const SKELETAL: u8 = 56;
     pub const TEXTURES_RAW: u8 = 54;
     pub const ACHIEVEMENTS: u8 = 57;
     pub const NAMES: u8 = 67;

@@ -1,12 +1,16 @@
 //! The right-hand side: everything about the selected thing.
 use super::work::{Task, camera_for, take, to_texture};
 use super::Page;
+use super::stage::Stage;
+use super::viewer::{Act, Named, Shown, Viewer};
+use crate::anim::Motion;
 use crate::cache::{Cache, Kind, var_type};
 use crate::core::{guess_ext, idx};
 use crate::image2d::Img;
 use crate::model::hsl_to_rgb;
 use crate::raster::{Camera, Scene};
 use crate::schema::Ty;
+use crate::transmog;
 use anyhow::Result;
 use eframe::egui::{self, Color32, RichText, Sense, vec2};
 use serde_json::Value;
@@ -27,6 +31,9 @@ pub struct Data {
     /// Why there is no 3D view, when one could be expected.
     pub scene: Option<Result<Arc<Scene>>>,
     pub camera: Camera,
+    looks: Vec<(String, Vec<u32>)>,
+    own: Named,
+    act: Option<Act>,
     pub images: Vec<Img>,
     pub files: Vec<(u32, Vec<u8>)>,
 }
@@ -36,6 +43,9 @@ pub struct Detail {
     task: Option<Task<Result<Data>>>,
     pub data: Option<Result<Data>>,
     pub view: View,
+    pub viewer: Viewer,
+    cache: Arc<Cache>,
+    play: bool,
     pub textures: Vec<egui::TextureHandle>,
     pub frame: usize,
     pub entry: usize,
@@ -45,10 +55,15 @@ pub struct Detail {
 /// A 3D view that can be turned with the mouse.
 pub struct View {
     pub cam: Camera,
-    start: Camera,
-    shown: Option<(Camera, [usize; 2], usize, egui::TextureHandle)>,
+    pub start: Camera,
+    shown: Option<(Key, usize, egui::TextureHandle)>,
     pub spin: bool,
+    /// Drawing time of a full-size picture in seconds, to pick a size that plays smoothly.
+    cost: f32,
 }
+
+/// Everything a picture depends on.
+type Key = (Camera, [usize; 2], Option<(u32, u32)>, *const Scene, u32);
 
 const MAX_LINES: usize = 4000;
 
@@ -145,6 +160,9 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
         json: String::new(),
         scene: None,
         camera: camera_for(c, page, id),
+        looks: vec![],
+        own: vec![],
+        act: None,
         images: vec![],
         files: vec![],
     };
@@ -193,10 +211,22 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
                     _ => walk(c, 0, k, v, schema.field_ty(k), &mut d.lines),
                 }
             }
+            if kind == Kind::Item && transmog::has(id) {
+                d.lines.insert(0, Line { depth: 0, key: "transmogrification".into(), value: "Show what it turns the player into".into(), link: Some((Page::Transmogs, id)), colour: None });
+            }
             d.json = serde_json::to_string_pretty(&nice)?;
             match kind {
                 Kind::Item | Kind::Npc | Kind::Object | Kind::Effect => {
-                    d.scene = Some(c.config_model(kind, id).map(|m| Arc::new(c.scene(m, 512))));
+                    d.scene = Some(c.config_model(kind, id).map(|m| {
+                        let mut s = c.scene(m, 512);
+                        // Creatures may float above the ground or reach into it.
+                        if kind == Kind::Npc {
+                            s.floor = 0.0;
+                        }
+                        Arc::new(s)
+                    }));
+                    d.looks = c.looks(kind, id);
+                    d.own = c.own_animations(kind, id);
                 }
                 Kind::Quest | Kind::Achievement => {
                     if let Some(s) = raw.get("sprite").and_then(|v| v.as_u64()) {
@@ -205,6 +235,42 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
                 }
                 _ => {}
             }
+        }
+        Page::Transmogs => {
+            let t = transmog::all(c)?.into_iter().find(|t| t.item == id).ok_or_else(|| anyhow::anyhow!("item {id} is not a known transmogrification"))?;
+            let item = c.config(Kind::Item, id)?;
+            let text = |k: &str| item.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            d.internal = c.internal("item", id).unwrap_or_default();
+            d.title = text("name");
+            let link = |key: &str, value: String, to| Line { depth: 0, key: key.into(), value, link: Some(to), colour: None };
+            d.lines.push(link("item", format!("{}  ({id})", d.title), (Page::Data(Kind::Item), id)));
+            for k in ["examine", "description"] {
+                if !text(k).is_empty() {
+                    info(&mut d, k, text(k));
+                }
+            }
+            info(&mut d, "category", t.list.into());
+            for (k, v) in transmog::notes(&t) {
+                info(&mut d, k, v.into());
+            }
+            let names: Vec<String> = t.things.iter().map(|x| transmog::thing_name(c, *x)).collect();
+            for (x, n) in t.things.iter().zip(&names) {
+                let (kind, i) = x.place();
+                d.lines.push(link("turns into", format!("{n}  ({i})"), (kind.map_or(Page::Models, Page::Data), i)));
+            }
+            for (k, x) in [("change", t.start), ("change back", t.back)] {
+                if let Some(x) = x {
+                    info(&mut d, &format!("{k}: animation"), format!("{}  ({})", c.internal("animation", x.player).unwrap_or_default(), x.player));
+                    if let Some(e) = x.effect_for(0) {
+                        d.lines.push(link(&format!("{k}: effect"), format!("{}  ({e})", c.internal("effect", e).unwrap_or_default()), (Page::Data(Kind::Effect), e)));
+                    }
+                }
+            }
+            let person = super::viewer::person();
+            d.scene = Some(transmog::show(c, &t, 0, person, 512).map(|(s, w)| {
+                d.act = Some(Act::new(t, names, person, w));
+                Arc::new(s)
+            }));
         }
         Page::Models => {
             d.internal = c.internal("model", id).unwrap_or_default();
@@ -268,14 +334,18 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
 }
 
 impl Detail {
-    pub fn new(ctx: &egui::Context, cache: Arc<Cache>, page: Page, id: u32) -> Self {
-        let task = Task::new(ctx, move || load(&cache, page, id));
+    pub fn new(ctx: &egui::Context, cache: Arc<Cache>, page: Page, id: u32, play: bool) -> Self {
+        let c = cache.clone();
+        let task = Task::new(ctx, move || load(&c, page, id));
         Self {
             page,
             id,
             task: Some(task),
             data: None,
-            view: View { cam: Camera::default(), start: Camera::default(), shown: None, spin: false },
+            view: View { cam: Camera::default(), start: Camera::default(), shown: None, spin: false, cost: 0.0 },
+            viewer: Viewer::default(),
+            cache,
+            play,
             textures: vec![],
             frame: 0,
             entry: 0,
@@ -283,11 +353,16 @@ impl Detail {
         }
     }
     pub fn busy(&self) -> bool {
-        self.task.is_some()
+        self.task.is_some() || self.viewer.busy()
     }
     pub fn update(&mut self, ctx: &egui::Context) {
-        if let Some(r) = take(&mut self.task) {
-            if let Ok(d) = &r {
+        self.viewer.update();
+        if let Some(mut r) = take(&mut self.task) {
+            if let Ok(d) = &mut r {
+                if let Some(Ok(s)) = &d.scene {
+                    self.viewer = Viewer::new(ctx, &self.cache, s.clone(), std::mem::take(&mut d.looks), std::mem::take(&mut d.own), self.play);
+                    self.viewer.act = d.act.take();
+                }
                 self.view.cam = d.camera;
                 self.view.start = d.camera;
                 self.textures = d.images.iter().take(512).map(|i| to_texture(ctx, "sprite", i)).collect();
@@ -298,7 +373,8 @@ impl Detail {
 }
 
 impl View {
-    pub fn ui(&mut self, ui: &mut egui::Ui, scene: &Scene, height: f32) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, s: &Shown, height: f32, anim: Option<(&dyn Motion, f32)>, playing: bool, stage: &Stage) {
+        let scene = &*s.scene;
         let size = vec2(ui.available_width(), height);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let ppp = ui.pixels_per_point();
@@ -327,27 +403,40 @@ impl View {
             moving = true;
             ui.ctx().request_repaint();
         }
-        let px = [(size.x * ppp) as usize, (size.y * ppp) as usize].map(|v| v.clamp(1, 2400));
-        let aa = if moving { 1 } else { 2 };
-        let same = self.shown.as_ref().is_some_and(|s| s.0 == self.cam && s.1 == px && s.2 >= aa);
-        if !same {
-            let img = scene.render(px[0], px[1], &self.cam, aa);
+        // A big window on a slow computer: draw smaller while something moves.
+        let fast = moving || playing;
+        let k = if fast && self.cost > 0.02 { (0.02 / self.cost).sqrt().max(0.3) } else { 1.0 };
+        let px = [size.x * ppp * k, size.y * ppp * k].map(|v| (v as usize).clamp(1, 2400));
+        let aa = if fast { 1 } else { 2 };
+        let key: Key = (self.cam, px, anim.map(|(a, t)| (a.key(), t.to_bits())), scene, stage.version);
+        if !self.shown.as_ref().is_some_and(|s| s.0 == key && s.1 >= aa) {
+            let begin = std::time::Instant::now();
+            let pose = anim.map(|(a, t)| a.pose(&scene.model, &s.rest, t));
+            let mut img = scene.render_posed(px[0], px[1], &self.cam, aa, pose.as_deref());
+            stage.backdrop.paint_blocks(&mut img, scene, &self.cam, if fast { 2 } else { 1 });
+            if aa == 1 {
+                let full = begin.elapsed().as_secs_f32() / (k * k);
+                self.cost = if self.cost == 0.0 { full } else { self.cost * 0.8 + full * 0.2 };
+            }
             let c = egui::ColorImage::from_rgba_unmultiplied([img.w, img.h], &img.px);
             match &mut self.shown {
                 Some(s) => {
-                    s.3.set(c, egui::TextureOptions::LINEAR);
-                    (s.0, s.1, s.2) = (self.cam, px, aa);
+                    s.2.set(c, egui::TextureOptions::LINEAR);
+                    (s.0, s.1) = (key, aa);
                 }
-                None => self.shown = Some((self.cam, px, aa, ui.ctx().load_texture("view", c, egui::TextureOptions::LINEAR))),
+                None => self.shown = Some((key, aa, ui.ctx().load_texture("view", c, egui::TextureOptions::LINEAR))),
             }
-            if aa == 1 {
+            if moving {
                 ui.ctx().request_repaint(); // draw it smooth once the movement stops
             }
+        }
+        if playing {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(25));
         }
         ui.painter().rect_filled(rect, 8.0, ui.visuals().extreme_bg_color);
         if let Some(s) = &self.shown {
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            ui.painter().image(s.3.id(), rect, uv, Color32::WHITE);
+            ui.painter().image(s.2.id(), rect, uv, Color32::WHITE);
         }
         resp.on_hover_text("Drag to turn, right-drag to move, scroll to zoom, double-click to reset");
     }

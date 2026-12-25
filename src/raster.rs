@@ -22,9 +22,11 @@ impl MipMap {
 /// A model with everything needed to draw it.
 pub struct Scene {
     pub model: Model,
-    pub surfaces: HashMap<i32, Surface>,
+    pub surfaces: HashMap<i32, std::sync::Arc<Surface>>,
     pub centre: [f32; 3],
     pub radius: f32,
+    /// Height of the ground it stands on.
+    pub floor: f32,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Camera {
@@ -43,7 +45,7 @@ impl Default for Camera {
 }
 
 impl Scene {
-    pub fn new(model: Model, surfaces: HashMap<i32, Surface>) -> Self {
+    pub fn new(model: Model, surfaces: HashMap<i32, std::sync::Arc<Surface>>) -> Self {
         let (lo, hi) = model.bounds();
         let centre = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
         let used = model.parts.iter().flat_map(|p| &p.index);
@@ -54,13 +56,21 @@ impl Scene {
             })
             .fold(1.0, f32::max)
             .sqrt();
-        Self { model, surfaces, centre, radius }
+        Self { model, surfaces, centre, radius, floor: lo[1] }
+    }
+    /// Another model with the same materials, seen from another place.
+    pub fn with(&self, model: Model, centre: [f32; 3], radius: f32) -> Scene {
+        Scene { model, surfaces: self.surfaces.clone(), centre, radius, floor: 0.0 }
     }
 
     /// Transparent background, `aa` is the number of samples per side of a pixel.
     pub fn render(&self, w: usize, h: usize, cam: &Camera, aa: usize) -> Img {
+        self.render_posed(w, h, cam, aa, None)
+    }
+    /// The same with other positions and normals for the vertices.
+    pub fn render_posed(&self, w: usize, h: usize, cam: &Camera, aa: usize, pose: Option<&[([f32; 3], [f32; 3])]>) -> Img {
         let (w, h) = (w.max(1), h.max(1));
-        let big = self.draw(w * aa, h * aa, cam);
+        let big = self.draw(w * aa, h * aa, cam, pose);
         if aa == 1 {
             return big;
         }
@@ -89,7 +99,7 @@ impl Scene {
         out
     }
 
-    fn draw(&self, w: usize, h: usize, cam: &Camera) -> Img {
+    fn draw(&self, w: usize, h: usize, cam: &Camera, pose: Option<&[([f32; 3], [f32; 3])]>) -> Img {
         let (sy, cy) = cam.yaw.sin_cos();
         let (sp, cp) = (-cam.pitch).sin_cos(); // positive looks down from above
         let (sr, cr) = cam.roll.sin_cos();
@@ -116,10 +126,12 @@ impl Scene {
             .model
             .verts
             .par_iter()
-            .map(|v| {
-                let q = turn(std::array::from_fn(|i| v.pos[i] - self.centre[i]));
+            .enumerate()
+            .map(|(i, v)| {
+                let (pos, normal) = pose.and_then(|p| p.get(i).copied()).unwrap_or((v.pos, v.normal));
+                let q = turn(std::array::from_fn(|i| pos[i] - self.centre[i]));
                 let iz = 1.0 / (q[2] + dist).max(self.radius * 0.05);
-                let n = turn(v.normal);
+                let n = turn(normal);
                 let d = (0..3).map(|i| n[i] * light[i]).sum::<f32>();
                 let len = n.iter().map(|x| x * x).sum::<f32>().sqrt();
                 let shade = if len < 0.01 { 1.0 } else { 0.62 + 0.55 * (d / len).max(-0.35) };
@@ -139,9 +151,14 @@ impl Scene {
             .collect();
 
         // See-through parts are drawn last.
-        let mut parts: Vec<_> = self.model.parts.iter().map(|p| (self.surfaces.get(&p.material), p)).collect();
-        let glass = |s: &Option<&Surface>| s.is_some_and(|s| s.material.alpha == 2);
-        parts.sort_by_key(|(s, _)| glass(s));
+        let mut parts: Vec<_> = self.model.parts.iter().map(|p| (self.surfaces.get(&p.material).map(|s| &**s), p)).collect();
+        let glass = |s: &Option<&Surface>, p: &crate::model::Part| match s.map_or(0, |s| s.material.alpha) {
+            2 => true,
+            // Plain colours can be see-through as well.
+            0 => p.index.first().is_some_and(|i| (1..250).contains(&self.model.verts[*i as usize].alpha)),
+            _ => false,
+        };
+        parts.sort_by_key(|(s, p)| glass(s, p));
 
         const BAND: usize = 32;
         let mut img = Img::new(w, h);
@@ -152,7 +169,7 @@ impl Scene {
             for (surface, part) in &parts {
                 let tex = surface.filter(|_| cam.textures).and_then(|s| s.texture.as_ref());
                 let mat = surface.map(|s| s.material);
-                let blend = glass(surface);
+                let blend = glass(surface, part);
                 for t in part.index.as_chunks::<3>().0 {
                     let [a, b, c] = t.map(|i| &verts[i as usize]);
                     let ymin = a.p[1].min(b.p[1]).min(c.p[1]);

@@ -1,4 +1,6 @@
+pub mod anim;
 pub mod audio;
+pub mod backdrop;
 pub mod cache;
 pub mod cli;
 pub mod core;
@@ -10,3 +12,4 @@ pub mod model;
 pub mod raster;
 pub mod schema;
 pub mod source;
+pub mod transmog;

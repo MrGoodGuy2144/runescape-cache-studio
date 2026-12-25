@@ -1,5 +1,5 @@
 //! What each page shows.
-use super::detail::{self, Detail};
+use super::detail::{self, Data, Detail};
 use super::work::{self, Task};
 use super::{ACCENT, App, List, Page};
 use crate::cache::{Cache, Kind, Row, groups};
@@ -68,12 +68,23 @@ impl App {
             l.task = Some(Task::new(&ctx, move || {
                 let rows = match page {
                     Page::Data(k) => cache.list(k)?.to_vec(),
+                    Page::Transmogs => crate::transmog::rows(&cache)?,
                     Page::Music => cache.tracks()?,
                     p => cache.index_rows(p.index())?,
                 };
                 let g = groups(&rows);
                 Ok((rows, g))
             }));
+        }
+        // The large view hides the list. Things without a 3D model still show it.
+        let has_view = |d: &Detail| d.data.as_ref().is_none_or(|x| matches!(x, Ok(Data { scene: Some(Ok(_)), .. })));
+        if self.large && self.detail.as_ref().is_some_and(has_view) {
+            ui.horizontal(|ui| self.header(ui));
+            self.detail_side(ui);
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.large = false;
+            }
+            return;
         }
         ui.horizontal(|ui| {
             self.header(ui);
@@ -221,6 +232,7 @@ impl App {
             let k = Kind::ALL.len();
             self.export.choice = match page {
                 Page::Data(kind) => Kind::ALL.iter().position(|x| *x == kind).unwrap_or(0),
+                Page::Transmogs => Kind::ALL.iter().position(|x| *x == Kind::Item).unwrap_or(0),
                 Page::Music => k,
                 Page::Sounds => k + 1,
                 Page::Models => k + 2,
@@ -434,20 +446,10 @@ impl App {
                     }
                 }
             }
-            if let Some(Ok(s)) = &data.scene {
-                if ui.button("Save 3D model").on_hover_text("GLB file for Blender and other 3D programs").clicked() {
-                    let c = cache.clone();
-                    self.save_file(name("glb"), move || {
-                        let m = match page {
-                            Page::Data(k) => c.config_model(k, id)?,
-                            _ => c.model(id)?,
-                        };
-                        export::glb(&c.scene(m, 2048))
-                    });
-                }
-                if ui.button("Save picture").on_hover_text("PNG as seen below, 1600 x 1600, transparent").clicked() {
-                    let (s, cam) = (s.clone(), d.view.cam);
-                    self.save_file(name("png"), move || s.render(1600, 1600, &cam, 2).png());
+            if let Some(Ok(_)) = &data.scene {
+                let t = if self.large { "Smaller view" } else { "Large view" };
+                if ui.button(t).on_hover_text("Esc also closes the large view").clicked() {
+                    self.large = !self.large;
                 }
             }
             if let Some(i) = data.images.get(d.frame) {
@@ -469,15 +471,17 @@ impl App {
         });
         ui.add_space(4.0);
         match &data.scene {
-            Some(Ok(s)) => {
-                let h = (ui.available_height() * 0.52).clamp(160.0, 900.0);
-                d.view.ui(ui, s, h);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut d.view.cam.textures, "Textures");
-                    ui.checkbox(&mut d.view.cam.wire, "Wireframe");
-                    ui.checkbox(&mut d.view.spin, "Turn");
-                    ui.label(RichText::new(format!("{} triangles", s.model.triangles())).weak());
-                });
+            Some(Ok(_)) => {
+                let h = if self.large { (ui.available_height() - 112.0).max(160.0) } else { (ui.available_height() * 0.5).clamp(160.0, 900.0) };
+                if let Some(what) = d.viewer.ui(ui, &cache, page, id, &mut d.view, h, &mut self.stage, &mut self.settings) {
+                    let c = ui.visuals().extreme_bg_color;
+                    if let Some((ext, make)) = d.viewer.save(&cache, page, id, &d.view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), what) {
+                        self.save_file(name(ext), make);
+                    }
+                }
+                if self.large {
+                    return None;
+                }
             }
             Some(Err(e)) => {
                 ui.label(RichText::new(format!("No 3D view: {e:#}")).weak());
@@ -834,6 +838,12 @@ impl App {
                     ui.selectable_value(&mut self.settings.zoom, z, format!("{:.0} %", z * 100.0));
                 }
             });
+        });
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "3D view");
+            ui.checkbox(&mut self.settings.play, "Play animations as soon as something is shown");
         });
         ui.add_space(10.0);
         card(ui, |ui| {

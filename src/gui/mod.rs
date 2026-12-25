@@ -1,7 +1,9 @@
 //! The window.
 mod detail;
+mod viewer;
 mod pages;
 pub mod shot;
+mod stage;
 mod work;
 
 use crate::audio::{Pcm, Player};
@@ -31,6 +33,7 @@ fn accent(ui: &egui::Ui) -> Color32 {
 pub enum Page {
     Home,
     Data(Kind),
+    Transmogs,
     Models,
     Sprites,
     Textures,
@@ -46,6 +49,7 @@ impl Page {
         match self {
             Page::Home => "Overview",
             Page::Data(k) => k.plural(),
+            Page::Transmogs => "Transmogrifications",
             Page::Models => "3D models",
             Page::Sprites => "Sprites",
             Page::Textures => "Textures",
@@ -68,6 +72,7 @@ impl Page {
             Page::Data(Kind::Enum) => "Enum",
             Page::Data(Kind::Struct) => "Struct",
             Page::Data(Kind::Param) => "Parameter",
+            Page::Transmogs => "Item",
             Page::Models => "Model",
             Page::Sprites => "Sprite",
             Page::Textures => "Texture",
@@ -84,7 +89,7 @@ impl Page {
     }
     fn has_thumbs(self) -> bool {
         use Kind::*;
-        self.is_grid() || matches!(self, Page::Data(Item | Npc | Object | Effect | Quest | Achievement))
+        self.is_grid() || self == Page::Transmogs || matches!(self, Page::Data(Item | Npc | Object | Effect | Quest | Achievement))
     }
     fn index(self) -> u8 {
         match self {
@@ -100,7 +105,7 @@ impl Page {
     }
     /// Page by the name used on the command line.
     pub fn parse(s: &str) -> Option<Page> {
-        let all = [Page::Home, Page::Models, Page::Sprites, Page::Textures, Page::Music, Page::Sounds, Page::Compare, Page::Export, Page::Settings];
+        let all = [Page::Home, Page::Transmogs, Page::Models, Page::Sprites, Page::Textures, Page::Music, Page::Sounds, Page::Compare, Page::Export, Page::Settings];
         let short = |p: &Page| format!("{p:?}").to_lowercase();
         if let Some(i) = s.strip_prefix("files:") {
             return Some(Page::Files(i.parse().ok()?));
@@ -122,11 +127,15 @@ pub struct Settings {
     pub repeat: bool,
     pub out: PathBuf,
     pub sound: String,
+    /// Play animations by themselves.
+    pub play: bool,
+    /// Floor and sky of the 3D view.
+    pub around: stage::Around,
 }
 impl Default for Settings {
     fn default() -> Self {
         let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
-        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into() }
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default() }
     }
 }
 impl Settings {
@@ -186,6 +195,8 @@ pub struct App {
     forward: Vec<(Page, Option<u32>)>,
     lists: HashMap<Page, List>,
     detail: Option<Detail>,
+    /// Only the selected thing, without the list.
+    large: bool,
     thumbs: Option<Thumbs>,
     focus_find: bool,
     message: Option<(String, bool, f64)>,
@@ -206,6 +217,7 @@ pub struct App {
     report_task: Option<Task<Result<Report>>>,
     report_find: String,
     export: pages::ExportForm,
+    stage: stage::Stage,
 }
 
 fn style(ctx: &egui::Context, light: bool) {
@@ -274,6 +286,7 @@ impl App {
             forward: vec![],
             lists: HashMap::new(),
             detail: None,
+            large: false,
             thumbs: None,
             focus_find: false,
             message: None,
@@ -292,6 +305,7 @@ impl App {
             report_task: None,
             report_find: String::new(),
             export: Default::default(),
+            stage: Default::default(),
             settings,
         };
         a.player.set_volume(a.settings.volume);
@@ -374,6 +388,7 @@ impl App {
             || self.count_task.is_some()
             || self.report_task.is_some()
             || self.lists.values().any(|l| l.task.is_some())
+            || self.stage.busy()
             || self.detail.as_ref().is_some_and(|d| d.busy())
             || self.thumbs.as_ref().is_some_and(|t| t.busy())
     }
@@ -386,6 +401,7 @@ impl App {
                     c.download.store(self.settings.download, Relaxed);
                     let c = Arc::new(c);
                     self.thumbs = Some(Thumbs::new(&ctx, c.clone()));
+                    self.stage = Default::default();
                     self.cache = Some(c.clone());
                     self.info_task = Some(Task::new(&ctx, move || {
                         let mut v = vec![];
@@ -436,7 +452,7 @@ impl App {
         if let (Some(c), true) = (&self.cache, self.page.is_list()) {
             match self.lists.get(&self.page).and_then(|l| l.selected) {
                 Some(id) if self.detail.as_ref().is_none_or(|d| (d.page, d.id) != (self.page, id)) => {
-                    self.detail = Some(Detail::new(&ctx, c.clone(), self.page, id));
+                    self.detail = Some(Detail::new(&ctx, c.clone(), self.page, id, self.settings.play));
                 }
                 None => self.detail = None,
                 _ => {}
@@ -444,6 +460,9 @@ impl App {
         }
         if let Some(d) = &mut self.detail {
             d.update(&ctx);
+            if let (Some(c), true) = (&self.cache, d.viewer.shown.is_some()) {
+                self.stage.update(&ctx, c, &self.settings.around);
+            }
         }
         if let Some(r) = take(&mut self.loading) {
             match r.and_then(|p| self.player.play(Arc::new(p))) {
@@ -540,6 +559,9 @@ impl App {
     }
 
     fn save_file(&mut self, name: String, make: impl FnOnce() -> Result<Vec<u8>> + Send + 'static) {
+        if !self.persist {
+            return self.say(format!("Would save {name}"), false); // tests must not open dialogs
+        }
         self.save_task = Some(work::dialog(&self.ctx, move || {
             let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else { return Ok(None) };
             write_file(&path, &make()?)?;
@@ -597,7 +619,7 @@ impl App {
                 let groups: [(&str, Vec<Page>); 4] = [
                     ("", vec![Page::Home]),
                     ("GAME DATA", Kind::ALL.map(Page::Data).to_vec()),
-                    ("MEDIA", vec![Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures]),
+                    ("MEDIA", vec![Page::Transmogs, Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures]),
                     ("TOOLS", vec![files, Page::Compare, Page::Export, Page::Settings]),
                 ];
                 for (name, list) in groups {

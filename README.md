@@ -12,7 +12,17 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   parameters, with search, readable properties and links between them.
 - **Categories:** filter items by type, worn slot or game group, NPCs by level, objects by action, quests by
   difficulty, length, series or age, and more. Filters combine, and the result can be exported.
-- **3D view** of every model, with textures. Save as GLB (Blender) or as a transparent picture.
+- **3D view** of every model, with textures, wireframe and a large view. Put it on tiles, a plain
+  colour or any of the game's own grounds, with one of the game's skies behind it.
+- **Animations:** NPCs, objects and effects move by themselves. Pick any other animation made for
+  the same skeleton, or type a number; pause, slow down or drag through it. Chat heads, worn
+  items and the shapes of an object can be chosen too.
+- **Transmogrifications:** every item that turns the player into something else, with a man or woman
+  changing into each of its forms. The game's own animation is used where the files have one; for the
+  rest a puff of smoke is added. The files do not say which item belongs to which form, so that list
+  is part of the program; guesses are marked.
+- **Save models** as GLB (Blender, also with bones and animation), STL (3D printing), a
+  transparent PNG or a looping GIF.
 - **Music:** all titled tracks with a player. Save as OGG, FLAC or WAV with tags.
 - **Sound effects, sprites, textures** and every raw file.
 - **What changed:** save a snapshot, compare after an update, or compare two cache folders.

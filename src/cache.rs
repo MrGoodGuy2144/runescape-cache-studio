@@ -1,4 +1,5 @@
 //! The game's data on top of a [`Source`]: names, lists, details, pictures, models and sound.
+use crate::anim::{self, Animation, Sequence, Skeleton};
 use crate::audio::{self, Chunk, Pcm};
 use crate::core::*;
 use crate::image2d::{self, Img};
@@ -270,8 +271,8 @@ pub fn groups(rows: &[Row]) -> Groups {
     };
     order.into_iter().map(menu).filter(|m| !m.1.is_empty()).collect()
 }
-const GROUPS: [&str; 15] =
-    ["Type", "Category", "Subcategory", "Worn on", "Difficulty", "Length", "Series", "Age", "Level", "Action", "Access", "Properties", "Game group", "Values", "Name"];
+const GROUPS: [&str; 17] =
+    ["Type", "Category", "Subcategory", "Worn on", "Difficulty", "Length", "Series", "Age", "Level", "Action", "Access", "Properties", "Game group", "Values", "Name", "In the game's menu", "Transform animation"];
 
 /// Grand Exchange categories. The numbers are in the game data, the names are not.
 const GE: [&str; 51] = [
@@ -306,7 +307,7 @@ fn worn_on(slot: u32) -> &'static str {
     }
 }
 /// First letter large, the rest small, no underscores.
-fn nice(s: &str) -> String {
+pub fn nice(s: &str) -> String {
     let s = s.replace('_', " ").to_lowercase();
     let mut c = s.trim().chars();
     c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
@@ -343,6 +344,7 @@ pub struct Cache {
     recent: Mutex<(u64, HashMap<(u8, u32), (u64, Entries)>)>,
     names: Mutex<HashMap<u32, Arc<Names>>>,
     param_ids: Mutex<Option<HashMap<String, u32>>>,
+    by_skeleton: Mutex<Option<HashMap<u32, Vec<u32>>>>,
     lists: Mutex<HashMap<Kind, Arc<Vec<Row>>>>,
     pub errors: Mutex<BTreeMap<Kind, Vec<String>>>,
 }
@@ -375,6 +377,7 @@ impl Cache {
             recent: Default::default(),
             names: Default::default(),
             param_ids: Default::default(),
+            by_skeleton: Default::default(),
             lists: Default::default(),
             errors: Default::default(),
         }
@@ -398,6 +401,12 @@ impl Cache {
         self.table_of(false, index)
     }
 
+    /// Like [`Self::fetch`], but never downloads: for reading through very many files.
+    fn fetch_local(&self, index: u8, id: u32) -> Result<(Vec<u8>, Vec<u32>, bool)> {
+        let info = self.table(index)?.files.get(&id).cloned();
+        let raw = self.src.file(index, id, info.as_ref())?.ok_or_else(|| anyhow!("file {index}/{id} is not here"))?;
+        Ok((raw, info.map(|i| i.entries).unwrap_or_default(), self.src.nxt_layout()))
+    }
     /// Raw file, its entry numbers and whether it uses the NXT archive layout.
     fn fetch(&self, index: u8, id: u32) -> Result<(Vec<u8>, Vec<u32>, bool)> {
         let info = self.table(index).ok().and_then(|t| t.files.get(&id).cloned());
@@ -449,6 +458,13 @@ impl Cache {
         lock(&self.names).insert(file, n.clone());
         n
     }
+    pub fn names_of(&self, kind: Kind, id: u32) -> Option<String> {
+        self.names(kind.names()).get(id)
+    }
+    /// One more than the highest NPC number.
+    pub fn last_npc(&self) -> u32 {
+        self.table(Kind::Npc.index()).ok().and_then(|t| t.files.keys().max().map(|a| (a + 1) * 128)).unwrap_or(0)
+    }
     pub fn internal(&self, target: &str, id: u32) -> Option<String> {
         self.names(name_file(target)?).get(id)
     }
@@ -487,7 +503,7 @@ impl Cache {
     }
 
     /// The keys and values of an enum.
-    fn enum_values(&self, id: u32) -> Result<BTreeMap<i64, Value>> {
+    pub fn enum_values(&self, id: u32) -> Result<BTreeMap<i64, Value>> {
         let m = self.config(Kind::Enum, id)?;
         let long = ["text_values", "number_values"].iter().find_map(|k| m.get(*k)?.as_array().cloned());
         let short = ["text_list", "number_list"].iter().find_map(|k| m.get(*k)?["values"].as_array().cloned());
@@ -760,7 +776,7 @@ impl Cache {
             .filter_map(|m| {
                 let material = self.material(m as u32).ok()?;
                 let texture = material.texture.and_then(|t| self.texture(t, max_texture).ok()).map(MipMap::new);
-                Some((m, Surface { material, texture }))
+                Some((m, Arc::new(Surface { material, texture })))
             })
             .collect();
         Scene::new(model, surfaces)
@@ -808,6 +824,181 @@ impl Cache {
         let mut whole = Model::default();
         for i in ids {
             whole.merge(self.model(i)?);
+        }
+        whole.recolour(&pairs(&m, "recolour"), &pairs(&m, "retexture"));
+        Ok(whole)
+    }
+
+    // ------------------------------------------------------------ animations
+
+    pub fn sequence(&self, id: u32) -> Result<Sequence> {
+        let list = self.entries(idx::ANIMATIONS, id >> 7)?;
+        let d = list.iter().find(|e| e.0 == id & 127).ok_or_else(|| anyhow!("animation {id} does not exist"))?;
+        Sequence::parse(&d.1).with_context(|| format!("animation {id}"))
+    }
+    /// All animation numbers.
+    pub fn animation_ids(&self) -> Result<Vec<u32>> {
+        let t = self.table(idx::ANIMATIONS)?;
+        Ok(t.files.iter().flat_map(|(a, f)| f.entries.iter().map(move |e| a << 7 | e)).collect())
+    }
+    pub fn animation(&self, id: u32) -> Result<Animation> {
+        let s = self.sequence(id)?;
+        if let Some(f) = s.skeletal {
+            let d = self.file(idx::SKELETAL, f)?;
+            let sk = self.skeleton(anim::curves_skeleton(&d)?)?;
+            return Animation::from_curves(id, &s, &d, sk);
+        }
+        let mut frames = HashMap::new();
+        for a in s.frames.iter().map(|f| f.2).collect::<BTreeSet<_>>() {
+            for (n, d) in self.entries(idx::FRAMES, a as u32)?.iter() {
+                frames.insert((a, *n as u16), d.clone());
+            }
+        }
+        let first = s.frames.iter().find_map(|f| frames.get(&(f.2, f.1))).ok_or_else(|| anyhow!("this animation has no frames"))?;
+        let skeleton = anim::frame_skeleton(first)?;
+        Animation::from_frames(id, &s, skeleton, self.skeleton(skeleton)?, &frames)
+    }
+    fn skeleton(&self, id: u32) -> Result<Arc<Skeleton>> {
+        Ok(Arc::new(Skeleton::parse(&self.file(idx::SKELETONS, id)?).with_context(|| format!("skeleton {id}"))?))
+    }
+    /// All animations made for one skeleton. The first call reads through all frame files.
+    pub fn animations_with(&self, skeleton: u32) -> Result<Vec<(u32, String)>> {
+        let mut all = lock(&self.by_skeleton);
+        if all.is_none() {
+            let list: Vec<(u32, Sequence)> = self.animation_ids()?.into_iter().filter_map(|i| Some((i, self.sequence(i).ok()?))).collect();
+            let place = |s: &Sequence| s.skeletal.map(|f| (idx::SKELETAL, f)).or_else(|| s.frames.first().map(|f| (idx::FRAMES, f.2 as u32)));
+            let files: BTreeSet<(u8, u32)> = list.iter().filter_map(|(_, s)| place(s)).collect();
+            let of: HashMap<(u8, u32), u32> = files
+                .into_par_iter()
+                .filter_map(|(i, f)| {
+                    let (raw, ids, nxt) = self.fetch_local(i, f).ok()?;
+                    let e = if i == idx::SKELETAL { unpack(&raw).ok()? } else { split(unpack(&raw).ok()?, &ids, nxt).ok()?.into_iter().next()?.1 };
+                    Some(((i, f), anim::frame_skeleton(&e).ok()?))
+                })
+                .collect();
+            let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
+            for (id, s) in &list {
+                if let Some(k) = place(s).and_then(|p| of.get(&p)) {
+                    map.entry(*k).or_default().push(*id);
+                }
+            }
+            *all = Some(map);
+        }
+        let ids = all.as_ref().and_then(|m| m.get(&skeleton)).cloned().unwrap_or_default();
+        Ok(ids.into_iter().map(|i| (i, self.internal("animation", i).unwrap_or_default())).collect())
+    }
+    /// The animations a thing uses by itself: name and number.
+    pub fn own_animations(&self, kind: Kind, id: u32) -> Vec<(String, u32)> {
+        let Ok(m) = self.config(kind, id) else { return vec![] };
+        let mut out: Vec<(String, u32)> = vec![];
+        let mut add = |name: &str, v: &Value| {
+            if let Some(a) = v.as_u64().map(|a| a as u32).filter(|a| *a != 0x7fff && *a != 0xffff && *a != 0x7fff_ffff) {
+                if !out.iter().any(|x| x.1 == a) {
+                    out.push((nice(name), a));
+                }
+            }
+        };
+        if let Some(a) = m.get("animation") {
+            add("Animation", a);
+        }
+        for (i, a) in m.get("animations").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            add(&format!("Animation {}", i + 1), &a["animation"]);
+        }
+        let set = num(&m, "animation_set").and_then(|s| {
+            let list = self.entries(idx::CONFIG, 32).ok()?;
+            schema::animset().decode(&list.iter().find(|e| e.0 == s)?.1).ok()
+        });
+        for (k, v) in set.iter().flatten() {
+            match v {
+                Value::Object(o) if k == "stand_walk" => o.iter().filter(|x| matches!(x.0.as_str(), "stand" | "walk")).for_each(|(k, v)| add(k, v)),
+                Value::Array(l) => l.iter().enumerate().for_each(|(i, v)| add(&format!("stand variation {}", i + 1), &v["animation"])),
+                Value::Object(_) => {}
+                v => add(k, v),
+            }
+        }
+        let first = |n: &str| ["Animation", "Stand", "Walk", "Run"].iter().position(|p| n.starts_with(p)).unwrap_or(9);
+        out.sort_by_key(|x| first(&x.0));
+        out
+    }
+    /// Animations of the things that are made with a model.
+    pub fn animations_of_model(&self, model: u32) -> Result<Vec<(String, u32)>> {
+        let mut out: Vec<(String, u32)> = vec![];
+        for kind in [Kind::Npc, Kind::Object, Kind::Effect] {
+            for r in self.list(kind)?.iter() {
+                let Ok(m) = self.config(kind, r.id) else { continue };
+                let groups = m.get("models").and_then(Value::as_array);
+                let hit = num(&m, "model") == Some(model)
+                    || numbers(m.get("models")).contains(&model)
+                    || groups.is_some_and(|g| g.iter().any(|g| numbers(g.get("models")).contains(&model)));
+                if hit {
+                    for (n, a) in self.own_animations(kind, r.id) {
+                        if out.len() < 200 && !out.iter().any(|x| x.1 == a) {
+                            out.push((format!("{}, {}", r.title(), n.to_lowercase()), a));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Animations of talking heads, those of people first.
+    pub fn chat_animations(&self) -> Vec<(String, u32)> {
+        let ids = self.animation_ids().unwrap_or_default();
+        let mut out: Vec<(String, u32)> = ids.into_iter().filter_map(|i| Some((self.internal("animation", i).filter(|n| n.contains("_CHATHEAD") || n.contains("_CHAT_") || n.starts_with("CHAT"))?, i))).collect();
+        out.sort_by_key(|x| !x.0.starts_with("HUMAN"));
+        out
+    }
+
+    /// The different models of one thing, such as a chat head or the shapes of a wall.
+    pub fn looks(&self, kind: Kind, id: u32) -> Vec<(String, Vec<u32>)> {
+        let Ok(m) = self.config(kind, id) else { return vec![] };
+        let mut out = vec![];
+        match kind {
+            Kind::Npc => out.push(("Chat head".to_string(), numbers(m.get("head_models")))),
+            Kind::Item => {
+                for (name, keys) in [
+                    ("Worn, male", ["male_model", "male_model_2", "male_model_3"]),
+                    ("Worn, female", ["female_model", "female_model_2", "female_model_3"]),
+                    ("Chat head, male", ["male_head", "male_head_2", ""]),
+                    ("Chat head, female", ["female_head", "female_head_2", ""]),
+                ] {
+                    out.push((name.to_string(), keys.iter().filter_map(|k| num(&m, k)).collect()));
+                }
+            }
+            Kind::Object => {
+                let groups = m.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
+                if groups.len() > 1 {
+                    let shape = |n: u64| match n {
+                        0 => "Wall",
+                        1 => "Wall corner, diagonal",
+                        2 => "Wall corner",
+                        3 => "Wall pillar",
+                        4..=8 => "Wall decoration",
+                        9 => "Diagonal wall",
+                        10 => "Standard",
+                        11 => "Standard, diagonal",
+                        12..=21 => "Roof",
+                        22 => "Floor decoration",
+                        _ => "Shape",
+                    };
+                    out.extend(groups.iter().map(|g| {
+                        let n = g["shape"].as_u64().unwrap_or(0);
+                        (format!("{} ({n})", shape(n)), numbers(g.get("models")))
+                    }));
+                }
+            }
+            _ => {}
+        }
+        out.retain(|x| !x.1.is_empty());
+        out
+    }
+    /// The model of one of the [`Self::looks`].
+    pub fn look_model(&self, kind: Kind, id: u32, models: &[u32]) -> Result<Model> {
+        let m = self.config(kind, id)?;
+        let mut whole = Model::default();
+        for i in models {
+            whole.merge(self.model(*i)?);
         }
         whole.recolour(&pairs(&m, "recolour"), &pairs(&m, "retexture"));
         Ok(whole)

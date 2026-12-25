@@ -60,7 +60,7 @@ pub enum Command {
     Compare { old: PathBuf },
     /// Draws the window to a picture without opening it (for tests)
     #[command(hide = true)]
-    Shot { page: String, out: PathBuf, #[arg(default_value = "")] find: String, #[arg(long, default_value_t = 1280)] width: u32, #[arg(long, default_value_t = 800)] height: u32, #[arg(long)] light: bool },
+    Shot { page: String, out: PathBuf, #[arg(default_value = "")] find: String, #[arg(long, default_value_t = 1280)] width: u32, #[arg(long, default_value_t = 800)] height: u32, #[arg(long)] light: bool, #[arg(long)] large: bool, #[arg(long)] click: Vec<String>, #[arg(long)] ground: Option<u32>, #[arg(long)] sky: Option<u32> },
 }
 
 pub fn kind(s: &str) -> Result<Kind> {

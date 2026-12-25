@@ -19,8 +19,8 @@ fn main() -> anyhow::Result<()> {
     let a = cli::Args::parse();
     match a.command {
         None => gui::run(a.cache, a.live),
-        Some(cli::Command::Shot { page, out, find, width, height, light }) => {
-            let o = gui::shot::Shot { page, find, size: [width, height], cache: a.cache, light };
+        Some(cli::Command::Shot { page, out, find, width, height, light, large, click, ground, sky }) => {
+            let o = gui::shot::Shot { page, find, size: [width, height], cache: a.cache, light, large, click, around: [ground, sky] };
             rsct::source::write_file(&out, &gui::shot::shoot(&o)?.png()?)
         }
         Some(_) => cli::run(a),

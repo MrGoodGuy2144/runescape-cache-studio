@@ -1,13 +1,16 @@
 //! Writing things to disk: single files and whole collections.
+use crate::anim::{Animation, IDENTITY, Mat, Motion, Rest, mul, shift, split};
 use crate::audio;
+use crate::backdrop::Backdrop;
 use crate::cache::{Cache, Kind};
 use crate::core::{guess_ext, idx};
-use crate::model::hsl_to_rgb;
-use crate::raster::Scene;
+use crate::model::{Model, Vertex, hsl_to_rgb};
+use crate::raster::{Camera, Scene};
 use crate::source::write_file;
 use anyhow::{Result, anyhow, bail};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -254,6 +257,10 @@ pub fn run(c: &Cache, what: What, ids: Option<Vec<u32>>, dir: &Path, p: &Progres
 
 /// One self-contained glTF binary, opens in Blender, Windows 3D Viewer and most engines.
 pub fn glb(s: &Scene) -> Result<Vec<u8>> {
+    glb_moving(s, None)
+}
+/// The same with an animation and its name. Every bone of the game becomes one joint.
+pub fn glb_moving(s: &Scene, anim: Option<(&Animation, &str)>) -> Result<Vec<u8>> {
     let m = &s.model;
     if m.parts.is_empty() {
         bail!("this model has nothing to draw");
@@ -297,6 +304,79 @@ pub fn glb(s: &Scene) -> Result<Vec<u8>> {
     let v = add(&mut bin, floats(&mut { colours }), Some(34962));
     access.push(json!({"bufferView": v, "componentType": 5126, "count": n, "type": "VEC4"}));
 
+    let mut rig = None;
+    if let Some((a, name)) = anim {
+        let rest = Rest::new(m);
+        // Joints in use, and the middle of what each one moves.
+        let of = |v: &Vertex| if a.is_skeletal() { if v.skin[0].1 == 0 { [(u16::MAX, 255), (0, 0), (0, 0), (0, 0)] } else { v.skin } } else { [(v.bone, 255), (0, 0), (0, 0), (0, 0)] };
+        let mut joints: BTreeMap<u16, ([f64; 3], f64)> = BTreeMap::new();
+        for v in &m.verts {
+            for (b, w) in of(v).into_iter().filter(|x| x.1 > 0) {
+                let j = joints.entry(b).or_default();
+                (0..3).for_each(|i| j.0[i] += v.pos[i] as f64 * w as f64);
+                j.1 += w as f64;
+            }
+        }
+        let number: HashMap<u16, u16> = joints.keys().enumerate().map(|(i, b)| (*b, i as u16)).collect();
+        let list: Vec<(u16, [f32; 3])> = joints.iter().map(|(b, (p, w))| (*b, p.map(|x| (x / w) as f32))).collect();
+        let ids = m.verts.iter().flat_map(|v| of(v).map(|(b, w)| if w > 0 { number[&b] } else { 0 })).flat_map(u16::to_le_bytes).collect();
+        let v = add(&mut bin, ids, Some(34962));
+        access.push(json!({"bufferView": v, "componentType": 5123, "count": n, "type": "VEC4"}));
+        let v = add(&mut bin, m.verts.iter().flat_map(|v| of(v).map(|x| x.1)).collect(), Some(34962));
+        access.push(json!({"bufferView": v, "componentType": 5121, "normalized": true, "count": n, "type": "VEC4"}));
+        let flip = |p: [f32; 3]| [p[0] * SCALE, p[1] * SCALE, -p[2] * SCALE];
+        let inverse = list.iter().flat_map(|(_, c)| {
+            let c = flip(*c);
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -c[0], -c[1], -c[2], 1.0]
+        });
+        let v = add(&mut bin, floats(&mut { inverse }), None);
+        access.push(json!({"bufferView": v, "componentType": 5126, "count": list.len(), "type": "MAT4"}));
+        let bind = access.len() - 1;
+
+        let steps = ((a.length * 25.0).ceil() as usize).clamp(1, 5000);
+        let times: Vec<f32> = (0..=steps).map(|i| a.length * i as f32 / steps as f32).collect();
+        let v = add(&mut bin, floats(&mut times.iter().copied()), None);
+        access.push(json!({"bufferView": v, "componentType": 5126, "count": times.len(), "type": "SCALAR", "min": [0.0], "max": [a.length]}));
+        let clock = access.len() - 1;
+        let poses: Vec<Vec<Mat>> = times.par_iter().map(|t| a.bones(&rest, t.min(a.length - 1e-4))).collect();
+        let (mut nodes, mut channels, mut samplers) = (vec![], vec![], vec![]);
+        for (i, (b, c)) in list.iter().enumerate() {
+            let mut last = [0.0, 0.0, 0.0, 1.0];
+            let moves: Vec<_> = poses
+                .iter()
+                .map(|p| {
+                    let mut m = mul(p.get(*b as usize).unwrap_or(&IDENTITY), &shift(*c));
+                    // Mirrored like the model itself.
+                    for (r, k) in [(0, 2), (1, 2), (2, 0), (2, 1), (2, 3)] {
+                        m[r][k] = -m[r][k];
+                    }
+                    let (t, mut q, s) = split(&m);
+                    if (0..4).map(|i| q[i] * last[i]).sum::<f32>() < 0.0 {
+                        q = q.map(|x| -x);
+                    }
+                    last = q;
+                    (t.map(|x| x * SCALE), q, s)
+                })
+                .collect();
+            let name = if *b == u16::MAX || (*b == 0 && !a.is_skeletal()) { "still".into() } else { format!("bone {b}") };
+            nodes.push(json!({"name": name, "translation": moves[0].0, "rotation": moves[0].1, "scale": moves[0].2}));
+            let mut channel = |path: &str, ty: &str, data: Vec<Vec<f32>>| {
+                if data.iter().all(|d| d.iter().zip(&data[0]).all(|(a, b)| (a - b).abs() < 1e-6)) {
+                    return;
+                }
+                let v = add(&mut bin, floats(&mut data.iter().flatten().copied()), None);
+                access.push(json!({"bufferView": v, "componentType": 5126, "count": data.len(), "type": ty}));
+                samplers.push(json!({"input": clock, "output": access.len() - 1, "interpolation": "LINEAR"}));
+                channels.push(json!({"sampler": samplers.len() - 1, "target": {"node": i + 2, "path": path}}));
+            };
+            channel("translation", "VEC3", moves.iter().map(|m| m.0.to_vec()).collect());
+            channel("rotation", "VEC4", moves.iter().map(|m| m.1.to_vec()).collect());
+            channel("scale", "VEC3", moves.iter().map(|m| m.2.to_vec()).collect());
+        }
+        let name = if name.is_empty() { format!("animation {}", a.id) } else { name.to_string() };
+        rig = Some((nodes, bind, (!channels.is_empty()).then(|| json!([{"name": name, "channels": channels, "samplers": samplers}]))));
+    }
+
     let (mut prims, mut mats, mut texs, mut images) = (vec![], vec![], vec![], vec![]);
     for p in &m.parts {
         let index: Vec<u8> = p.index.as_chunks::<3>().0.iter().flat_map(|t| [t[0], t[2], t[1]]).flat_map(|i| i.to_le_bytes()).collect();
@@ -323,6 +403,10 @@ pub fn glb(s: &Scene) -> Result<Vec<u8>> {
         }
         mats.push(mat);
         let mut attr = json!({"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2});
+        if rig.is_some() {
+            attr["JOINTS_0"] = json!(4);
+            attr["WEIGHTS_0"] = json!(5);
+        }
         // Vertex colours would wrongly tint materials that ignore them.
         if surface.is_none_or(|s| s.material.tinted) {
             attr["COLOR_0"] = json!(3);
@@ -338,6 +422,17 @@ pub fn glb(s: &Scene) -> Result<Vec<u8>> {
         "meshes": [{"primitives": prims}], "materials": mats,
         "accessors": access, "bufferViews": views, "buffers": [{"byteLength": bin.len()}],
     });
+    if let Some((joints, bind, moves)) = rig {
+        let numbers: Vec<usize> = (2..joints.len() + 2).collect();
+        let mut nodes = vec![json!({"mesh": 0, "skin": 0, "name": "model"}), json!({"name": "bones", "children": numbers})];
+        nodes.extend(joints);
+        doc["nodes"] = json!(nodes);
+        doc["scenes"] = json!([{"nodes": [0, 1]}]);
+        doc["skins"] = json!([{"joints": numbers, "skeleton": 1, "inverseBindMatrices": bind}]);
+        if let Some(m) = moves {
+            doc["animations"] = m;
+        }
+    }
     if !images.is_empty() {
         doc["images"] = json!(images);
         doc["textures"] = json!(texs);
@@ -356,6 +451,71 @@ pub fn glb(s: &Scene) -> Result<Vec<u8>> {
     out.extend((bin.len() as u32).to_le_bytes());
     out.extend(b"BIN\0");
     out.extend(bin);
+    Ok(out)
+}
+
+/// Only the shape, for 3D printers: one tile is 40 mm, z points up.
+pub fn stl(m: &Model, pose: Option<&[([f32; 3], [f32; 3])]>) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; 84];
+    let title = b"RuneScape Cache Studio";
+    out[..title.len()].copy_from_slice(title);
+    let at = |i: u32| {
+        let p = pose.map_or(m.verts[i as usize].pos, |p| p[i as usize].0);
+        [p[0], p[2], p[1]].map(|x| x * 40.0 / 512.0)
+    };
+    let mut n = 0u32;
+    for t in m.parts.iter().flat_map(|p| p.index.as_chunks::<3>().0) {
+        let [a, b, c] = [t[0], t[2], t[1]].map(at);
+        let (u, v): ([f32; 3], [f32; 3]) = (std::array::from_fn(|i| b[i] - a[i]), std::array::from_fn(|i| c[i] - a[i]));
+        let k = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let l = k.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if l == 0.0 || !l.is_finite() {
+            continue; // no surface at all
+        }
+        out.extend(k.map(|x| x / l).iter().chain(&a).chain(&b).chain(&c).flat_map(|x| x.to_le_bytes()));
+        out.extend([0, 0]);
+        n += 1;
+    }
+    if n == 0 {
+        bail!("this model has nothing to draw");
+    }
+    out[80..84].copy_from_slice(&n.to_le_bytes());
+    Ok(out)
+}
+
+/// A looping picture of an animation, or of the model turning round once.
+pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, size: usize, back: [u8; 3], around: &Backdrop) -> Result<Vec<u8>> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    let length = anim.map_or(4.0, |a| a.0.length());
+    let n = ((length * 25.0).round() as usize).clamp(1, 300);
+    let delay = image::Delay::from_numer_denom_ms(((length * 100.0 / n as f32).round() as u32).max(2) * 10, 1);
+    let mut out = vec![];
+    let mut enc = GifEncoder::new_with_speed(&mut out, 10);
+    enc.set_repeat(Repeat::Infinite)?;
+    // A few at a time: drawing and finding the 256 colours use all cores, memory stays small.
+    for part in (0..n).collect::<Vec<_>>().chunks(16) {
+        let frames: Vec<image::Frame> = part
+            .par_iter()
+            .map(|i| {
+                let k = *i as f32 / n as f32;
+                let mut img = match anim {
+                    Some((a, r)) => s.render_posed(size, size, cam, 2, Some(&a.pose(&s.model, r, k * length))),
+                    None => s.render(size, size, &Camera { yaw: cam.yaw + k * std::f32::consts::TAU, ..*cam }, 2),
+                };
+                let turned = Camera { yaw: cam.yaw + if anim.is_none() { k * std::f32::consts::TAU } else { 0.0 }, ..*cam };
+                around.paint(&mut img, s, &turned);
+                for p in img.px.as_chunks_mut::<4>().0 {
+                    let a = p[3] as u32;
+                    (0..3).for_each(|c| p[c] = ((p[c] as u32 * a + back[c] as u32 * (255 - a)) / 255) as u8);
+                    p[3] = 255;
+                }
+                let img = image::RgbaImage::from_raw(size as u32, size as u32, img.px).expect("size fits");
+                image::Frame::from_parts(img, 0, 0, delay)
+            })
+            .collect();
+        enc.encode_frames(frames)?;
+    }
+    drop(enc);
     Ok(out)
 }
 

@@ -1,4 +1,5 @@
 //! Draws the window to a picture without a screen, for tests and documentation.
+use super::stage::{Around, FloorKind, SkyKind};
 use super::{App, Page, Settings};
 use crate::image2d::Img;
 use anyhow::{Result, anyhow};
@@ -13,11 +14,23 @@ pub struct Shot {
     pub size: [u32; 2],
     pub cache: Option<PathBuf>,
     pub light: bool,
+    pub large: bool,
+    /// Places to click once everything is loaded.
+    pub click: Vec<String>,
+    /// Ground material and dome model.
+    pub around: [Option<u32>; 2],
 }
 
 pub fn shoot(o: &Shot) -> Result<Img> {
     let ctx = egui::Context::default();
-    let s = Settings { cache: o.cache.clone(), light: o.light, download: false, ..Default::default() };
+    let mut around = Around::default();
+    if let Some(m) = o.around[0] {
+        around.floor = FloorKind::Ground(m);
+    }
+    if let Some(m) = o.around[1] {
+        around.sky = SkyKind::Dome(m);
+    }
+    let s = Settings { cache: o.cache.clone(), light: o.light, download: false, around, ..Default::default() };
     let mut app = App::new(&ctx, s, false);
     let (page, id) = o.page.split_once('=').map_or((o.page.as_str(), None), |(p, i)| (p, i.parse::<u32>().ok()));
     let page = Page::parse(page).ok_or_else(|| anyhow!("unknown page {page}"))?;
@@ -25,10 +38,25 @@ pub fn shoot(o: &Shot) -> Result<Img> {
     let begin = Instant::now();
     let mut calm = 0;
     let mut moved = false;
+    let mut events: std::collections::VecDeque<egui::Event> = o
+        .click
+        .iter()
+        .filter_map(|c| c.split_once(','))
+        .flat_map(|(x, y)| {
+            let pos = egui::pos2(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+            let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            [egui::Event::PointerMoved(pos), press(true), press(false)]
+        })
+        .collect();
     loop {
+        let next = if calm > 4 { events.pop_front() } else { None };
+        if next.is_some() {
+            calm = 0;
+        }
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Default::default(), egui::vec2(o.size[0] as f32, o.size[1] as f32))),
             time: Some(begin.elapsed().as_secs_f64()),
+            events: next.into_iter().collect(),
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| app.frame(ui));
@@ -53,6 +81,7 @@ pub fn shoot(o: &Shot) -> Result<Img> {
         if app.cache.is_some() && !moved {
             moved = true;
             app.show(page, id);
+            app.large = o.large;
             if !o.find.is_empty() {
                 // "Group=Category,... text" also sets the filter menus.
                 let l = app.lists.entry(page).or_default();
@@ -72,7 +101,7 @@ pub fn shoot(o: &Shot) -> Result<Img> {
             continue;
         }
         calm = if app.busy() { 0 } else { calm + 1 };
-        if calm > 4 {
+        if calm > 4 && events.is_empty() {
             return Ok(paint(&ctx.tessellate(out.shapes, out.pixels_per_point), &textures, o.size));
         }
         if begin.elapsed() > Duration::from_secs(90) {
@@ -205,7 +234,7 @@ mod tests {
             assert_ne!(h.app.selected(), Some(first), "arrow key on {p:?}");
             assert!(h.app.detail.as_ref().unwrap().data.is_some());
         }
-        assert_eq!(seen.len(), 19, "{seen:?}");
+        assert_eq!(seen.len(), 20, "{seen:?}");
         // Search, open a result, follow history back and forward.
         h.app.go(Page::parse("items").unwrap(), None);
         h.settle();
@@ -239,6 +268,165 @@ mod tests {
         assert!(h.app.now.is_some() && h.app.player.playing());
         h.key(Key::Space, Modifiers::NONE);
         assert!(!h.app.player.playing());
+    }
+
+    /// Animations, other looks, the large view, and pasting a search.
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn transmogs() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        h.app.go(Page::Transmogs, None);
+        h.settle();
+        let ids: Vec<u32> = match &h.app.lists[&Page::Transmogs].rows {
+            Some(Ok(r)) => r.iter().map(|r| r.id).collect(),
+            _ => panic!("no list"),
+        };
+        assert!(ids.len() >= 102, "{}", ids.len());
+        for id in ids {
+            h.app.go(Page::Transmogs, Some(id));
+            h.settle();
+            let d = h.app.detail.as_ref().unwrap();
+            assert!(matches!(&d.data, Some(Ok(super::super::detail::Data { scene: Some(Ok(_)), .. }))), "{id} shows nothing");
+            assert!(d.viewer.act.is_some() && d.viewer.playing, "{id} does not play");
+        }
+        // Another form and person, and every control below the view.
+        let coins = 41906;
+        h.app.go(Page::Transmogs, Some(coins));
+        h.settle();
+        let (ctx, c) = (h.ctx.clone(), h.app.cache.clone().unwrap());
+        let old = h.app.detail.as_ref().unwrap().viewer.shown.clone().unwrap();
+        h.app.detail.as_mut().unwrap().viewer.act.as_mut().unwrap().load(&ctx, &c, 9, 1);
+        h.settle();
+        let v = &h.app.detail.as_ref().unwrap().viewer;
+        assert!(v.act.as_ref().unwrap().form == 9 && !std::sync::Arc::ptr_eq(&old.scene, &v.shown.as_ref().unwrap().scene));
+        let mut forms = std::collections::HashSet::new();
+        for (x, y) in (700..1270).step_by(45).flat_map(|x| (330..790).step_by(16).map(move |y| (x, y))) {
+            h.click(x as f32, y as f32);
+            h.app.save_task = None;
+            if h.app.page != Page::Transmogs || h.app.selected() != Some(coins) {
+                h.app.go(Page::Transmogs, Some(coins));
+                h.settle();
+            }
+            forms.extend(h.app.detail.as_ref().unwrap().viewer.act.as_ref().map(|a| a.form));
+        }
+        assert!(forms.len() > 1, "the form buttons do something");
+        // What the save menu makes.
+        use super::super::viewer::Save;
+        let d = h.app.detail.as_ref().unwrap();
+        for (what, head) in [(Save::Glb(false), &b"glTF"[..]), (Save::Png, b"\x89PNG"), (Save::Stl, b""), (Save::Gif, b"GIF89a")] {
+            let (_, make) = d.viewer.save(&c, Page::Transmogs, coins, &d.view, [0; 3], h.app.stage.backdrop.clone(), what).unwrap();
+            let f = make().unwrap();
+            assert!(f.len() > 200 && f.starts_with(head));
+        }
+    }
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn floor_and_sky() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        let npcs = Page::parse("npcs").unwrap();
+        h.app.go(npcs, Some(2745));
+        h.settle();
+        let picture = |h: &Hand| {
+            use super::super::viewer::Save;
+            let d = h.app.detail.as_ref().unwrap();
+            let (_, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), Save::Png).unwrap();
+            let i = image::load_from_memory(&make().unwrap()).unwrap().to_rgba8();
+            (*i.get_pixel(3, 3), *i.get_pixel(800, 1590))
+        };
+        h.app.detail.as_mut().unwrap().viewer.playing = false;
+        assert_eq!((picture(&h).0[3], picture(&h).1[3]), (0, 0), "nothing around it");
+        h.app.settings.around = Around { floor: FloorKind::Plain, floor_colour: [200, 10, 10], sky: SkyKind::Plain, sky_colour: [10, 10, 200] };
+        h.settle();
+        assert_eq!((picture(&h).0.0, picture(&h).1.0), ([10, 10, 200, 255], [200, 10, 10, 255]));
+        h.app.settings.around.floor = FloorKind::Ground(11191);
+        h.app.settings.around.sky = SkyKind::Dome(99113);
+        h.settle();
+        let (sky, floor) = picture(&h);
+        assert!(sky[3] == 255 && sky[2] > sky[0], "blue sky: {sky:?}");
+        assert!(floor[3] == 255 && floor[1] > floor[2], "green grass: {floor:?}");
+        // It stays for the next thing, and a missing one only gives a message.
+        h.app.go(npcs, Some(1));
+        h.settle();
+        assert!(!h.app.stage.backdrop.is_empty());
+        h.app.settings.around = Around { floor: FloorKind::Ground(999_999), sky: SkyKind::Dome(9_999_999), ..Default::default() };
+        h.settle();
+        h.app.settings.around = Default::default();
+        h.settle();
+        assert!(h.app.stage.backdrop.is_empty());
+        // Settings written by an older version still load.
+        let old: Settings = serde_json::from_str(r#"{"light": true}"#).unwrap();
+        assert!(old.light && old.around == Around::default());
+    }
+    #[test]
+    #[ignore]
+    fn viewer() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        let npcs = Page::parse("npcs").unwrap();
+        h.app.go(npcs, Some(2745));
+        h.settle();
+        let v = |h: &Hand| {
+            let v = &h.app.detail.as_ref().unwrap().viewer;
+            (v.anim.as_ref().map(|a| a.id), v.time, v.playing)
+        };
+        let (a, t, on) = v(&h);
+        assert!(a == Some(16190) && on, "stands by itself: {a:?} {on}");
+        std::thread::sleep(Duration::from_millis(60));
+        h.settle();
+        assert_ne!(v(&h).1, t, "time moves on");
+        // Every control below the view can be clicked, in both sizes, without trouble.
+        for large in [false, true] {
+            for (x, y) in (700..1270).step_by(45).flat_map(|x| (330..790).step_by(16).map(move |y| (x, y))) {
+                h.app.large = large;
+                h.click(x as f32, y as f32);
+                h.app.save_task = None;
+                if h.app.page != npcs || h.app.selected() != Some(2745) {
+                    h.app.go(npcs, Some(2745));
+                    h.settle();
+                }
+            }
+        }
+        h.app.large = false;
+        h.key(Key::Escape, Modifiers::NONE);
+        // Looks and animations of different kinds of things.
+        for (p, id) in [("npcs", 1), ("npcs", 28625), ("items", 1127), ("objects", 1), ("effects", 100), ("models", 5409)] {
+            let p = Page::parse(p).unwrap();
+            h.app.go(p, Some(id));
+            h.settle();
+            let (ctx, c) = (h.ctx.clone(), h.app.cache.clone().unwrap());
+            let looks = match p { Page::Data(k) => c.looks(k, id).len(), _ => 0 };
+            for l in 0..=looks {
+                h.app.detail.as_mut().unwrap().viewer.set_look(&ctx, &c, p, id, l);
+                h.settle();
+                let head = matches!(p, Page::Data(k) if l > 0 && c.looks(k, id)[l - 1].0.starts_with("Chat head"));
+                assert!(!head || v(&h).0.is_none(), "a head must not keep the movement of the body");
+                h.app.detail.as_mut().unwrap().viewer.load(&ctx, &c, 819);
+                h.settle();
+                assert_eq!(v(&h).0, Some(819));
+                assert_eq!(h.app.detail.as_ref().unwrap().viewer.look, l);
+            }
+            h.app.detail.as_mut().unwrap().viewer.load(&ctx, &c, 9_999_999);
+            h.settle();
+            assert_eq!(v(&h).0, None);
+        }
+        // Ctrl+V arrives as this event once the clipboard is built in.
+        h.app.go(Page::parse("items").unwrap(), None);
+        h.settle();
+        h.key(Key::F, Modifiers::COMMAND);
+        h.frame(vec![Event::Paste("abyssal whip".into())]);
+        h.settle();
+        assert_eq!(h.app.lists[&h.app.page].find, "abyssal whip");
     }
 
     /// Opens the filter menus with the mouse, combines them and hands the result to Export.
