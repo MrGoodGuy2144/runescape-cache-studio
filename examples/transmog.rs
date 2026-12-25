@@ -31,7 +31,7 @@ fn main() -> anyhow::Result<()> {
         let [b, m, e] = w.marks;
         for n in 0..N {
             let t = match n { 0 => 0.5, 1..=4 => b + (m - b) * (n as f32 / 4.5), 5 => m + 0.1, 6 => (m + e) / 2.0, _ => e + (w.length() - e) * 0.5 - 0.01 };
-            let i = s.render_posed(S, S, &Camera { zoom: 0.85, ..Default::default() }, 2, Some(&w.pose(&s.model, &rest, t)));
+            let i = s.render_posed(S, S, &Camera { zoom: 0.85, ..Default::default() }, 2, Some(&w.pose(&s.model, &rest, t)), &[]);
             for l in 0..S { let at = ((y * S + l) * out.w + n * S) * 4; out.px[at..at + S * 4].copy_from_slice(&i.px[l * S * 4..(l + 1) * S * 4]); }
         }
     }

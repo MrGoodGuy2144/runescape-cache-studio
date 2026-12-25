@@ -46,7 +46,7 @@ fn main() -> anyhow::Result<()> {
         let anim = c.animation(movements(&c, &w, &l)[0].1)?;
         let rest = rsct::anim::Rest::new(&s.model);
         let p = anim.pose(&s.model, &rest, 0.3);
-        let img = s.render_posed(cw, ch, &Camera { zoom: 1.35, ..Default::default() }, 2, Some(&p));
+        let img = s.render_posed(cw, ch, &Camera { zoom: 1.35, ..Default::default() }, 2, Some(&p), &[]);
         for y in 0..ch {
             for x in 0..cw {
                 let (f, t) = ((y * cw + x) * 4, (((i / cols) * ch + y) * out.w + (i % cols) * cw + x) * 4);

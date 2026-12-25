@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-const TILE: f32 = 512.0;
+pub(crate) const TILE: f32 = 512.0;
 const UNDERLAYS: u32 = 1;
 const OVERLAYS: u32 = 4;
 const SKIES: u32 = 29;
@@ -119,9 +119,9 @@ impl Floor {
     }
 }
 pub struct Tile {
-    w: usize,
-    h: usize,
-    px: Vec<[f32; 3]>,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) px: Vec<[f32; 3]>,
 }
 impl Tile {
     /// Bilinear, repeating.
@@ -366,7 +366,7 @@ impl Backdrop {
 }
 impl Floor {
     /// Average brightness, 0 to 255.
-    fn brightness(&self) -> f32 {
+    pub(crate) fn brightness(&self) -> f32 {
         let c = match self {
             Floor::Plain(c) => c.map(|c| c as f32),
             // The smallest version is one or a few pixels.
@@ -405,7 +405,7 @@ mod tests {
     use super::*;
     fn scene() -> Scene {
         let v = |x: f32, y: f32| Vertex { pos: [x, y, 0.0], alpha: 255, ..Default::default() };
-        Scene::new(Model { verts: vec![v(-50.0, 0.0), v(50.0, 0.0), v(0.0, 100.0)], parts: vec![Part { material: -1, index: vec![0, 1, 2] }] }, Default::default())
+        Scene::new(Model { verts: vec![v(-50.0, 0.0), v(50.0, 0.0), v(0.0, 100.0)], parts: vec![Part { material: -1, index: vec![0, 1, 2] }], ..Default::default() }, Default::default())
     }
     #[test]
     fn floor_and_sky() {

@@ -286,6 +286,9 @@ pub mod idx {
     pub const EFFECTS: u8 = 21;
     pub const STRUCTS: u8 = 22;
     pub const MATERIALS: u8 = 26;
+    pub const PARTICLES: u8 = 27;
+    /// The newer kind.
+    pub const VFX: u8 = 61;
     pub const MUSIC: u8 = 40;
     pub const MODELS: u8 = 47;
     pub const FRAMES: u8 = 48;

@@ -17,7 +17,7 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 - **3D view** of every model, with textures, wireframe and a large view. Put it on a plain
   colour or any of the game's own grounds, with one of the game's skies behind it and a tile grid if you like.
 - **Model viewer:** dress a man or woman in anything the game has, with the right stance for the weapon.
-  Over a thousand ready-made outfits: matching armour, god sets, Barrows, rares, holidays, skill capes and
+  Over a thousand ready-made outfits: best in slot for each combat style, matching armour, god sets, Barrows, rares, holidays, skill capes and
   costumes. Choose hair, beard and the game's own colours, mix single pieces, and save your own outfits.
 - **Animations:** NPCs, objects and effects move by themselves. Pick any other animation made for
   the same skeleton, or type a number; pause, slow down or drag through it. Chat heads, worn
@@ -27,7 +27,9 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   rest a puff of smoke is added. The files do not say which item belongs to which form, so that list
   is part of the program; guesses are marked.
 - **Save models** as GLB (Blender, also with bones and animation), STL (3D printing), a
-  transparent PNG or a looping GIF.
+  transparent PNG or a looping GIF. Sparks, smoke and glows of models are shown too, and can be switched off.
+  The quality of the view can be set from fast to best. The graphics card draws it (OpenGL 3.3 or
+  OpenGL ES 3); without a suitable one the processor draws the same pictures, only slower.
 - **Music:** all titled tracks with a player. Save as OGG, FLAC or WAV with tags.
 - **Sound effects, sprites, textures** and every raw file.
 - **What changed:** save a snapshot, compare after an update, or compare two cache folders.

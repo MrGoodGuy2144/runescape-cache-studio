@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
         let s = c.scene(c.config_model(cli::kind(p[0])?, p[1].parse()?)?, 256);
         let (rest, an) = (Rest::new(&s.model), c.animation(p[2].parse()?)?);
         std::fs::write(format!("{}.glb", a[2]), rsct::export::glb_moving(&s, Some((&an, "test")))?)?;
-        std::fs::write(format!("{}.gif", a[2]), rsct::export::gif(&s, Some((&an, &rest)), &Camera::default(), 500, [30, 30, 30], &Default::default())?)?;
+        std::fs::write(format!("{}.gif", a[2]), rsct::export::gif(&s, Some((&an, &rest)), &Camera::default(), 500, [30, 30, 30], &Default::default(), true)?)?;
         std::fs::write(format!("{}.stl", a[2]), rsct::export::stl(&s.model, None)?)?;
         // Where every corner should be at some moments, to compare with the file.
         let mut o = vec![];
@@ -34,7 +34,7 @@ fn main() -> anyhow::Result<()> {
         }
         std::fs::write(format!("{}.pose", a[2]), o)?;
         let t = std::time::Instant::now();
-        for i in 0..20 { s.render_posed(1050, 520, &Camera::default(), 1, Some(&an.pose(&s.model, &rest, i as f32 * 0.03))); }
+        for i in 0..20 { s.render_posed(1050, 520, &Camera::default(), 1, Some(&an.pose(&s.model, &rest, i as f32 * 0.03)), &[]); }
         eprintln!("one frame of the large view: {:.1} ms", t.elapsed().as_secs_f32() * 50.0);
         println!("{} {}", an.length, s.model.verts.len());
         return Ok(());
@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
             let an = c.animation(an)?;
             println!("  {} {:.2} s, skeletal {}, fits {}, skeleton {}, loaded in {:?}", an.id, an.length, an.is_skeletal(), an.fits(&s.model), an.skeleton, t.elapsed());
             let cam = Camera { zoom: 0.8, ..Default::default() };
-            rows.push((0..6).map(|i| if i == 0 { s.render(S, S, &cam, 2) } else { s.render_posed(S, S, &cam, 2, Some(&an.pose(&s.model, &rest, an.length * (i - 1) as f32 / 5.0))) }).collect::<Vec<_>>());
+            rows.push((0..6).map(|i| if i == 0 { s.render(S, S, &cam, 2) } else { s.render_posed(S, S, &cam, 2, Some(&an.pose(&s.model, &rest, an.length * (i - 1) as f32 / 5.0)), &[]) }).collect::<Vec<_>>());
         }
     }
     let mut out = Img::new(S * 6, S * rows.len());

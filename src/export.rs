@@ -4,6 +4,7 @@ use crate::audio;
 use crate::backdrop::Backdrop;
 use crate::cache::{Cache, Kind};
 use crate::core::{guess_ext, idx};
+use crate::particles::Cloud;
 use crate::model::{Model, Vertex, hsl_to_rgb};
 use crate::raster::{Camera, Scene};
 use crate::source::write_file;
@@ -549,31 +550,41 @@ pub fn stl(m: &Model, pose: Option<&[([f32; 3], [f32; 3])]>) -> Result<Vec<u8>> 
 }
 
 /// A looping picture of an animation, or of the model turning round once.
-pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, size: usize, back: [u8; 3], around: &Backdrop) -> Result<Vec<u8>> {
+pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, size: usize, back: [u8; 3], around: &Backdrop, particles: bool) -> Result<Vec<u8>> {
     use image::codecs::gif::{GifEncoder, Repeat};
-    let length = anim.map_or(4.0, |a| a.0.length());
+    let length = anim.map_or(crate::particles::LOOP, |a| a.0.length());
+    let cloud = particles.then(|| Cloud::new(s, anim));
     let n = ((length * 25.0).round() as usize).clamp(1, 300);
     let delay = image::Delay::from_numer_denom_ms(((length * 100.0 / n as f32).round() as u32).max(2) * 10, 1);
+    let draw = |i: usize, size: usize, aa: usize| {
+        let k = i as f32 / n as f32;
+        let dots = cloud.as_ref().map(|c| c.at(k * length)).unwrap_or_default();
+        let turned = Camera { yaw: cam.yaw + if anim.is_none() { k * std::f32::consts::TAU } else { 0.0 }, ..*cam };
+        let pose = anim.map(|(a, r)| a.pose(&s.model, r, k * length));
+        let mut img = s.render_posed(size, size, &turned, aa, pose.as_deref(), &dots);
+        around.paint(&mut img, s, &turned);
+        for p in img.px.as_chunks_mut::<4>().0 {
+            let a = p[3] as u32;
+            (0..3).for_each(|c| p[c] = ((p[c] as u32 * a + back[c] as u32 * (255 - a)) / 255) as u8);
+            p[3] = 255;
+        }
+        img
+    };
+    // One set of colours for the whole film, or they would flicker from picture to picture.
+    let look: Vec<_> = (0..n.min(16)).into_par_iter().map(|i| draw(i * n / n.min(16), size / 2, 1)).collect();
+    let palette = crate::palette::Palette::new(&look, Some(back));
+    drop(look);
     let mut out = vec![];
+    // With no more than 256 colours the encoder keeps them as they are.
     let mut enc = GifEncoder::new_with_speed(&mut out, 10);
     enc.set_repeat(Repeat::Infinite)?;
-    // A few at a time: drawing and finding the 256 colours use all cores, memory stays small.
+    // A few at a time: drawing uses all cores, memory stays small.
     for part in (0..n).collect::<Vec<_>>().chunks(16) {
         let frames: Vec<image::Frame> = part
             .par_iter()
             .map(|i| {
-                let k = *i as f32 / n as f32;
-                let mut img = match anim {
-                    Some((a, r)) => s.render_posed(size, size, cam, 2, Some(&a.pose(&s.model, r, k * length))),
-                    None => s.render(size, size, &Camera { yaw: cam.yaw + k * std::f32::consts::TAU, ..*cam }, 2),
-                };
-                let turned = Camera { yaw: cam.yaw + if anim.is_none() { k * std::f32::consts::TAU } else { 0.0 }, ..*cam };
-                around.paint(&mut img, s, &turned);
-                for p in img.px.as_chunks_mut::<4>().0 {
-                    let a = p[3] as u32;
-                    (0..3).for_each(|c| p[c] = ((p[c] as u32 * a + back[c] as u32 * (255 - a)) / 255) as u8);
-                    p[3] = 255;
-                }
+                let mut img = draw(*i, size, 2);
+                palette.apply(&mut img);
                 let img = image::RgbaImage::from_raw(size as u32, size as u32, img.px).expect("size fits");
                 image::Frame::from_parts(img, 0, 0, delay)
             })

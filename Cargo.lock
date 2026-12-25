@@ -2710,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "runescape-cache-studio"
-version = "1.8.0"
+version = "1.11.0"
 dependencies = [
  "anyhow",
  "bzip2",
@@ -2723,6 +2723,7 @@ dependencies = [
  "flacenc",
  "flate2",
  "fs4",
+ "glutin",
  "image",
  "lewton",
  "lzma-rs",

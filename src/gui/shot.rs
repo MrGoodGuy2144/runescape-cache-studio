@@ -223,6 +223,119 @@ mod tests {
         }
     }
 
+    /// Particles move on a model that stands still, and can be switched off.
+    #[test]
+    #[ignore]
+    fn particles() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        // A chimney with smoke.
+        h.app.go(Page::parse("objects").unwrap(), Some(9683));
+        h.settle();
+        let cache = h.app.cache.clone().unwrap();
+        let picture = |h: &mut Hand, on: bool| {
+            h.app.settings.particles = on;
+            std::thread::sleep(Duration::from_millis(80));
+            h.settle();
+            let d = h.app.detail.as_ref().unwrap();
+            let (_, make) = d.viewer.save(&cache, d.page, d.id, &d.view, [0; 3], h.app.stage.backdrop.clone(), on, crate::gui::viewer::Save::Png).unwrap();
+            make().unwrap()
+        };
+        let (a, b) = (picture(&mut h, true), picture(&mut h, true));
+        assert!(a != b, "smoke moves");
+        let (c, d) = (picture(&mut h, false), picture(&mut h, false));
+        assert!(c == d && c != a, "nothing moves without particles");
+        // Drawing happens elsewhere: the window goes on at once, and new pictures keep coming.
+        h.app.settings.particles = true;
+        h.app.go(Page::Dress, None);
+        h.app.dress.next = Some(crate::gui::dress::Next::Outfit("Necromancy".into()));
+        h.settle();
+        let (begin, mut slow, mut frames, mut keys) = (Instant::now(), Duration::ZERO, 0, std::collections::HashSet::new());
+        while begin.elapsed() < Duration::from_secs(2) {
+            let t = Instant::now();
+            h.frame(vec![]);
+            slow = slow.max(t.elapsed());
+            frames += 1;
+            keys.extend(h.app.dress.view.as_ref().unwrap().moment());
+            std::thread::sleep(Duration::from_millis(16).saturating_sub(t.elapsed()));
+        }
+        // Every quality draws, also while it moves.
+        for (q, name, _) in crate::gui::detail::Quality::ALL {
+            h.app.settings.quality = q;
+            let (begin, was) = (Instant::now(), h.app.dress.view.as_ref().unwrap().moment());
+            while h.app.dress.view.as_ref().unwrap().moment() == was {
+                h.frame(vec![]);
+                assert!(begin.elapsed() < Duration::from_secs(5), "{name} draws nothing");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        println!("{frames} frames, slowest {slow:?}, {} pictures in 2 seconds", keys.len());
+        assert!(keys.len() > 10);
+    }
+    /// The whole window on a graphics card: as smooth as the screen in the best quality.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn on_the_card() {
+        use eframe::{egui_glow, glow::{self, HasContext}};
+        let size = [1280u32, 800];
+        let (gl, _keep) = crate::gpu::offscreen::context(size.map(|v| v as i32)).expect("a graphics card");
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, quality: crate::gui::detail::Quality::Best, ..Default::default() };
+        let mut app = App::new(&ctx, s, false);
+        app.card = crate::gpu::Gpu::new(&gl).map(std::sync::Arc::new);
+        assert!(app.card.is_some());
+        let mut painter = egui_glow::Painter::new(gl.clone(), "", None, false).unwrap();
+        let begin = Instant::now();
+        let mut frame = |app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Default::default(), vec2(1280.0, 800.0))), time: Some(begin.elapsed().as_secs_f64()), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            let shapes = ctx.tessellate(out.shapes, out.pixels_per_point);
+            painter.clear(size, [0.0, 0.0, 0.0, 1.0]);
+            painter.paint_and_update_textures(size, out.pixels_per_point, &shapes, &mut out.textures_delta);
+            unsafe { gl.finish() };
+        };
+        let settle = |app: &mut App, frame: &mut dyn FnMut(&mut App)| {
+            let (t, mut calm) = (Instant::now(), 0);
+            while calm < 6 {
+                frame(app);
+                calm = if app.busy() || app.loading.is_some() { 0 } else { calm + 1 };
+                assert!(t.elapsed() < Duration::from_secs(40));
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        };
+        settle(&mut app, &mut frame);
+        app.go(Page::Dress, None);
+        for name in ["Magic: dual wield", "Necromancy"] {
+            app.dress.next = Some(crate::gui::dress::Next::Outfit(name.into()));
+            settle(&mut app, &mut frame);
+            let (t, mut n, mut keys, mut slow) = (Instant::now(), 0, std::collections::HashSet::new(), Duration::ZERO);
+            while t.elapsed() < Duration::from_secs(2) {
+                let one = Instant::now();
+                frame(&mut app);
+                slow = slow.max(one.elapsed());
+                n += 1;
+                keys.extend(app.dress.view.as_ref().unwrap().moment());
+                std::thread::sleep(Duration::from_millis(8).saturating_sub(one.elapsed()));
+            }
+            println!("{name}: {n} frames, {} pictures in 2 seconds, slowest frame {slow:?}", keys.len());
+            assert!(app.card.as_ref().unwrap().works());
+            assert!(keys.len() > 60);
+        }
+        let mut shot = Img::new(1280, 800);
+        unsafe { gl.read_pixels(0, 0, 1280, 800, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut shot.px))) };
+        let rows: Vec<u8> = shot.px.chunks_exact(1280 * 4).rev().flatten().copied().collect();
+        if let Some(to) = std::env::var_os("RSCT_SHOT") {
+            std::fs::write(to, Img { px: rows, ..shot }.png().unwrap()).unwrap();
+        }
+        // Without the card it goes on with the processor.
+        app.settings.card = false;
+        settle(&mut app, &mut frame);
+        assert!(app.dress.view.as_ref().unwrap().moment().is_some());
+    }
     /// Walks through all pages of a real cache: RSCT_CACHE=folder cargo test -- --ignored
     #[test]
     #[ignore]
@@ -331,7 +444,7 @@ mod tests {
         use super::super::viewer::Save;
         let d = h.app.detail.as_ref().unwrap();
         for (what, head) in [(Save::Glb(false), &b"glTF"[..]), (Save::Png, b"\x89PNG"), (Save::Stl, b""), (Save::Gif, b"GIF89a")] {
-            let (_, make) = d.viewer.save(&c, Page::Transmogs, coins, &d.view, [0; 3], h.app.stage.backdrop.clone(), what).unwrap();
+            let (_, make) = d.viewer.save(&c, Page::Transmogs, coins, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, what).unwrap();
             let f = make().unwrap();
             assert!(f.len() > 200 && f.starts_with(head));
         }
@@ -350,7 +463,7 @@ mod tests {
         let picture = |h: &Hand| {
             use super::super::viewer::Save;
             let d = h.app.detail.as_ref().unwrap();
-            let (_, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), Save::Png).unwrap();
+            let (_, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Save::Png).unwrap();
             let i = image::load_from_memory(&make().unwrap()).unwrap().to_rgba8();
             (*i.get_pixel(3, 3), *i.get_pixel(800, 1590))
         };
@@ -412,7 +525,7 @@ mod tests {
         let bare = h.app.dress.viewer.shown.as_ref().unwrap().scene.model.triangles();
         h.click(300.0, 373.0);
         h.settle();
-        assert_eq!((h.app.dress.last.as_str(), h.app.settings.look.worn.len()), ("Abyssal fighter", 9));
+        assert_eq!((h.app.dress.last.as_str(), h.app.settings.look.worn.len()), ("Melee: dual wield", 9));
         assert_ne!(h.app.dress.viewer.shown.as_ref().unwrap().scene.model.triangles(), bare);
         h.click(502.0, 27.0);
         h.settle();
@@ -421,7 +534,7 @@ mod tests {
         let cache = h.app.cache.clone().unwrap();
         for what in [Save::Glb(true), Save::Stl, Save::Png] {
             let d = &h.app.dress;
-            let (_, make) = d.viewer.save(&cache, Page::Dress, 0, d.view.as_ref().unwrap(), [0; 3], h.app.stage.backdrop.clone(), what).unwrap();
+            let (_, make) = d.viewer.save(&cache, Page::Dress, 0, d.view.as_ref().unwrap(), [0; 3], h.app.stage.backdrop.clone(), true, what).unwrap();
             assert!(make().unwrap().len() > 10_000);
         }
         // Kept under a name.

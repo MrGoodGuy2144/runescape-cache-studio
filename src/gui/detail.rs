@@ -6,15 +6,18 @@ use super::viewer::{Act, Named, Shown, Viewer};
 use crate::anim::Motion;
 use crate::cache::{Cache, Kind, var_type};
 use crate::core::{guess_ext, idx};
+use crate::gpu::{Frame, Gpu};
 use crate::image2d::Img;
 use crate::model::hsl_to_rgb;
+use crate::particles::Cloud;
 use crate::raster::{Camera, Scene};
 use crate::schema::Ty;
 use crate::transmog;
 use anyhow::Result;
 use eframe::egui::{self, Color32, RichText, Sense, vec2};
 use serde_json::Value;
-use std::sync::Arc;
+use rayon::prelude::*;
+use std::sync::{Arc, Mutex};
 
 pub struct Line {
     pub depth: usize,
@@ -58,14 +61,116 @@ pub struct Detail {
 pub struct View {
     pub cam: Camera,
     pub start: Camera,
-    shown: Option<(Key, usize, egui::TextureHandle)>,
+    shown: Option<Drawn>,
+    /// Pictures are drawn on another thread, one at a time, so that the window never waits.
+    job: Option<Job>,
     pub spin: bool,
-    /// Drawing time of a full-size picture in seconds, to pick a size that plays smoothly.
+    /// Drawing time of a moving picture of the size below in seconds. Zero until known.
     cost: f32,
+    /// Place in `SIZES`.
+    size: usize,
+    /// Particles of the last model and movement.
+    cloud: Arc<Mutex<Option<Known>>>,
+    /// The graphics card, when it draws the pictures.
+    card: Option<Arc<Gpu>>,
+    /// Seconds between two frames of the window while something moves, on average.
+    pace: f32,
+    /// Place in `SIZES` for the card. Only gets smaller, until there is another model.
+    card_size: usize,
+}
+/// A finished picture, or what the graphics card needs to draw it.
+enum Picture {
+    Done(egui::ColorImage, f32),
+    Card(Arc<Frame>),
+}
+enum Held {
+    Texture(egui::TextureHandle),
+    Card(Arc<Frame>),
+}
+struct Drawn {
+    key: Key,
+    aa: usize,
+    held: Held,
+    /// Kept, so that its address in the key belongs to nothing else.
+    _scene: Arc<Scene>,
+}
+struct Job {
+    key: Key,
+    aa: usize,
+    fast: bool,
+    /// Place in `SIZES`, when the time it takes tells something about that.
+    size: Option<usize>,
+    scene: Arc<Scene>,
+    task: Task<Result<Picture>>,
+}
+struct Known {
+    scene: Arc<Scene>,
+    anim: Option<u32>,
+    cloud: Arc<Cloud>,
+}
+/// How the 3D view is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Quality {
+    Fast,
+    #[default]
+    Automatic,
+    High,
+    Best,
+}
+impl Quality {
+    pub const ALL: [(Self, &str, &str); 4] = [
+        (Self::Fast, "Fast", "Half the size while moving, for slow computers"),
+        (Self::Automatic, "Automatic", "As sharp as possible while it still moves smoothly"),
+        (Self::High, "High", "Always full size, even when that moves less smoothly"),
+        (Self::Best, "Best", "Always full size with the smoothest edges; needs a graphics card or a fast computer"),
+    ];
+    /// The same for the graphics card, where smooth edges cost little: samples for each pixel.
+    fn plan_card(self, moving: bool, size: f32) -> (f32, usize) {
+        match (self, moving) {
+            (Self::Fast, true) => (0.5, 1),
+            (Self::Fast, false) => (1.0, 1),
+            (Self::Automatic, true) => (size, 4),
+            (Self::Best, false) => (1.0, 8),
+            _ => (1.0, 4),
+        }
+    }
+    /// Part of the full size, and samples per side of a pixel. `size` is what plays smoothly.
+    fn plan(self, moving: bool, size: f32) -> (f32, usize) {
+        match (self, moving) {
+            (Self::Fast, true) => (0.5, 1),
+            (Self::Fast, false) => (1.0, 1),
+            (Self::Automatic, true) => (size, 1),
+            (Self::High, true) => (1.0, 1),
+            (Self::Automatic | Self::High, false) | (Self::Best, true) => (1.0, 2),
+            (Self::Best, false) => (1.0, 3),
+        }
+    }
+}
+/// Parts of the full width and height for moving pictures.
+const SIZES: [f32; 5] = [1.0, 0.85, 0.7, 0.6, 0.5];
+/// Seconds a moving picture may take: sixty in a second.
+const QUICK: f32 = 0.015;
+/// The next size: smaller when it takes too long, bigger only when that surely is quick enough.
+fn next_size(now: usize, cost: f32) -> usize {
+    // Not all of the work depends on the size, so bigger ones take less time than this says.
+    let time = |i: usize| cost * (SIZES[i] / SIZES[now]).powi(2);
+    let mut i = now;
+    while i + 1 < SIZES.len() && time(i) > QUICK {
+        i += 1;
+    }
+    if i == now && i > 0 && time(i - 1) < QUICK * 0.9 {
+        i -= 1; // then it is measured again
+    }
+    i
+}
+/// For the graphics card, on all cores: big pictures take a while.
+fn to_colours(i: &Img) -> egui::ColorImage {
+    let px = i.px.par_chunks_exact(4).with_min_len(4096).map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect();
+    egui::ColorImage::new([i.w, i.h], px)
 }
 
-/// Everything a picture depends on.
-type Key = (Camera, [usize; 2], Option<(u32, u32)>, *const Scene, u32);
+/// Everything a picture depends on: camera, size, movement, time, particles, model and backdrop.
+type Key = (Camera, [usize; 2], Option<u32>, u32, bool, usize, u32);
 
 const MAX_LINES: usize = 4000;
 
@@ -221,7 +326,7 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
             match kind {
                 Kind::Item | Kind::Npc | Kind::Object | Kind::Effect => {
                     d.scene = Some(c.config_model(kind, id).map(|m| {
-                        let mut s = c.scene(m, 512);
+                        let mut s = c.scene(m, 1024);
                         // Creatures may float above the ground or reach into it.
                         if kind == Kind::Npc {
                             s.floor = 0.0;
@@ -271,7 +376,7 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
                 }
             }
             let person = super::viewer::person();
-            d.scene = Some(transmog::show(c, &t, 0, person, 512).map(|(s, w)| {
+            d.scene = Some(transmog::show(c, &t, 0, person, 1024).map(|(s, w)| {
                 d.act = Some(Act::new(t, names, person, w));
                 Arc::new(s)
             }));
@@ -280,7 +385,10 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
             d.internal = c.internal("model", id).unwrap_or_default();
             let m = c.model(id)?;
             info(&mut d, "triangles", m.triangles().to_string());
-            info(&mut d, "corner points", m.verts.len().to_string());
+            info(&mut d, "corner points", (m.verts.len() - m.emitters.len() * 3).to_string());
+            if !m.emitters.is_empty() {
+                info(&mut d, "particle sources", m.emitters.len().to_string());
+            }
             info(&mut d, "parts", m.parts.len().to_string());
             let (lo, hi) = m.bounds();
             let s: Vec<String> = (0..3).map(|i| format!("{:.2}", (hi[i] - lo[i]) / 512.0)).collect();
@@ -291,7 +399,7 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
                 let value = if p.material < 0 { "plain colours".into() } else { format!("{name}  ({})", p.material) };
                 d.lines.push(Line { depth: 0, key: "material".into(), value, link: tex.map(|t| (Page::Textures, t)), colour: None });
             }
-            d.scene = Some(Ok(Arc::new(c.scene(m, 512))));
+            d.scene = Some(Ok(Arc::new(c.scene(m, 1024))));
         }
         Page::Sprites => {
             d.internal = c.internal("sprite", id).unwrap_or_default();
@@ -357,10 +465,11 @@ impl Detail {
         }
     }
     pub fn busy(&self) -> bool {
-        self.task.is_some() || self.viewer.busy()
+        self.task.is_some() || self.viewer.busy() || self.view.busy()
     }
     pub fn update(&mut self, ctx: &egui::Context) {
         self.viewer.update();
+        self.view.update(ctx);
         if let Some(mut r) = take(&mut self.task) {
             if let Ok(d) = &mut r {
                 if let Some(Ok(s)) = &d.scene {
@@ -376,12 +485,60 @@ impl Detail {
     }
 }
 
+/// Tells all 3D views which card to use, if any.
+pub fn set_card(ctx: &egui::Context, card: Option<Arc<Gpu>>) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("graphics card"), card));
+}
+fn card(ctx: &egui::Context) -> Option<Arc<Gpu>> {
+    ctx.data(|d| d.get_temp::<Option<Arc<Gpu>>>(egui::Id::unique("graphics card"))).flatten().filter(|c| c.works())
+}
+
 impl View {
     pub fn new() -> Self {
-        View { cam: Camera::default(), start: Camera::default(), shown: None, spin: false, cost: 0.0 }
+        View { cam: Camera::default(), start: Camera::default(), shown: None, job: None, spin: false, cost: 0.0, size: 0, cloud: Default::default(), card: None, pace: 0.0, card_size: 0 }
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui, s: &Shown, height: f32, anim: Option<(&dyn Motion, f32)>, playing: bool, stage: &Stage) {
-        let scene = &*s.scene;
+    /// True while a picture is missing. Moving ones are never finished.
+    pub fn busy(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| !j.fast || self.shown.is_none())
+    }
+    /// Time of the movement in the picture that is seen now.
+    #[cfg(test)]
+    pub fn moment(&self) -> Option<u32> {
+        self.shown.as_ref().map(|s| s.key.3)
+    }
+    /// Takes a finished picture. Call once per frame.
+    pub fn update(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.job.as_ref().and_then(|j| j.task.poll()) else { return };
+        let Some(Job { key, aa, size, scene, .. }) = self.job.take() else { return };
+        // A model that cannot be drawn leaves an empty place, and is not tried again and again.
+        let (c, full) = match r.ok().and_then(|r| r.ok()) {
+            Some(Picture::Card(f)) => {
+                self.shown = Some(Drawn { key, aa, held: Held::Card(f), _scene: scene });
+                return;
+            }
+            Some(Picture::Done(c, t)) => (c, t),
+            None => (egui::ColorImage::filled([1, 1], Color32::TRANSPARENT), 0.0),
+        };
+        if size == Some(self.size) && full > 0.0 {
+            // One slow picture says little: something else may have been busy.
+            self.cost = if self.cost == 0.0 { full.min(QUICK) } else { self.cost * 0.8 + full.min(self.cost * 3.0) * 0.2 };
+            let to = next_size(self.size, self.cost);
+            if to != self.size {
+                self.cost *= (SIZES[to] / SIZES[self.size]).powi(2);
+                self.size = to;
+            }
+        }
+        match &mut self.shown {
+            Some(Drawn { key: k, aa: a, held: Held::Texture(t), _scene: s }) => {
+                t.set(c, egui::TextureOptions::LINEAR);
+                (*k, *a, *s) = (key, aa, scene);
+            }
+            _ => self.shown = Some(Drawn { key, aa, held: Held::Texture(ctx.load_texture("view", c, egui::TextureOptions::LINEAR)), _scene: scene }),
+        }
+    }
+    /// `time` belongs to the movement, or without one to the particles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui(&mut self, ui: &mut egui::Ui, s: &Shown, height: f32, anim: Option<Arc<dyn Motion>>, time: f32, particles: bool, playing: bool, quality: Quality, stage: &Stage) {
         let size = vec2(ui.available_width(), height);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let ppp = ui.pixels_per_point();
@@ -412,38 +569,85 @@ impl View {
         }
         // A big window on a slow computer: draw smaller while something moves.
         let fast = moving || playing;
-        let k = if fast && self.cost > 0.02 { (0.02 / self.cost).sqrt().max(0.3) } else { 1.0 };
-        let px = [size.x * ppp * k, size.y * ppp * k].map(|v| (v as usize).clamp(1, 2400));
-        let aa = if fast { 1 } else { 2 };
-        let key: Key = (self.cam, px, anim.map(|(a, t)| (a.key(), t.to_bits())), scene, stage.version);
-        if !self.shown.as_ref().is_some_and(|s| s.0 == key && s.1 >= aa) {
-            let begin = std::time::Instant::now();
-            let pose = anim.map(|(a, t)| a.pose(&scene.model, &s.rest, t));
-            let mut img = scene.render_posed(px[0], px[1], &self.cam, aa, pose.as_deref());
-            stage.backdrop.paint_blocks(&mut img, scene, &self.cam, if fast { 2 } else { 1 });
-            if aa == 1 {
-                let full = begin.elapsed().as_secs_f32() / (k * k);
-                self.cost = if self.cost == 0.0 { full } else { self.cost * 0.8 + full * 0.2 };
-            }
-            let c = egui::ColorImage::from_rgba_unmultiplied([img.w, img.h], &img.px);
-            match &mut self.shown {
-                Some(s) => {
-                    s.2.set(c, egui::TextureOptions::LINEAR);
-                    (s.0, s.1) = (key, aa);
-                }
-                None => self.shown = Some((key, aa, ui.ctx().load_texture("view", c, egui::TextureOptions::LINEAR))),
-            }
-            if moving {
-                ui.ctx().request_repaint(); // draw it smooth once the movement stops
+        let card = card(ui.ctx());
+        if card.is_some() != self.card.is_some() {
+            (self.shown, self.job) = (None, None);
+        }
+        self.card = card;
+        if self.shown.as_ref().is_some_and(|d| !Arc::ptr_eq(&d._scene, &s.scene)) {
+            (self.pace, self.card_size) = (0.0, 0);
+        }
+        if self.card.is_some() && playing {
+            // Short stops say nothing, being slow all the time does.
+            let dt = ui.input(|i| i.unstable_dt).min(0.1);
+            self.pace = if self.pace == 0.0 { 0.016 } else { self.pace * 0.96 + dt * 0.04 };
+            if self.pace > 0.03 && quality == Quality::Automatic && self.card_size + 1 < SIZES.len() {
+                (self.pace, self.card_size) = (0.016, self.card_size + 1);
             }
         }
-        if playing {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(25));
+        // Lines only are drawn by the processor.
+        let on_card = self.card.is_some() && !self.cam.wire;
+        let (k, aa) = if on_card { quality.plan_card(fast, SIZES[self.card_size]) } else { quality.plan(fast, SIZES[self.size]) };
+        let px = [size.x * ppp * k, size.y * ppp * k].map(|v| (v as usize).clamp(1, 2400));
+        let when = if anim.is_some() || particles { time.to_bits() } else { 0 };
+        let key: Key = (self.cam, px, anim.as_ref().map(|a| a.key()), when, particles, Arc::as_ptr(&s.scene) as usize, stage.version);
+        // A fine picture nobody wants any more must not hold up moving ones.
+        if fast && self.job.as_ref().is_some_and(|j| !j.fast) {
+            self.job = None;
+        }
+        if self.job.is_none() && !self.shown.as_ref().is_some_and(|s| s.key == key && s.aa >= aa) {
+            let (s, cam, around, cloud) = (s.clone(), self.cam, stage.backdrop.clone(), self.cloud.clone());
+            let scene = s.scene.clone();
+            let task = Task::new(ui.ctx(), move || {
+                let dots = if particles {
+                    let mut known = cloud.lock().unwrap_or_else(|e| e.into_inner());
+                    let same = |k: &Known| Arc::ptr_eq(&k.scene, &s.scene) && k.anim == anim.as_ref().map(|a| a.key());
+                    if !known.as_ref().is_some_and(same) {
+                        let new = Cloud::new(&s.scene, anim.as_deref().map(|a| (a, &*s.rest)));
+                        *known = Some(Known { scene: s.scene.clone(), anim: anim.as_ref().map(|a| a.key()), cloud: Arc::new(new) });
+                    }
+                    let c = known.as_ref().map(|k| k.cloud.clone());
+                    drop(known);
+                    c.map(|c| c.at(time)).unwrap_or_default()
+                } else {
+                    vec![]
+                };
+                let begin = std::time::Instant::now();
+                let pose = anim.as_ref().map(|a| a.pose(&s.scene.model, &s.rest, time));
+                if on_card {
+                    return Ok(Picture::Card(Arc::new(Frame::new(s.scene.clone(), px, cam, aa as i32, pose.as_deref(), &dots, around.as_ref().clone()))));
+                }
+                let mut img = s.scene.render_posed(px[0], px[1], &cam, aa, pose.as_deref(), &dots);
+                around.paint_blocks(&mut img, &s.scene, &cam, if fast && quality != Quality::Best { 2 } else { 1 });
+                let c = to_colours(&img);
+                Ok(Picture::Done(c, begin.elapsed().as_secs_f32()))
+            });
+            let size = (fast && !on_card && quality == Quality::Automatic).then_some(self.size);
+            self.job = Some(Job { key, aa, fast, size, scene, task });
+        }
+        // The thread asks for the next frame itself when it is done.
+        if playing || moving {
+            // The card keeps up with the screen, whatever its rate is.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(if on_card { 0 } else { 16 }));
         }
         ui.painter().rect_filled(rect, 8.0, ui.visuals().extreme_bg_color);
-        if let Some(s) = &self.shown {
-            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            ui.painter().image(s.2.id(), rect, uv, Color32::WHITE);
+        match (self.shown.as_ref().map(|s| &s.held), &self.card) {
+            (Some(Held::Texture(t)), _) => {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().image(t.id(), rect, uv, Color32::WHITE);
+            }
+            (Some(Held::Card(f)), Some(card)) => {
+                let (f, card, ctx) = (f.clone(), card.clone(), ui.ctx().clone());
+                let paint = eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                    let v = info.viewport_in_pixels();
+                    card.paint(painter.gl(), &f, [v.left_px, v.from_bottom_px, v.width_px, v.height_px]);
+                    if !card.works() {
+                        ctx.request_repaint();
+                    }
+                });
+                ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(paint) });
+            }
+            _ => {}
         }
         resp.on_hover_text("Drag to turn, right-drag to move, scroll to zoom, double-click to reset");
     }
@@ -515,4 +719,35 @@ pub fn hex(d: &[u8]) -> String {
 }
 pub fn entry_label(id: u32, d: &[u8]) -> String {
     format!("{id}  .{}  {} bytes", guess_ext(d), d.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sizes_stay_calm() {
+        assert_eq!(next_size(0, 0.01), 0);
+        let slow = next_size(0, 0.04);
+        assert!(SIZES[slow] * SIZES[slow] * 0.04 <= QUICK);
+        // Small changes do not make it jump to and fro.
+        let now = 0.04 * SIZES[slow] * SIZES[slow];
+        assert_eq!(next_size(slow, now * 0.95), slow);
+        assert_eq!(next_size(slow, 0.002), slow - 1);
+        assert_eq!(next_size(0, 9.0), SIZES.len() - 1);
+    }
+    #[test]
+    fn better_is_never_coarser() {
+        let cost = |q: Quality, moving| {
+            let (k, aa) = q.plan(moving, 0.6);
+            k * aa as f32
+        };
+        for moving in [false, true] {
+            assert!(Quality::ALL.windows(2).all(|w| cost(w[0].0, moving) <= cost(w[1].0, moving)));
+            let card = |q: Quality| {
+                let (k, n) = q.plan_card(moving, 0.6);
+                k * k * n as f32
+            };
+            assert!(Quality::ALL.windows(2).all(|w| card(w[0].0) <= card(w[1].0)));
+        }
+    }
 }

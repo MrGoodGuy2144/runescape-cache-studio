@@ -1,6 +1,6 @@
 //! Controls below the 3D view: which model, which animation, and saving them.
 use super::Settings;
-use super::detail::View;
+use super::detail::{Quality, View};
 use super::stage::Stage;
 use super::work::{Task, take};
 use super::Page;
@@ -9,6 +9,7 @@ use crate::backdrop::Backdrop;
 use crate::cache::{Cache, Kind};
 use crate::export;
 use crate::model::Model;
+use crate::particles::Cloud;
 use crate::raster::{Camera, Scene};
 use crate::transmog::{self, Show, Transmog};
 use anyhow::Result;
@@ -51,7 +52,7 @@ impl Act {
         (self.form, self.person) = (form, person);
         PERSON.store(person, Relaxed);
         let (c, t) = (c.clone(), self.what.clone());
-        self.task = Some(Task::new(ctx, move || transmog::show(&c, &t, form, person, 512).map(|(s, w)| (Shown::new(Arc::new(s)), w))));
+        self.task = Some(Task::new(ctx, move || transmog::show(&c, &t, form, person, 1024).map(|(s, w)| (Shown::new(Arc::new(s)), w))));
     }
     /// Choice of person and form.
     fn ui(&mut self, ui: &mut egui::Ui, c: &Arc<Cache>) {
@@ -114,6 +115,8 @@ pub struct Viewer {
     pub playing: bool,
     speed: f32,
     pub time: f32,
+    /// Seconds for the particles of things that do not move.
+    clock: f32,
     last: f64,
     error: Option<String>,
 }
@@ -251,7 +254,7 @@ impl Viewer {
             return;
         }
         let (c2, l) = (c.clone(), self.looks[look - 1].1.clone());
-        self.look_task = Some(Task::new(ctx, move || Ok(Shown::new(Arc::new(c2.scene(model(&c2, page, id, Some(&l))?, 512))))));
+        self.look_task = Some(Task::new(ctx, move || Ok(Shown::new(Arc::new(c2.scene(model(&c2, page, id, Some(&l))?, 1024))))));
     }
     fn is_head(&self) -> bool {
         self.look > 0 && self.looks[self.look - 1].0.starts_with("Chat head")
@@ -281,7 +284,13 @@ impl Viewer {
         if let (Some(a), true) = (&pose, self.playing) {
             self.time = (self.time + dt * self.speed) % a.length();
         }
-        view.ui(ui, &s, height, pose.as_deref().map(|a| (a, self.time)), self.playing && pose.is_some(), stage);
+        let lively = settings.particles && !s.scene.sparks.is_empty();
+        if lively && pose.is_none() {
+            self.clock = (self.clock + dt) % crate::particles::LOOP;
+        }
+        let playing = if pose.is_some() { self.playing } else { lively };
+        let time = if pose.is_some() { self.time } else { self.clock };
+        view.ui(ui, &s, height, pose.clone(), time, lively, playing, settings.quality, stage);
         let mut save = None;
         let top = ui.cursor().top();
         ui.horizontal_wrapped(|ui| {
@@ -354,6 +363,18 @@ impl Viewer {
             ui.checkbox(&mut view.cam.textures, "Textures");
             ui.checkbox(&mut view.cam.wire, "Wireframe");
             ui.checkbox(&mut view.spin, "Turn");
+            if !s.scene.sparks.is_empty() {
+                ui.checkbox(&mut settings.particles, "Particles").on_hover_text("Sparks, smoke and glows that belong to this model");
+            }
+            let now = Quality::ALL.iter().find(|q| q.0 == settings.quality).map_or("", |q| q.1);
+            ui.menu_button(format!("Quality: {now}  ⏷"), |ui| {
+                for (q, name, tip) in Quality::ALL {
+                    if ui.selectable_label(settings.quality == q, name).on_hover_text(tip).clicked() {
+                        settings.quality = q;
+                        ui.close();
+                    }
+                }
+            });
             stage.ui(ui, settings);
             ui.add(egui::Label::new(RichText::new(format!("{} triangles", self.act.as_ref().map_or(s.scene.model.triangles(), |a| a.show.triangles(self.time)))).weak()).extend());
         });
@@ -428,11 +449,14 @@ impl Viewer {
     }
 
     /// Extension and the work for a save, to be run after a file was chosen.
-    pub fn save(&self, c: &Arc<Cache>, page: Page, id: u32, view: &View, back: [u8; 3], around: Arc<Backdrop>, what: Save) -> Option<(&'static str, Box<dyn FnOnce() -> Result<Vec<u8>> + Send>)> {
+    pub fn save(&self, c: &Arc<Cache>, page: Page, id: u32, view: &View, back: [u8; 3], around: Arc<Backdrop>, particles: bool, what: Save) -> Option<(&'static str, Box<dyn FnOnce() -> Result<Vec<u8>> + Send>)> {
         let s = self.shown.clone()?;
         let (anim, time, cam) = (self.motion(), self.time, view.cam);
         let pose = move |s: &Shown| anim.as_ref().map(|a| a.pose(&s.scene.model, &s.rest, time));
         let motion = self.motion();
+        // As they are at this moment.
+        let still = self.motion();
+        let clock = if still.is_some() { self.time } else { self.clock };
         let anim = self.anim.clone();
         let act = self.act.as_ref().map(|a| (c.clone(), a.what.clone(), a.form));
         Some(match what {
@@ -449,12 +473,13 @@ impl Viewer {
             Save::Png => (
                 "png",
                 Box::new(move || {
-                    let mut i = s.scene.render_posed(1600, 1600, &cam, 2, pose(&s).as_deref());
+                    let dots = if particles { Cloud::new(&s.scene, still.as_deref().map(|a| (a, &*s.rest))).at(clock) } else { vec![] };
+                    let mut i = s.scene.render_posed(1600, 1600, &cam, 2, pose(&s).as_deref(), &dots);
                     around.paint(&mut i, &s.scene, &cam);
                     i.png()
                 }),
             ),
-            Save::Gif => ("gif", Box::new(move || export::gif(&s.scene, motion.as_deref().map(|a| (a, &*s.rest)), &cam, 500, back, &around))),
+            Save::Gif => ("gif", Box::new(move || export::gif(&s.scene, motion.as_deref().map(|a| (a, &*s.rest)), &cam, 500, back, &around, particles))),
         })
     }
 }

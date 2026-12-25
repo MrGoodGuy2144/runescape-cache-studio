@@ -529,7 +529,7 @@ impl App {
                 let h = if self.large { d.viewer.room(ui.available_height()) } else { (ui.available_height() * 0.5).clamp(160.0, 900.0) };
                 if let Some(what) = d.viewer.ui(ui, &cache, page, id, &mut d.view, h, &mut self.stage, &mut self.settings) {
                     let c = ui.visuals().extreme_bg_color;
-                    if let Some((ext, make)) = d.viewer.save(&cache, page, id, &d.view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), what) {
+                    if let Some((ext, make)) = d.viewer.save(&cache, page, id, &d.view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), self.settings.particles, what) {
                         self.save_file(name(ext), make);
                     }
                 }
@@ -1063,6 +1063,10 @@ impl App {
             ui.set_width(ui.available_width());
             title(ui, "3D view");
             ui.checkbox(&mut self.settings.play, "Play animations as soon as something is shown");
+            let works = self.card.as_ref().is_some_and(|c| c.works());
+            ui.add_enabled(works, egui::Checkbox::new(&mut self.settings.card, "Draw with the graphics card: much smoother"))
+                .on_hover_text("Turn this off if the 3D view looks wrong. The processor then draws the same pictures, only slower.")
+                .on_disabled_hover_text("The graphics card of this computer or its driver cannot do this, so the processor draws the 3D view.");
         });
         ui.add_space(10.0);
         card(ui, |ui| {

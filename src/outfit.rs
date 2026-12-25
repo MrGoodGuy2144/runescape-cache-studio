@@ -92,11 +92,24 @@ impl Piece {
     }
 }
 
-pub const GROUPS: [&str; 18] = [
-    "Classic looks", "Rares", "Christmas", "Halloween", "Easter", "Summer and other events", "God armour", "Barrows", "Treasure Trails",
+pub const GROUPS: [&str; 19] = [
+    "Best in slot", "Classic looks", "Rares", "Christmas", "Halloween", "Easter", "Summer and other events", "God armour", "Barrows", "Treasure Trails",
     "Melee armour", "Ranged armour", "Magic armour", "Necromancy armour", "Other armour", "Dungeoneering", "Skill capes", "Skilling outfits", "Costumes",
 ];
 
+/// The strongest things for each way of fighting, after the pages "Recommended equipment for
+/// PvM" of the RuneScape Wiki as of December 2026. Rings cannot be seen, so they are left out.
+pub const BEST: [(&str, &[&str]); 9] = [
+    ("Melee: two-handed", &["Vestments of havoc hood", "Vestments of havoc robe top", "Vestments of havoc robe bottom", "Vestments of havoc boots", "Trimmed masterwork melee gloves", "Tumeken's Light", "Igneous Kal-Zuk", "Essence of Finality amulet (or)"]),
+    ("Melee: dual wield", &["Vestments of havoc hood", "Vestments of havoc robe top", "Vestments of havoc robe bottom", "Vestments of havoc boots", "Trimmed masterwork melee gloves", "Dark Shard of Leng", "Dark Sliver of Leng", "Igneous Kal-Zuk", "Essence of Finality amulet (or)"]),
+    ("Melee: masterwork", &["Trimmed masterwork melee helm", "Trimmed masterwork melee platebody", "Trimmed masterwork melee platelegs", "Trimmed masterwork melee boots", "Trimmed masterwork melee gloves", "Masterwork 2h sword", "Igneous Kal-Zuk", "Essence of Finality amulet (or)"]),
+    ("Ranged: bow", &["Elite Dracolich coif", "Elite Dracolich hauberk", "Elite Dracolich chaps", "Elite Dracolich vambraces", "Elite Dracolich boots", "Bow of the Last Guardian", "Igneous Kal-Zuk", "Essence of Finality amulet (or)"]),
+    ("Ranged: dual wield", &["Masterwork ranged cowl", "Masterwork ranged body", "Masterwork ranged chaps", "Masterwork ranged vambraces", "Masterwork ranged boots", "Malachi's tooth", "Malachi's claw", "Igneous Kal-Zuk", "Essence of Finality amulet (or)"]),
+    ("Magic: staff", &["Mask of Tumeken's resplendence", "Robe top of Tumeken's resplendence", "Robe bottom of Tumeken's resplendence", "Gloves of Tumeken's resplendence", "Boots of Tumeken's resplendence", "Fractured Staff of Armadyl", "Igneous Kal-Zuk", "Essence of Finality amulet (or)"]),
+    ("Magic: dual wield", &["Mask of Tumeken's resplendence", "Robe top of Tumeken's resplendence", "Robe bottom of Tumeken's resplendence", "Gloves of Tumeken's resplendence", "Boots of Tumeken's resplendence", "Roar of Awakening", "Ode to Deceit", "Igneous Kal-Zuk", "Essence of Finality amulet (or)"]),
+    ("Magic: masterwork", &["Masterwork magic hat", "Masterwork magic robe top", "Masterwork magic robe bottom", "Masterwork magic gloves", "Masterwork magic boots", "Masterwork staff", "Igneous Kal-Zuk", "Essence of Finality amulet (or)"]),
+    ("Necromancy", &["Crown of the First Necromancer", "Robe top of the First Necromancer", "Robe bottom of the First Necromancer", "Hand wrap of the First Necromancer", "Foot wraps of the First Necromancer", "Devourer's Guard", "Soulbound lantern", "Igneous Kal-Zuk", "Essence of Finality amulet (or)"]),
+];
 /// Put together by hand, by the names of the items, or #number where two share a name.
 pub const CLASSIC: [(&str, &[&str]); 14] = [
     ("Old school warrior", &["Rune full helm", "Rune platebody", "Rune platelegs", "Rune kiteshield", "Rune scimitar", "Amulet of power", "Leather boots", "Cape"]),
@@ -299,10 +312,11 @@ fn presets(c: &Cache, pieces: &BTreeMap<u32, Piece>) -> Vec<Preset> {
     for p in &good {
         by_name.entry(p.name.to_lowercase()).or_insert(p);
     }
-    for (name, items) in CLASSIC {
+    let lists = BEST.iter().map(|x| (x, "Best in slot")).chain(CLASSIC.iter().map(|x| (x, "Classic looks")));
+    for ((name, items), group) in lists {
         let items: Vec<u32> = items.iter().filter_map(|n| n.strip_prefix('#').map_or_else(|| by_name.get(&n.to_lowercase()).copied(), |i| pieces.get(&i.parse().ok()?))).map(|p| p.id).collect();
         if items.len() > 2 {
-            out.push(Preset { name: name.into(), group: "Classic looks", items: [items.clone(), items], over: false });
+            out.push(Preset { name: name.to_string(), group, items: [items.clone(), items], over: false });
         }
     }
 
@@ -427,7 +441,7 @@ fn presets(c: &Cache, pieces: &BTreeMap<u32, Piece>) -> Vec<Preset> {
         }
     }
     let place = |g: &str| GROUPS.iter().position(|x| *x == g);
-    out.sort_by_cached_key(|p| (place(p.group), p.over && p.group != "Rares" && p.group != "Skill capes", if matches!(p.group, "Classic looks" | "Rares" | "Skill capes") { String::new() } else { p.name.to_lowercase() }));
+    out.sort_by_cached_key(|p| (place(p.group), p.over && p.group != "Rares" && p.group != "Skill capes", if matches!(p.group, "Best in slot" | "Classic looks" | "Rares" | "Skill capes") { String::new() } else { p.name.to_lowercase() }));
     out
 }
 
@@ -543,6 +557,21 @@ mod tests {
         for (item, now) in [(2, vec![2]), (3, vec![3, 2]), (1, vec![1]), (4, vec![4, 1]), (2, vec![4, 2]), (99, vec![4, 2])] {
             w.wear(&mut l, item);
             assert_eq!(l.worn.values().copied().collect::<Vec<_>>(), now, "after {item}");
+        }
+    }
+    /// RSCT_CACHE=folder cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn best_in_slot() {
+        let c = Cache::new(crate::source::open_dir(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").as_ref()).unwrap(), None);
+        let w = Wardrobe::load(&c).unwrap();
+        for (name, items) in BEST {
+            let p = w.presets.iter().find(|p| p.name == name && p.group == "Best in slot").unwrap_or_else(|| panic!("{name} is missing"));
+            let have: Vec<&str> = p.items[0].iter().map(|i| w.pieces[i].name.as_str()).collect();
+            assert_eq!(have, items, "{name}");
+            let mut l = Look::default();
+            w.put_on(&mut l, p);
+            assert_eq!(l.worn.len(), items.len(), "{name}: not everything can be worn together");
         }
     }
     #[test]

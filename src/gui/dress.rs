@@ -54,7 +54,7 @@ pub enum Next {
 }
 impl Dress {
     pub fn busy(&self) -> bool {
-        self.task.is_some() || self.build.is_some() || self.viewer.busy() || self.next.is_some()
+        self.task.is_some() || self.build.is_some() || self.viewer.busy() || self.next.is_some() || self.view.as_ref().is_some_and(|v| v.busy())
     }
 }
 
@@ -188,7 +188,7 @@ impl App {
         if d.build.is_none() && d.built.as_ref() != Some(&self.settings.look) {
             let (c, w, l) = (cache.clone(), w.clone(), self.settings.look.clone());
             let make = move || {
-                let (s, missing) = outfit::scene(&c, &w, &l, 512)?;
+                let (s, missing) = outfit::scene(&c, &w, &l, 1024)?;
                 Ok(Built { shown: Shown::new(Arc::new(s)), own: outfit::movements(&c, &w, &l), missing })
             };
             d.build = Some((self.settings.look.clone(), Task::new(&ctx, make)));
@@ -213,7 +213,7 @@ impl App {
             let view = d.view.get_or_insert_with(View::new);
             if let Some(what) = d.viewer.ui(ui, cache, Page::Dress, 0, view, h, &mut self.stage, &mut self.settings) {
                 let c = ui.visuals().extreme_bg_color;
-                if let Some((ext, make)) = d.viewer.save(cache, Page::Dress, 0, view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), what) {
+                if let Some((ext, make)) = d.viewer.save(cache, Page::Dress, 0, view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), self.settings.particles, what) {
                     let n = if d.last.is_empty() { "Character".into() } else { crate::export::safe_name(&d.last) };
                     self.save_file(format!("{n}.{ext}"), make);
                 }

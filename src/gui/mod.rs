@@ -167,6 +167,12 @@ pub struct Settings {
     /// The character of the model viewer, and outfits with a name.
     pub look: crate::outfit::Look,
     pub outfits: Vec<(String, Vec<u32>)>,
+    /// Show the particles of models.
+    pub particles: bool,
+    /// Of the 3D view.
+    pub quality: detail::Quality,
+    /// Let the graphics card draw it.
+    pub card: bool,
 }
 
 /// Starred things: for each kind of page the numbers and their names.
@@ -195,7 +201,7 @@ impl Favorites {
 impl Default for Settings {
     fn default() -> Self {
         let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
-        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), look: Default::default(), outfits: vec![] }
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true }
     }
 }
 impl Settings {
@@ -240,6 +246,8 @@ type IndexInfo = Vec<(u8, Option<usize>, usize)>;
 
 pub struct App {
     ctx: egui::Context,
+    /// Nothing when there is none that can draw the 3D view.
+    card: Option<Arc<crate::gpu::Gpu>>,
     settings: Settings,
     saved: Settings,
     persist: bool,
@@ -335,6 +343,7 @@ impl App {
         style(ctx, settings.light);
         let mut a = Self {
             ctx: ctx.clone(),
+            card: None,
             saved: settings.clone(),
             persist,
             found: find_caches(),
@@ -529,6 +538,9 @@ impl App {
                 _ => {}
             }
         }
+        if let Some(v) = &mut self.dress.view {
+            v.update(&ctx);
+        }
         if let Some(d) = &mut self.detail {
             d.update(&ctx);
             if let (Some(c), true) = (&self.cache, d.viewer.shown.is_some()) {
@@ -656,6 +668,7 @@ impl App {
         self.update();
         let ctx = self.ctx.clone();
         ctx.set_zoom_factor(self.settings.zoom);
+        detail::set_card(&ctx, self.card.clone().filter(|_| self.settings.card));
         let typing = ctx.memory(|m| m.focused().is_some());
         let (mut back, mut fwd, mut space, mut search) = (false, false, false, false);
         ctx.input_mut(|i| {
@@ -873,6 +886,10 @@ pub fn run(cache: Option<PathBuf>, live: bool) -> Result<()> {
         .with_min_inner_size([860.0, 540.0])
         .with_icon(icon);
     let o = eframe::NativeOptions { viewport: view, ..Default::default() };
-    eframe::run_native("runescape-cache-studio", o, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, s, true)))))
+    eframe::run_native("runescape-cache-studio", o, Box::new(|cc| {
+        let mut app = App::new(&cc.egui_ctx, s, true);
+        app.card = cc.gl.as_ref().and_then(|gl| crate::gpu::Gpu::new(gl)).map(Arc::new);
+        Ok(Box::new(app))
+    }))
         .map_err(|e| anyhow!("the window could not be opened: {e}"))
 }

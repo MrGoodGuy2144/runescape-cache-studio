@@ -770,7 +770,10 @@ impl Cache {
     }
     /// Adds materials and textures to a model.
     pub fn scene(&self, model: Model, max_texture: usize) -> Scene {
-        let used: BTreeSet<i32> = model.parts.iter().map(|p| p.material).filter(|m| *m >= 0).collect();
+        let kinds: BTreeSet<u32> = model.emitters.iter().map(|e| e.kind).collect();
+        let sparks: HashMap<_, _> = kinds.into_iter().filter_map(|k| Some((k, Arc::new(crate::particles::Source::load(self, k).ok()?)))).collect();
+        let of_sparks = sparks.values().flat_map(|s| s.materials());
+        let used: BTreeSet<i32> = model.parts.iter().map(|p| p.material).filter(|m| *m >= 0).chain(of_sparks).collect();
         let surfaces = used
             .into_par_iter()
             .filter_map(|m| {
@@ -779,7 +782,7 @@ impl Cache {
                 Some((m, Arc::new(Surface { material, texture })))
             })
             .collect();
-        Scene::new(model, surfaces)
+        Scene { sparks, ..Scene::new(model, surfaces) }
     }
     /// Model numbers that show a config, with its own colours applied.
     pub fn config_model(&self, kind: Kind, id: u32) -> Result<Model> {

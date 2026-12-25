@@ -1,5 +1,6 @@
 //! 3D models and materials.
 use crate::core::Reader;
+use crate::particles::Emitter;
 use anyhow::{Result, bail, ensure};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -25,6 +26,7 @@ pub struct Part {
 pub struct Model {
     pub verts: Vec<Vertex>,
     pub parts: Vec<Part>,
+    pub emitters: Vec<Emitter>,
 }
 
 fn half(v: u16) -> f32 {
@@ -79,6 +81,9 @@ impl Model {
         let mut m = Model::default();
         if version > 3 {
             m.read_shared(&mut r, meshes, tail)?;
+            if let Some(at) = d.len().checked_sub(tail) {
+                m.read_emitters(&mut Reader::new(&d[at + extra[1] as usize * 39..]), extra[2])?;
+            }
         } else {
             for _ in 0..meshes {
                 m.read_mesh(&mut r)?;
@@ -114,6 +119,24 @@ impl Model {
             x.uv = [half(r.u16()?), half(r.u16()?)];
         }
         Ok(first)
+    }
+
+    /// Triangles that let particles loose. Their corners become vertices that nothing draws.
+    fn read_emitters(&mut self, r: &mut Reader, n: u8) -> Result<()> {
+        for _ in 0..n {
+            let kind = r.u16le()? as u32;
+            let first = self.verts.len() as u32;
+            for _ in 0..3 {
+                let pos = [r.u32le()?, r.u32le()?, r.u32le()?].map(f32::from_bits);
+                ensure!(pos.iter().all(|p| p.is_finite()), "a particle source without a place");
+                let (bone, skin) = (r.u16le()?.wrapping_add(1), r.u16le()?);
+                let mut v = Vertex { pos, bone, ..Default::default() };
+                v.skin[0] = (skin, if skin == u16::MAX { 0 } else { 255 });
+                self.verts.push(v);
+            }
+            self.emitters.push(Emitter { kind, at: [first, first + 1, first + 2] });
+        }
+        Ok(())
     }
 
     fn read_bones(&mut self, r: &mut Reader, first: usize, n: usize) -> Result<()> {
@@ -259,6 +282,7 @@ impl Model {
             p.index.iter_mut().for_each(|i| *i += first);
             p
         }));
+        self.emitters.extend(o.emitters.into_iter().map(|e| Emitter { at: e.at.map(|i| i + first), ..e }));
     }
     pub fn recolour(&mut self, colours: &[(u16, u16)], materials: &[(u16, u16)]) {
         for v in &mut self.verts {
@@ -310,7 +334,7 @@ pub fn hsl_to_rgb(c: u16) -> [f32; 3] {
     [f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0)]
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Material {
     pub texture: Option<u32>,
     /// True when the texture is multiplied with the vertex colours.

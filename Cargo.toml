@@ -1,6 +1,6 @@
 [package]
 name = "runescape-cache-studio"
-version = "1.8.0"
+version = "1.11.0"
 edition = "2024"
 description = "Browse, play, view and export everything in the RuneScape 3 cache"
 license = "MIT"
@@ -47,3 +47,6 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 strip = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+glutin = { version = "0.32", default-features = false, features = ["egl"] }
