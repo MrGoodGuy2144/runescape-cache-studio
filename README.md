@@ -12,8 +12,11 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 
 ## Examples
 
-<p align="center"><img src="docs/ranged-dual-wield.gif" width="420" alt="A running character in the best ranged dual wield outfit, turning once around"></p>
-<p align="center"><em>A GIF saved by the program, with a transparent background and a full turn of the camera</em></p>
+<p align="center">
+<a href="docs/magic-staff.gif"><img src="docs/magic-staff.webp" width="400" alt="A running character in the best magic outfit with a staff, turning once around"></a>
+<a href="docs/melee-two-handed.gif"><img src="docs/melee-two-handed.webp" width="400" alt="A running character in the best melee outfit with a two-handed weapon, turning once around"></a>
+</p>
+<p align="center"><em>GIFs saved by the program, with a transparent background and a full turn of the camera. Click one for the full size.</em></p>
 
 | | |
 | --- | --- |
