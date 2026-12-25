@@ -1,6 +1,6 @@
 [package]
 name = "runescape-cache-studio"
-version = "1.14.0"
+version = "1.15.0"
 edition = "2024"
 description = "Browse, play, view and export everything in the RuneScape 3 cache"
 license = "MIT"

@@ -1086,6 +1086,12 @@ impl App {
                 ui.label("Quality");
                 ui.horizontal(|ui| GifQuality::ALL.into_iter().for_each(|(q, name, tip)| drop(ui.selectable_value(&mut g.quality, q, name).on_hover_text(tip))));
                 ui.end_row();
+                ui.label("Background");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut g.transparent, false, "As shown").on_hover_text("With the floor and sky of the 3D view, or its plain background");
+                    ui.selectable_value(&mut g.transparent, true, "Transparent").on_hover_text("Only the model and its animation. Smoke and glows become a pattern of dots, because a GIF has nothing in between.");
+                });
+                ui.end_row();
                 ui.label("Animation speed");
                 ui.horizontal(|ui| GifLook::SPEEDS.into_iter().for_each(|s| drop(ui.selectable_value(&mut g.speed, s, format!("{s} x")))))
                     .response

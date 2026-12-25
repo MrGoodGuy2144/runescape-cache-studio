@@ -568,10 +568,12 @@ pub struct GifLook {
     pub turn_seconds: f32,
     /// Start again at the end.
     pub repeat: bool,
+    /// Nothing but the model: no floor, no sky, no background.
+    pub transparent: bool,
 }
 impl Default for GifLook {
     fn default() -> Self {
-        Self { fps: 25, size: 500, quality: GifQuality::Normal, speed: 1.0, turn: false, turn_seconds: 4.0, repeat: true }
+        Self { fps: 25, size: 500, quality: GifQuality::Normal, speed: 1.0, turn: false, turn_seconds: 4.0, repeat: true, transparent: false }
     }
 }
 impl GifLook {
@@ -635,6 +637,10 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
         let turned = Camera { yaw: cam.yaw + if turn { k * std::f32::consts::TAU } else { 0.0 }, ..*cam };
         let pose = anim.map(|(a, r)| a.pose(&s.model, r, time));
         let mut img = s.render_posed(size, size, &turned, aa, pose.as_deref(), &dots);
+        if how.transparent {
+            all_or_nothing(&mut img);
+            return img;
+        }
         around.paint(&mut img, s, &turned);
         for p in img.px.as_chunks_mut::<4>().0 {
             let a = p[3] as u32;
@@ -645,7 +651,8 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
     };
     // One set of colours for the whole film is calmer; one for each picture is closer.
     let look: Vec<_> = (0..if best { 0 } else { n.min(16) }).into_par_iter().map(|i| draw(i * n / n.min(16), size / 2, 1)).collect();
-    let palette = (!best).then(|| Palette::new(&look, Some(back), colours));
+    let keep = (!how.transparent).then_some(back);
+    let palette = (!best).then(|| Palette::new(&look, keep, colours));
     drop(look);
     let mut out = vec![];
     let common = palette.as_ref().map(|p| p.bytes()).unwrap_or_default();
@@ -664,7 +671,7 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
                     return None;
                 }
                 let img = draw(*i, size, if best { 3 } else { 2 });
-                let own = palette.is_none().then(|| Palette::new(std::slice::from_ref(&img), Some(back), colours));
+                let own = palette.is_none().then(|| Palette::new(std::slice::from_ref(&img), keep, colours));
                 let index = own.as_ref().or(palette.as_ref()).map(|p| p.index(&img, how.quality != GifQuality::Small)).unwrap_or_default();
                 p.done.fetch_add(1, Relaxed);
                 Some((img, own, index))
@@ -673,7 +680,7 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
             .ok_or_else(|| anyhow!("stopped"))?;
         for (i, (img, own, index)) in part.iter().zip(pictures) {
             let c = own.as_ref().or(palette.as_ref()).ok_or_else(|| anyhow!("no colours"))?;
-            let mut f = changes(&mut seen, &img, c, own.is_some(), index);
+            let mut f = if how.transparent { alone(&img, c, index) } else { changes(&mut seen, &img, c, own.is_some(), index) };
             f.delay = times[*i] as u16;
             f.palette = own.as_ref().map(|p| p.bytes());
             enc.write_frame(&f)?;
@@ -681,6 +688,36 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
     }
     drop(enc);
     Ok(out)
+}
+/// A point of a GIF is there or not. The edges of the model become sharp; where something is
+/// see-through further away from them, such as smoke and glows, some of the points are left out.
+fn all_or_nothing(img: &mut Img) {
+    const ORDER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+    let (w, h) = (img.w, img.h);
+    let was: Vec<u8> = img.px.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+    for (n, p) in img.px.as_chunks_mut::<4>().0.iter_mut().enumerate().filter(|p| (1..255).contains(&p.1[3])) {
+        let (x, y) = (n % w, n / w);
+        let near = (y.saturating_sub(1)..(y + 2).min(h)).flat_map(|v| (x.saturating_sub(1)..(x + 2).min(w)).map(move |u| v * w + u));
+        let (low, high) = near.fold((255, 0), |a, i| (a.0.min(was[i]), a.1.max(was[i])));
+        let least = if high > 250 && low < 100 { 128 } else { ORDER[y % 4 * 4 + x % 4] as u32 * 16 + 8 };
+        p[3] = if p[3] as u32 >= least { 255 } else { 0 };
+    }
+    img.px.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] == 0).for_each(|p| *p = [0; 4]);
+}
+/// A whole picture with nothing around it. It goes away before the next one, because points that
+/// are there cannot be taken back.
+fn alone(img: &Img, p: &Palette, index: Vec<u8>) -> gif::Frame<'static> {
+    let (w, none) = (img.w, p.unused());
+    let there = |n: usize| img.px[n * 4 + 3] > 0;
+    let (mut left, mut right, mut top, mut end) = (w, 0, img.h, 0);
+    for n in (0..index.len()).filter(|n| there(*n)) {
+        (left, right, top, end) = (left.min(n % w), right.max(n % w + 1), top.min(n / w), end.max(n / w + 1));
+    }
+    if right == 0 {
+        (left, right, top, end) = (0, 1, 0, 1);
+    }
+    let buffer: Vec<u8> = (top..end).flat_map(|y| y * w + left..y * w + right).map(|n| if there(n) { index[n] } else { none }).collect();
+    gif::Frame { left: left as u16, top: top as u16, width: (right - left) as u16, height: (end - top) as u16, transparent: Some(none), dispose: gif::DisposalMethod::Background, buffer: buffer.into(), ..Default::default() }
 }
 /// Only what differs from the picture before. Viewers have to unpack every point that is in the
 /// file, and with whole pictures big ones are too slow for many frames per second.
@@ -733,6 +770,27 @@ mod tests {
         assert!((g.turn_time(Some(0.72)) - 4.32).abs() < 1e-4);
         assert_eq!((g.turn_time(Some(9.0)), g.turn_time(None)), (9.0, 4.0));
         assert_eq!(GifLook { turn_seconds: f32::NAN, ..g }.turn_time(None), 4.0);
+    }
+    #[test]
+    fn nothing_around_the_model() {
+        use image::AnimationDecoder;
+        let v = |x: f32, y: f32, hsl| crate::model::Vertex { pos: [x, y, 0.0], normal: [0.3, 0.2, -1.0], hsl, alpha: 255, ..Default::default() };
+        let part = crate::model::Part { material: -1, index: vec![0, 1, 2] };
+        let s = Scene::new(Model { verts: vec![v(-50.0, 0.0, 960), v(50.0, 0.0, 22000), v(0.0, 90.0, 44000)], parts: vec![part], ..Default::default() }, Default::default());
+        let floor = Backdrop { floor: Some(std::sync::Arc::new(crate::backdrop::Floor::Plain([200; 3]))), sky: None, grid: true };
+        for (quality, _, _) in GifQuality::ALL {
+            let how = GifLook { fps: 10, size: 90, quality, transparent: true, ..Default::default() };
+            let d = gif(&s, None, &Camera::default(), how, [9, 8, 7], &floor, false, &Progress::default()).unwrap();
+            let f = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(d)).unwrap().into_frames().collect_frames().unwrap();
+            assert_eq!(f.len(), 40);
+            for (i, f) in f.iter().enumerate() {
+                // The same shape as a single picture has: nothing is left of the ones before.
+                let cam = Camera { yaw: Camera::default().yaw + i as f32 / 40.0 * std::f32::consts::TAU, ..Default::default() };
+                let one = s.render(90, 90, &cam, if quality == GifQuality::Best { 3 } else { 2 });
+                let wrong = f.buffer().pixels().zip(one.px.as_chunks::<4>().0).filter(|(a, b)| a.0[3] != 0 && a.0[3] != 255 || (a.0[3] > 0) != (b[3] >= 128) && (b[3] == 0 || b[3] == 255)).count();
+                assert!(wrong == 0 && f.buffer().get_pixel(0, 0).0[3] == 0, "{quality:?}, picture {i}: {wrong}");
+            }
+        }
     }
     #[test]
     fn slower_gifs_last_longer() {

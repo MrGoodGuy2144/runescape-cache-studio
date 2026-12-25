@@ -27,7 +27,8 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   rest a puff of smoke is added. The files do not say which item belongs to which form, so that list
   is part of the program; guesses are marked.
 - **Save models** as GLB (Blender, also with bones and animation), STL (3D printing), a
-  transparent PNG or a looping GIF, with the frames per second, size, quality, speed and camera turn from the settings. Sparks, smoke and glows of models are shown too, and can be switched off.
+  transparent PNG or a looping GIF, with the frames per second, size, quality, speed, camera turn and
+  transparent background from the settings. Sparks, smoke and glows of models are shown too, and can be switched off.
   The quality of the view can be set from fast to best. The graphics card draws it (OpenGL 3.3 or
   OpenGL ES 3); without a suitable one the processor draws the same pictures, only slower.
 - **Music:** all titled tracks with a player. Save as OGG, FLAC or WAV with tags.

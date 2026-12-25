@@ -20,10 +20,10 @@ fn nearest(all: &[Colour], c: Colour) -> usize {
     (0..all.len()).min_by(|a, b| apart(all[*a], c).total_cmp(&apart(all[*b], c))).unwrap_or(0)
 }
 impl Palette {
-    /// At most `size` colours, up to 256. `keep` is in it for certain.
+    /// At most `size` colours, up to 256, for all that is not see-through. `keep` is in it for certain.
     pub fn new(look: &[Img], keep: Option<[u8; 3]>, size: usize) -> Self {
         let mut count = vec![(0u32, [0u64; 3]); 1 << 18];
-        for p in look.iter().flat_map(|i| i.px.as_chunks::<4>().0) {
+        for p in look.iter().flat_map(|i| i.px.as_chunks::<4>().0).filter(|p| p[3] > 0) {
             let c = &mut count[cell([p[0], p[1], p[2]])];
             c.0 += 1;
             (0..3).for_each(|i| c.1[i] += p[i] as u64);
@@ -76,6 +76,9 @@ impl Palette {
             }
         }
         all.extend(keep.map(|k| k.map(|v| v as f32)));
+        if all.is_empty() {
+            all.push([0.0; 3]);
+        }
         let mut near: Vec<u8> = (0..1usize << 18).into_par_iter().map(|i| nearest(&all, [i >> 12, i >> 6 & 63, i & 63].map(|v| v as f32 * 4.0 + 1.5)) as u8).collect();
         if let Some(k) = keep {
             near[cell(k)] = (all.len() - 1) as u8;
