@@ -241,6 +241,30 @@ struct Job {
     title: String,
     progress: Arc<Progress>,
     is_export: bool,
+    /// The part it is at, and since when.
+    part: (String, std::time::Instant),
+}
+/// A single file on its way to the disk.
+struct Saving {
+    name: String,
+    progress: Arc<Progress>,
+    /// When a place was chosen and the work began.
+    since: Arc<std::sync::OnceLock<std::time::Instant>>,
+}
+/// A bar with the share that is done, and how long the rest will take.
+fn bar(ui: &mut egui::Ui, done: usize, total: usize, unit: &str, since: std::time::Instant) {
+    let (k, spent) = (done as f32 / total.max(1) as f32, since.elapsed().as_secs_f32());
+    let mut text = format!("{:.0} %   {done} of {total}{unit}", (k * 100.0).floor());
+    // The first moments say little.
+    if done < total && spent > 1.5 && k > 0.02 {
+        text += &match (spent / k - spent).ceil() as u32 {
+            s @ 0..=90 => format!("   about {s} s left"),
+            s => format!("   about {} min left", s.div_ceil(60)),
+        };
+    }
+    // Otherwise the empty part looks like the background.
+    ui.visuals_mut().extreme_bg_color = ui.visuals().widgets.inactive.weak_bg_fill;
+    ui.add(egui::ProgressBar::new(k).desired_width(ui.available_width()).text(text).fill(ACCENT.gamma_multiply(0.6)));
 }
 
 /// Index, number of files on this computer (once counted) and number of files that exist.
@@ -280,6 +304,7 @@ pub struct App {
     job: Option<Job>,
     job_task: Option<Task<Result<PathBuf>>>,
     save_task: Option<Task<Result<Option<PathBuf>>>>,
+    saving: Option<Saving>,
     folder_task: Option<(bool, Task<Option<PathBuf>>)>,
     old: Option<PathBuf>,
     snaps: Vec<PathBuf>,
@@ -372,6 +397,7 @@ impl App {
             job: None,
             job_task: None,
             save_task: None,
+            saving: None,
             folder_task: None,
             old: None,
             snaps: crate::history::snapshots(&data_dir().join("snapshots")),
@@ -568,7 +594,9 @@ impl App {
             }
         }
         if let Some(r) = take(&mut self.save_task) {
+            let stopped = self.saving.take().is_some_and(|s| s.progress.cancel.load(Relaxed));
             match r {
+                Err(_) if stopped => self.say("Stopped, nothing was saved", false),
                 Ok(Some(p)) => self.say(format!("Saved {}", p.display()), false),
                 Ok(None) => {}
                 Err(e) => self.say(format!("Not saved: {e:#}"), true),
@@ -643,13 +671,23 @@ impl App {
         self.play(page, id, t);
     }
 
-    fn save_file(&mut self, name: String, make: impl FnOnce() -> Result<Vec<u8>> + Send + 'static) {
+    fn save_file(&mut self, name: String, make: impl FnOnce(&Progress) -> Result<Vec<u8>> + Send + 'static) {
         if !self.persist {
             return self.say(format!("Would save {name}"), false); // tests must not open dialogs
         }
+        if let Some(s) = self.saving.as_ref().filter(|s| s.since.get().is_some() && self.save_task.is_some()) {
+            return self.say(format!("Still saving {}, please wait or stop it", s.name), true);
+        }
+        let (progress, since) = (Arc::new(Progress::default()), Arc::new(std::sync::OnceLock::new()));
+        self.saving = Some(Saving { name: name.clone(), progress: progress.clone(), since: since.clone() });
         self.save_task = Some(work::dialog(&self.ctx, move || {
             let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else { return Ok(None) };
-            write_file(&path, &make()?)?;
+            since.get_or_init(std::time::Instant::now);
+            let data = make(&progress)?;
+            if progress.cancel.load(Relaxed) {
+                return Err(anyhow!("stopped"));
+            }
+            write_file(&path, &data)?;
             Ok(Some(path))
         }));
     }
@@ -660,7 +698,7 @@ impl App {
         c.download.store(self.export.download, Relaxed);
         let p = Arc::new(Progress::default());
         let q = p.clone();
-        self.job = Some(Job { title, progress: p, is_export: true });
+        self.job = Some(Job { title, progress: p, is_export: true, part: (String::new(), std::time::Instant::now()) });
         self.job_task = Some(Task::new(&self.ctx, move || crate::export::run_all(&c, steps, &dir, &q)));
     }
 
@@ -744,6 +782,26 @@ impl App {
 
     fn bottom(&mut self, ui: &mut egui::Ui) {
         let frame = egui::Frame::new().fill(ui.visuals().extreme_bg_color).inner_margin(egui::Margin::symmetric(14, 8));
+        if self.saving.is_some() {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if let Some(s) = &self.saving
+            && let Some(since) = s.since.get().filter(|t| t.elapsed().as_millis() > 300)
+        {
+            egui::Panel::bottom("saving").resizable(false).frame(frame).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let stop = s.progress.cancel.load(Relaxed);
+                    if ui.add_enabled(!stop, egui::Button::new("Stop")).clicked() {
+                        s.progress.cancel.store(true, Relaxed);
+                    }
+                    ui.label(if stop { "Stopping...".into() } else { format!("Saving {}", s.name) });
+                    match s.progress.total.load(Relaxed) {
+                        0 => drop(ui.spinner()),
+                        n => bar(ui, s.progress.done.load(Relaxed), n, " frames", *since),
+                    }
+                });
+            });
+        }
         if let Some((title, p, export)) = self.job.as_ref().map(|j| (j.title.clone(), j.progress.clone(), j.is_export)) {
             egui::Panel::bottom("job").resizable(false).frame(frame).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -782,9 +840,16 @@ impl App {
                             p.cancel.store(true, Relaxed);
                         }
                         let step = p.step.lock().unwrap().clone();
+                        let mut since = std::time::Instant::now();
+                        if let Some(j) = &mut self.job {
+                            if j.part.0 != step {
+                                j.part = (step.clone(), since);
+                            }
+                            since = j.part.1;
+                        }
                         ui.label(if step.is_empty() { title } else { format!("{title}: {step}") });
                         if total > 1 {
-                            ui.add(egui::ProgressBar::new(done as f32 / total as f32).text(format!("{done} of {total}")).fill(ACCENT.gamma_multiply(0.6)));
+                            bar(ui, done, total, "", since);
                         } else {
                             ui.spinner();
                         }

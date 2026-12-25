@@ -242,7 +242,7 @@ mod tests {
             h.settle();
             let d = h.app.detail.as_ref().unwrap();
             let (_, make) = d.viewer.save(&cache, d.page, d.id, &d.view, [0; 3], h.app.stage.backdrop.clone(), on, Default::default(), crate::gui::viewer::Save::Png).unwrap();
-            make().unwrap()
+            make(&Default::default()).unwrap()
         };
         let (a, b) = (picture(&mut h, true), picture(&mut h, true));
         assert!(a != b, "smoke moves");
@@ -325,6 +325,14 @@ mod tests {
             assert!(app.card.as_ref().unwrap().works());
             assert!(keys.len() > 60);
         }
+        // A file being saved shows how far it is.
+        let p = std::sync::Arc::new(crate::export::Progress::default());
+        (p.done.store(90, std::sync::atomic::Ordering::Relaxed), p.total.store(216, std::sync::atomic::Ordering::Relaxed));
+        let since = std::sync::Arc::new(std::sync::OnceLock::new());
+        since.set(Instant::now() - Duration::from_secs(5)).unwrap();
+        app.saving = Some(crate::gui::Saving { name: "Necromancy.gif".into(), progress: p, since });
+        frame(&mut app);
+        frame(&mut app);
         let mut shot = Img::new(1280, 800);
         unsafe { gl.read_pixels(0, 0, 1280, 800, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut shot.px))) };
         let rows: Vec<u8> = shot.px.chunks_exact(1280 * 4).rev().flatten().copied().collect();
@@ -335,6 +343,25 @@ mod tests {
         app.settings.card = false;
         settle(&mut app, &mut frame);
         assert!(app.dress.view.as_ref().unwrap().moment().is_some());
+    }
+    #[test]
+    fn saving_can_be_stopped() {
+        let ctx = egui::Context::default();
+        let app = App::new(&ctx, Settings { download: false, ..Default::default() }, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        let p = std::sync::Arc::new(crate::export::Progress::default());
+        p.total.store(10, std::sync::atomic::Ordering::Relaxed);
+        let since = std::sync::Arc::new(std::sync::OnceLock::new());
+        since.set(Instant::now() - Duration::from_secs(1)).unwrap();
+        h.app.saving = Some(crate::gui::Saving { name: "x.gif".into(), progress: p.clone(), since });
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        let button = |pressed| Event::PointerButton { pos: pos2(215.0, 779.0), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.frame(vec![Event::PointerMoved(pos2(215.0, 779.0))]);
+        h.frame(vec![button(true)]);
+        h.frame(vec![button(false)]);
+        assert!(p.cancel.load(std::sync::atomic::Ordering::Relaxed));
     }
     /// Walks through all pages of a real cache: RSCT_CACHE=folder cargo test -- --ignored
     #[test]
@@ -445,7 +472,7 @@ mod tests {
         let d = h.app.detail.as_ref().unwrap();
         for (what, head) in [(Save::Glb(false), &b"glTF"[..]), (Save::Png, b"\x89PNG"), (Save::Stl, b""), (Save::Gif, b"GIF89a")] {
             let (_, make) = d.viewer.save(&c, Page::Transmogs, coins, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), what).unwrap();
-            let f = make().unwrap();
+            let f = make(&Default::default()).unwrap();
             assert!(f.len() > 200 && f.starts_with(head));
         }
     }
@@ -464,7 +491,7 @@ mod tests {
             use super::super::viewer::Save;
             let d = h.app.detail.as_ref().unwrap();
             let (_, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), Save::Png).unwrap();
-            let i = image::load_from_memory(&make().unwrap()).unwrap().to_rgba8();
+            let i = image::load_from_memory(&make(&Default::default()).unwrap()).unwrap().to_rgba8();
             (*i.get_pixel(3, 3), *i.get_pixel(800, 1590))
         };
         h.app.detail.as_mut().unwrap().viewer.playing = false;
@@ -535,7 +562,7 @@ mod tests {
         for what in [Save::Glb(true), Save::Stl, Save::Png] {
             let d = &h.app.dress;
             let (_, make) = d.viewer.save(&cache, Page::Dress, 0, d.view.as_ref().unwrap(), [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), what).unwrap();
-            assert!(make().unwrap().len() > 10_000);
+            assert!(make(&Default::default()).unwrap().len() > 10_000);
         }
         // Kept under a name.
         h.click(350.0, 249.0);

@@ -560,6 +560,8 @@ pub struct GifLook {
     /// Width and height.
     pub size: u32,
     pub quality: GifQuality,
+    /// Of the animation: 0.5 is half as fast.
+    pub speed: f32,
     /// The camera goes round once, while the animation repeats as often as fits.
     pub turn: bool,
     /// Seconds that takes, about.
@@ -569,17 +571,19 @@ pub struct GifLook {
 }
 impl Default for GifLook {
     fn default() -> Self {
-        Self { fps: 25, size: 500, quality: GifQuality::Normal, turn: false, turn_seconds: 4.0, repeat: true }
+        Self { fps: 25, size: 500, quality: GifQuality::Normal, speed: 1.0, turn: false, turn_seconds: 4.0, repeat: true }
     }
 }
 impl GifLook {
     /// Programs that show them slow down when it is more than 50.
     pub const FPS: [u32; 6] = [10, 15, 20, 25, 30, 50];
+    pub const SPEEDS: [f32; 7] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
     pub const TURNS: [f32; 6] = [2.0, 4.0, 6.0, 8.0, 12.0, 16.0];
     pub const SIZES: [u32; 6] = [250, 350, 500, 750, 1000, 1200];
     /// Whatever stands in the settings file: something that works.
     fn sane(self) -> Self {
-        Self { fps: self.fps.clamp(1, 50), size: self.size.clamp(16, 2000), ..self }
+        let speed = if self.speed.is_finite() { self.speed.clamp(0.05, 10.0) } else { 1.0 };
+        Self { speed, fps: self.fps.clamp(1, 50), size: self.size.clamp(16, 2000), ..self }
     }
     /// How long the turn takes when something lasts `once`: whole repeats of it, or it would
     /// jump at the end.
@@ -612,9 +616,9 @@ impl GifQuality {
 
 /// A looping picture of an animation, or of the model turning round once.
 #[allow(clippy::too_many_arguments)]
-pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: GifLook, back: [u8; 3], around: &Backdrop, particles: bool) -> Result<Vec<u8>> {
+pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: GifLook, back: [u8; 3], around: &Backdrop, particles: bool, p: &Progress) -> Result<Vec<u8>> {
     let how = how.sane();
-    let once = anim.map(|a| a.0.length()).or((particles && !s.sparks.is_empty()).then_some(crate::particles::LOOP));
+    let once = anim.map(|a| a.0.length()).or((particles && !s.sparks.is_empty()).then_some(crate::particles::LOOP)).map(|l| l / how.speed);
     let turn = how.turn || anim.is_none();
     let length = if turn { how.turn_time(once) } else { once.unwrap_or(crate::particles::LOOP) };
     let cloud = particles.then(|| Cloud::new(s, anim));
@@ -623,9 +627,10 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
     let colours = if how.quality == GifQuality::Small { 63 } else { 255 };
     let times = how.times(length);
     let n = times.len();
+    p.total.store(n, Relaxed);
     let draw = |i: usize, size: usize, aa: usize| {
         let k = i as f32 / n as f32;
-        let time = k * length % once.unwrap_or(length);
+        let time = k * length % once.unwrap_or(length) * how.speed;
         let dots = cloud.as_ref().map(|c| c.at(time)).unwrap_or_default();
         let turned = Camera { yaw: cam.yaw + if turn { k * std::f32::consts::TAU } else { 0.0 }, ..*cam };
         let pose = anim.map(|(a, r)| a.pose(&s.model, r, time));
@@ -655,15 +660,20 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
         let pictures: Vec<_> = part
             .par_iter()
             .map(|i| {
+                if p.cancel.load(Relaxed) {
+                    return None;
+                }
                 let img = draw(*i, size, if best { 3 } else { 2 });
                 let own = palette.is_none().then(|| Palette::new(std::slice::from_ref(&img), Some(back), colours));
                 let index = own.as_ref().or(palette.as_ref()).map(|p| p.index(&img, how.quality != GifQuality::Small)).unwrap_or_default();
-                (img, own, index)
+                p.done.fetch_add(1, Relaxed);
+                Some((img, own, index))
             })
-            .collect();
+            .collect::<Option<_>>()
+            .ok_or_else(|| anyhow!("stopped"))?;
         for (i, (img, own, index)) in part.iter().zip(pictures) {
-            let p = own.as_ref().or(palette.as_ref()).ok_or_else(|| anyhow!("no colours"))?;
-            let mut f = changes(&mut seen, &img, p, own.is_some(), index);
+            let c = own.as_ref().or(palette.as_ref()).ok_or_else(|| anyhow!("no colours"))?;
+            let mut f = changes(&mut seen, &img, c, own.is_some(), index);
             f.delay = times[*i] as u16;
             f.palette = own.as_ref().map(|p| p.bytes());
             enc.write_frame(&f)?;
@@ -724,6 +734,36 @@ mod tests {
         assert_eq!((g.turn_time(Some(9.0)), g.turn_time(None)), (9.0, 4.0));
         assert_eq!(GifLook { turn_seconds: f32::NAN, ..g }.turn_time(None), 4.0);
     }
+    #[test]
+    fn slower_gifs_last_longer() {
+        use image::AnimationDecoder;
+        /// Moves to the right, one step in each second.
+        struct Slide;
+        impl Motion for Slide {
+            fn key(&self) -> u32 {
+                1
+            }
+            fn length(&self) -> f32 {
+                2.0
+            }
+            fn pose(&self, m: &Model, _: &Rest, t: f32) -> Vec<([f32; 3], [f32; 3])> {
+                assert!((0.0..2.0).contains(&t), "{t}");
+                m.verts.iter().map(|v| ([v.pos[0] + t.floor() * 30.0, v.pos[1], v.pos[2]], v.normal)).collect()
+            }
+        }
+        let v = |x: f32, y: f32| crate::model::Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, -1.0], hsl: 960, alpha: 255, ..Default::default() };
+        let part = crate::model::Part { material: -1, index: vec![0, 1, 2] };
+        let s = Scene::new(Model { verts: vec![v(-50.0, 0.0), v(50.0, 0.0), v(0.0, 90.0)], parts: vec![part], ..Default::default() }, Default::default());
+        let rest = Rest::new(&s.model);
+        for speed in [0.25, 1.0, 2.0] {
+            let how = GifLook { fps: 10, size: 60, speed, ..Default::default() };
+            let d = gif(&s, Some((&Slide, &rest)), &Camera::default(), how, [9, 8, 7], &Default::default(), false, &Progress::default()).unwrap();
+            let f = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(d)).unwrap().into_frames().collect_frames().unwrap();
+            let n = (20.0 / speed) as usize;
+            assert_eq!(f.len(), n);
+            assert!(f[0].buffer() == f[n / 2 - 1].buffer() && f[0].buffer() != f[n / 2 + 1].buffer(), "the step comes in the middle");
+        }
+    }
     /// Pictures with only the changes look like the whole ones.
     #[test]
     fn changes_add_up() {
@@ -753,7 +793,12 @@ mod tests {
         let s = Scene::new(Model { verts: vec![v(-50.0, 0.0, 960), v(50.0, 0.0, 22000), v(0.0, 90.0, 44000)], parts: vec![part], ..Default::default() }, Default::default());
         // The best ones keep colours of earlier pictures, so more than 256 can be seen at once.
         for (quality, most) in [(GifQuality::Small, 64), (GifQuality::Normal, 256), (GifQuality::Best, 90 * 90)] {
-            let d = gif(&s, None, &Camera::default(), GifLook { fps: 10, size: 90, quality, ..Default::default() }, [9, 8, 7], &Default::default(), false).unwrap();
+            let (how, p) = (GifLook { fps: 10, size: 90, quality, ..Default::default() }, Progress::default());
+            let make = |p: &Progress| gif(&s, None, &Camera::default(), how, [9, 8, 7], &Default::default(), false, p);
+            let d = make(&p).unwrap();
+            assert!(p.done.load(Relaxed) == 40 && p.total.load(Relaxed) == 40);
+            p.cancel.store(true, Relaxed);
+            assert!(make(&p).is_err(), "can be stopped");
             let f = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(d)).unwrap().into_frames().collect_frames().unwrap();
             assert_eq!(f.len(), (crate::particles::LOOP * 10.0).round() as usize);
             for f in &f {

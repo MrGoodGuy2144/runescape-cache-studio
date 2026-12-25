@@ -493,7 +493,7 @@ impl App {
                     if ui.button(format!("Save {}", f.ext().to_uppercase())).on_hover_text(f.label()).clicked() {
                         let (c, t) = (cache.clone(), data.title.clone());
                         let n = if page == Page::Music { format!("{}.{}", export::safe_name(&data.title), f.ext()) } else { name(f.ext()) };
-                        self.save_file(n, move || export::sound_file(&c, page.index(), id, &t, f));
+                        self.save_file(n, move |_| export::sound_file(&c, page.index(), id, &t, f));
                     }
                 }
             }
@@ -506,7 +506,7 @@ impl App {
             if let Some(i) = data.images.get(d.frame) {
                 if ui.button("Save PNG").clicked() {
                     let i = i.clone();
-                    self.save_file(name("png"), move || i.png());
+                    self.save_file(name("png"), move |_| i.png());
                 }
             }
             if page == Page::Data(Kind::Item) && data.looks_worn && ui.button("Put on").on_hover_text("Show it on a character in the model viewer").clicked() {
@@ -519,7 +519,7 @@ impl App {
             if let Some((n, e)) = data.files.get(d.entry) {
                 if ui.button("Save this file").clicked() {
                     let (e, n) = (e.clone(), format!("{}-{id}-{n}.{}", page.index(), guess_ext(e)));
-                    self.save_file(n, move || Ok(e));
+                    self.save_file(n, move |_| Ok(e));
                 }
             }
         });
@@ -1039,6 +1039,9 @@ impl App {
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| self.header(ui));
         ui.add_space(8.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.all_settings(ui));
+    }
+    fn all_settings(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             title(ui, "Look");
@@ -1082,6 +1085,11 @@ impl App {
                 ui.end_row();
                 ui.label("Quality");
                 ui.horizontal(|ui| GifQuality::ALL.into_iter().for_each(|(q, name, tip)| drop(ui.selectable_value(&mut g.quality, q, name).on_hover_text(tip))));
+                ui.end_row();
+                ui.label("Animation speed");
+                ui.horizontal(|ui| GifLook::SPEEDS.into_iter().for_each(|s| drop(ui.selectable_value(&mut g.speed, s, format!("{s} x")))))
+                    .response
+                    .on_hover_text("Slower ones last longer and need more pictures. The speed chosen below the 3D view does not count here.");
                 ui.end_row();
                 ui.label("Camera");
                 ui.horizontal(|ui| {

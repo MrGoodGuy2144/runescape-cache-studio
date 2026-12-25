@@ -137,6 +137,9 @@ pub fn model(c: &Cache, page: Page, id: u32, look: Option<&[u32]>) -> Result<Mod
     }
 }
 
+/// Makes the contents of a file, and tells how far it is.
+pub type Make = Box<dyn FnOnce(&export::Progress) -> Result<Vec<u8>> + Send>;
+
 impl Viewer {
     pub fn new(ctx: &egui::Context, c: &Arc<Cache>, scene: Arc<Scene>, looks: Vec<(String, Vec<u32>)>, own: Named, play: bool) -> Self {
         let s = Shown::new(scene);
@@ -336,7 +339,7 @@ impl Viewer {
                 item(ui, moving && !act, "3D model with this animation (GLB)", "With bones, for Blender and other 3D programs", Save::Glb(true));
                 item(ui, true, "3D print (STL)", if act { "The shape of what it turns into, without colours" } else { "The shape as shown now, without colours" }, Save::Stl);
                 item(ui, true, "Picture (PNG)", "As shown now, 1600 x 1600; transparent without floor and sky", Save::Png);
-                item(ui, true, if moving { "Moving picture of this animation (GIF)" } else { "Moving picture, turning round (GIF)" }, &format!("{0} x {0}, {1} frames per second, {2}. Can be changed in the settings.", settings.gif.size, settings.gif.fps, if settings.gif.turn || !moving { "one full turn from where you look now" } else { "seen from where you look now" }), Save::Gif);
+                item(ui, true, if moving { "Moving picture of this animation (GIF)" } else { "Moving picture, turning round (GIF)" }, &format!("{0} x {0}, {1} frames per second, {3} x speed, {2}. Can be changed in the settings.", settings.gif.size, settings.gif.fps, if settings.gif.turn || !moving { "one full turn from where you look now" } else { "seen from where you look now" }, settings.gif.speed), Save::Gif);
             });
         });
         if let Some(a) = pose {
@@ -449,7 +452,7 @@ impl Viewer {
     }
 
     /// Extension and the work for a save, to be run after a file was chosen.
-    pub fn save(&self, c: &Arc<Cache>, page: Page, id: u32, view: &View, back: [u8; 3], around: Arc<Backdrop>, particles: bool, gif: export::GifLook, what: Save) -> Option<(&'static str, Box<dyn FnOnce() -> Result<Vec<u8>> + Send>)> {
+    pub fn save(&self, c: &Arc<Cache>, page: Page, id: u32, view: &View, back: [u8; 3], around: Arc<Backdrop>, particles: bool, gif: export::GifLook, what: Save) -> Option<(&'static str, Make)> {
         let s = self.shown.clone()?;
         let (anim, time, cam) = (self.motion(), self.time, view.cam);
         let pose = move |s: &Shown| anim.as_ref().map(|a| a.pose(&s.scene.model, &s.rest, time));
@@ -460,26 +463,26 @@ impl Viewer {
         let anim = self.anim.clone();
         let act = self.act.as_ref().map(|a| (c.clone(), a.what.clone(), a.form));
         Some(match what {
-            Save::Glb(_) if act.is_some() => ("glb", Box::new(move || act.map(|(c, t, f)| export::glb(&c.scene(transmog::thing_model(&c, &t, f)?, 2048))).unwrap())),
-            Save::Stl if act.is_some() => ("stl", Box::new(move || act.map(|(c, t, f)| export::stl(&transmog::thing_model(&c, &t, f)?, None)).unwrap())),
+            Save::Glb(_) if act.is_some() => ("glb", Box::new(move |_| act.map(|(c, t, f)| export::glb(&c.scene(transmog::thing_model(&c, &t, f)?, 2048))).unwrap())),
+            Save::Stl if act.is_some() => ("stl", Box::new(move |_| act.map(|(c, t, f)| export::stl(&transmog::thing_model(&c, &t, f)?, None)).unwrap())),
             Save::Glb(moving) => {
                 let look = (self.look > 0).then(|| self.looks[self.look - 1].1.clone());
                 let (c, anim, name) = (c.clone(), anim.filter(|_| moving), self.anim_name.clone());
                 // A dressed character exists only here.
                 let own = (page == Page::Dress).then(|| s.scene.model.clone());
-                ("glb", Box::new(move || export::glb_moving(&c.scene(own.map_or_else(|| model(&c, page, id, look.as_deref()), Ok)?, 2048), anim.as_deref().map(|a| (a, name.as_str())))))
+                ("glb", Box::new(move |_| export::glb_moving(&c.scene(own.map_or_else(|| model(&c, page, id, look.as_deref()), Ok)?, 2048), anim.as_deref().map(|a| (a, name.as_str())))))
             }
-            Save::Stl => ("stl", Box::new(move || export::stl(&s.scene.model, pose(&s).as_deref()))),
+            Save::Stl => ("stl", Box::new(move |_| export::stl(&s.scene.model, pose(&s).as_deref()))),
             Save::Png => (
                 "png",
-                Box::new(move || {
+                Box::new(move |_| {
                     let dots = if particles { Cloud::new(&s.scene, still.as_deref().map(|a| (a, &*s.rest))).at(clock) } else { vec![] };
                     let mut i = s.scene.render_posed(1600, 1600, &cam, 2, pose(&s).as_deref(), &dots);
                     around.paint(&mut i, &s.scene, &cam);
                     i.png()
                 }),
             ),
-            Save::Gif => ("gif", Box::new(move || export::gif(&s.scene, motion.as_deref().map(|a| (a, &*s.rest)), &cam, gif, back, &around, particles))),
+            Save::Gif => ("gif", Box::new(move |p| export::gif(&s.scene, motion.as_deref().map(|a| (a, &*s.rest)), &cam, gif, back, &around, particles, p))),
         })
     }
 }

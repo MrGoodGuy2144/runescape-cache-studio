@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
         let s = c.scene(c.config_model(cli::kind(p[0])?, p[1].parse()?)?, 256);
         let (rest, an) = (Rest::new(&s.model), c.animation(p[2].parse()?)?);
         std::fs::write(format!("{}.glb", a[2]), rsct::export::glb_moving(&s, Some((&an, "test")))?)?;
-        std::fs::write(format!("{}.gif", a[2]), rsct::export::gif(&s, Some((&an, &rest)), &Camera::default(), Default::default(), [30, 30, 30], &Default::default(), true)?)?;
+        std::fs::write(format!("{}.gif", a[2]), rsct::export::gif(&s, Some((&an, &rest)), &Camera::default(), Default::default(), [30, 30, 30], &Default::default(), true, &Default::default())?)?;
         std::fs::write(format!("{}.stl", a[2]), rsct::export::stl(&s.model, None)?)?;
         // Where every corner should be at some moments, to compare with the file.
         let mut o = vec![];
