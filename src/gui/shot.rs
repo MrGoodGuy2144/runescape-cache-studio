@@ -54,7 +54,20 @@ pub fn shoot(o: &Shot) -> Result<Img> {
             moved = true;
             app.show(page, id);
             if !o.find.is_empty() {
-                app.lists.entry(page).or_default().find = o.find.clone();
+                // "Group=Category,... text" also sets the filter menus.
+                let l = app.lists.entry(page).or_default();
+                let (set, text) = o.find.split_once(' ').unwrap_or((&o.find, ""));
+                if set.contains('=') {
+                    let known = ["Type", "Worn on", "Difficulty", "Action", "Properties", "Category", "Name"];
+                    for (g, n) in set.split(',').filter_map(|p| p.split_once('=')) {
+                        if let Some(g) = known.iter().find(|k| **k == g) {
+                            l.picked.insert(*g, n.replace('+', " "));
+                        }
+                    }
+                    l.find = text.into();
+                } else {
+                    l.find = o.find.clone();
+                }
             }
             continue;
         }
@@ -201,7 +214,7 @@ mod tests {
         h.settle();
         let l = &h.app.lists[&h.app.page];
         assert!(l.shown.len() > 3 && l.shown.len() < 200, "{} hits", l.shown.len());
-        h.click(400.0, 75.0);
+        h.click(400.0, 105.0);
         assert_eq!(h.app.selected(), Some(4151));
         h.app.go(Page::Models, Some(5409));
         h.settle();
@@ -226,5 +239,75 @@ mod tests {
         assert!(h.app.now.is_some() && h.app.player.playing());
         h.key(Key::Space, Modifiers::NONE);
         assert!(!h.app.player.playing());
+    }
+
+    /// Opens the filter menus with the mouse, combines them and hands the result to Export.
+    #[test]
+    #[ignore]
+    fn categories() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        for p in ["items", "npcs", "objects", "quests", "achievements", "enums", "structs", "params", "models", "sprites", "sounds"] {
+            let p = Page::parse(p).unwrap();
+            h.app.go(p, None);
+            h.settle();
+            let all = h.app.lists[&p].shown.len();
+            h.click(240.0, 65.0); // first menu
+            h.click(300.0, 160.0); // one of its first categories
+            let l = &h.app.lists[&p];
+            assert_eq!(l.picked.len(), 1, "{p:?}");
+            let (g, n) = l.picked.iter().next().unwrap();
+            let count = l.groups.iter().find(|x| x.0 == *g).unwrap().1.iter().find(|x| x.0 == *n).unwrap().1;
+            println!("{p:?}: {g} = {n}: {count} of {all}");
+            assert!(l.shown.len() == count && count > 0 && count < all, "{p:?} shows {} instead of {count}", l.shown.len());
+        }
+        let items = Page::parse("items").unwrap();
+        h.app.go(items, None);
+        let l = h.app.lists.get_mut(&items).unwrap();
+        l.picked = [("Type", "Potions".to_string()), ("Properties", "Tradeable".to_string())].into();
+        h.settle();
+        let l = &h.app.lists[&items];
+        let Some(Ok(rows)) = &l.rows else { panic!() };
+        assert!(l.shown.len() > 300 && l.shown.iter().all(|i| ["Potions", "Tradeable"].iter().all(|n| rows[*i as usize].tags.iter().any(|t| t.name == *n))));
+        // A link to something the filter hides must still show it.
+        h.app.go(items, Some(4151));
+        h.settle();
+        assert!(h.app.lists[&items].picked.is_empty());
+    }
+
+    /// Follows links, Back and Forward with real mouse clicks, starting from many kinds of page.
+    #[test]
+    #[ignore]
+    fn click_links() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        let mut followed = std::collections::HashSet::new();
+        let mut clicks = 0;
+        for start in ["achievements=1", "items=4151", "npcs=2745", "objects=409", "quests=1", "quests=100", "effects=100", "enums=1351", "structs=100", "models=5409", "achievements=400"] {
+            let (p, id) = start.split_once('=').unwrap();
+            let (p, id) = (Page::parse(p).unwrap(), id.parse().unwrap());
+            for y in (120..790).step_by(22) {
+                h.app.go(p, Some(id));
+                h.settle();
+                h.click(1010.0, y as f32);
+                let to = h.app.page;
+                if to != p {
+                    clicks += 1;
+                    followed.insert((p, to));
+                    h.click(208.0, 27.0);
+                    assert_eq!((h.app.page, h.app.selected()), (p, Some(id)), "Back from {to:?}");
+                    h.click(250.0, 27.0);
+                    assert_eq!(h.app.page, to, "Forward from {p:?}");
+                }
+            }
+        }
+        println!("{clicks} links followed: {followed:?}");
+        assert!(followed.len() >= 5, "{followed:?}");
     }
 }

@@ -215,6 +215,9 @@ impl Names {
         }
         Ok(Self { at, data })
     }
+    fn by_name(&self) -> HashMap<String, u32> {
+        self.at.keys().filter_map(|id| Some((self.get(*id)?.to_lowercase(), *id))).collect()
+    }
     pub fn get(&self, id: u32) -> Option<String> {
         let mut r = Reader { data: &self.data, pos: *self.at.get(&id)? as usize };
         r.string().ok().filter(|s| !s.is_empty())
@@ -230,11 +233,93 @@ pub struct Row {
     /// Lower case text the search looks through.
     pub find: String,
     pub note: String,
+    pub tags: Vec<Tag>,
+}
+/// A category this row belongs to, such as Difficulty: Master.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tag {
+    pub group: &'static str,
+    /// Position among the categories of the group; equal ones are sorted by name.
+    pub order: u32,
+    pub name: String,
+}
+fn tag(group: &'static str, order: u32, name: impl Into<String>) -> Tag {
+    Tag { group, order, name: name.into() }
+}
+
+/// The filter menus of a list: for each group the categories with their number of rows.
+pub type Groups = Vec<(&'static str, Vec<(String, usize)>)>;
+pub fn groups(rows: &[Row]) -> Groups {
+    let mut n: BTreeMap<(&'static str, u32, &str), usize> = BTreeMap::new();
+    let mut order: Vec<&'static str> = vec![];
+    for t in rows.iter().flat_map(|r| &r.tags) {
+        if !order.contains(&t.group) {
+            order.push(t.group);
+        }
+        *n.entry((t.group, t.order, &t.name)).or_default() += 1;
+    }
+    order.sort_by_key(|g| GROUPS.iter().position(|x| x == g));
+    let menu = |g: &'static str| {
+        // Rare free-form names would only make these menus endless.
+        let least = match g {
+            "Name" => 40,
+            "Action" | "Game group" => 5,
+            _ => 1,
+        };
+        (g, n.iter().filter(|(k, c)| k.0 == g && **c >= least).map(|(k, c)| (k.2.to_string(), *c)).collect::<Vec<_>>())
+    };
+    order.into_iter().map(menu).filter(|m| !m.1.is_empty()).collect()
+}
+const GROUPS: [&str; 15] =
+    ["Type", "Category", "Subcategory", "Worn on", "Difficulty", "Length", "Series", "Age", "Level", "Action", "Access", "Properties", "Game group", "Values", "Name"];
+
+/// Grand Exchange categories. The numbers are in the game data, the names are not.
+const GE: [&str; 51] = [
+    "Miscellaneous", "Ammo", "Arrows", "Bolts", "Construction materials", "Construction products", "Cooking ingredients",
+    "Costumes", "Crafting materials", "Familiars", "Farming produce", "Fletching materials", "Food and drink",
+    "Herblore materials", "Hunting equipment", "Hunting produce", "Jewellery", "Magic armour", "Magic weapons",
+    "Melee armour, low level", "Melee armour, mid level", "Melee armour, high level", "Melee weapons, low level",
+    "Melee weapons, mid level", "Melee weapons, high level", "Mining and smithing", "Potions", "Prayer armour",
+    "Prayer materials", "Ranged armour", "Ranged weapons", "Runecrafting", "Runes, spells and teleports", "Seeds",
+    "Summoning scrolls", "Tools and containers", "Woodcutting products", "Pocket items", "Stone spirits", "Salvage",
+    "Firemaking products", "Archaeology materials", "Wood spirits", "Necromancy armour", "Necromancy weapons",
+    "Necromancy materials", "Divination energy", "Tokens and codices", "Pyramid Plunder artefacts", "Hybrid armour",
+    "Barbarian Assault tickets",
+];
+fn worn_on(slot: u32) -> &'static str {
+    match slot {
+        0 => "Head",
+        1 => "Back",
+        2 => "Neck",
+        3 => "Main hand",
+        4 => "Body",
+        5 => "Off-hand",
+        7 => "Legs",
+        9 => "Hands",
+        10 => "Feet",
+        12 => "Finger",
+        13 => "Quiver",
+        14 => "Aura",
+        17 => "Pocket",
+        18 => "Wings",
+        _ => "Other",
+    }
+}
+/// First letter large, the rest small, no underscores.
+fn nice(s: &str) -> String {
+    let s = s.replace('_', " ").to_lowercase();
+    let mut c = s.trim().chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+/// The first word of an internal name; related things share it.
+fn first_word(internal: &str) -> Option<Tag> {
+    let w = internal.split('_').next().filter(|w| w.len() > 1 && *w != internal)?;
+    Some(tag("Name", 0, w))
 }
 impl Row {
     pub fn new(id: u32, name: String, internal: String, note: String) -> Self {
         let find = format!("{} {} {}", name.to_lowercase(), internal.to_lowercase(), internal.replace('_', " ").to_lowercase());
-        Self { id, name, internal, find, note }
+        Self { id, name, internal, find, note, tags: vec![] }
     }
     pub fn title(&self) -> &str {
         if !self.name.is_empty() {
@@ -257,6 +342,7 @@ pub struct Cache {
     tables: Mutex<HashMap<(bool, u8), Arc<RefTable>>>,
     recent: Mutex<(u64, HashMap<(u8, u32), (u64, Entries)>)>,
     names: Mutex<HashMap<u32, Arc<Names>>>,
+    param_ids: Mutex<Option<HashMap<String, u32>>>,
     lists: Mutex<HashMap<Kind, Arc<Vec<Row>>>>,
     pub errors: Mutex<BTreeMap<Kind, Vec<String>>>,
 }
@@ -288,6 +374,7 @@ impl Cache {
             tables: Default::default(),
             recent: Default::default(),
             names: Default::default(),
+            param_ids: Default::default(),
             lists: Default::default(),
             errors: Default::default(),
         }
@@ -399,6 +486,100 @@ impl Cache {
         Ok(out)
     }
 
+    /// The keys and values of an enum.
+    fn enum_values(&self, id: u32) -> Result<BTreeMap<i64, Value>> {
+        let m = self.config(Kind::Enum, id)?;
+        let long = ["text_values", "number_values"].iter().find_map(|k| m.get(*k)?.as_array().cloned());
+        let short = ["text_list", "number_list"].iter().find_map(|k| m.get(*k)?["values"].as_array().cloned());
+        let all = long.or(short).unwrap_or_default();
+        Ok(all.into_iter().filter_map(|v| Some((v["key"].as_i64()?, v["value"].clone()))).collect())
+    }
+
+    /// The categories of one thing.
+    fn tags(&self, kind: Kind, m: &Map<String, Value>, row: &Row, enums: &[BTreeMap<i64, String>]) -> Vec<Tag> {
+        let mut t = vec![];
+        let param = |name: &str| {
+            // Parameters are stored by number; look the number up by its internal name.
+            let id = lock(&self.param_ids).get_or_insert_with(|| self.names(37).by_name()).get(name).copied()?;
+            m.get("params")?.get(id.to_string())?.as_u64()
+        };
+        let from = |n: usize, k: Option<u64>| k.and_then(|k| Some((k as u32, enums.get(n)?.get(&(k as i64))?.clone())));
+        match kind {
+            Kind::Item => {
+                if let Some(g) = param("ge_category").and_then(|g| GE.get(g as usize)) {
+                    t.push(tag("Type", 0, *g));
+                }
+                if let Some(s) = num(m, "equip_slot") {
+                    t.push(tag("Worn on", 0, worn_on(s)));
+                }
+                for (k, name) in [("members", "Members"), ("tradeable", "Tradeable"), ("stackable", "Stackable"), ("note_template", "Bank note")] {
+                    if m.contains_key(k) {
+                        t.push(tag("Properties", 0, name));
+                    }
+                }
+                if let Some(c) = num(m, "category").and_then(|c| self.internal("category", c)) {
+                    t.push(tag("Game group", 0, nice(&c)));
+                }
+            }
+            Kind::Npc | Kind::Object => {
+                if let Some(l) = num(m, "combat_level").filter(|l| *l > 0) {
+                    let (n, name) = match l {
+                        1..=25 => (0, "1 to 25"),
+                        26..=50 => (1, "26 to 50"),
+                        51..=100 => (2, "51 to 100"),
+                        101..=200 => (3, "101 to 200"),
+                        201..=500 => (4, "201 to 500"),
+                        _ => (5, "above 500"),
+                    };
+                    t.push(tag("Level", n, name));
+                }
+                for i in 1..=5 {
+                    for k in ["option", "members_option"] {
+                        let o = nice(&text(m, &format!("{k}_{i}")).replace('-', " "));
+                        if !o.is_empty() && !o.starts_with('<') && !t.iter().any(|x: &Tag| x.name == o) {
+                            t.push(tag("Action", 0, o));
+                        }
+                    }
+                }
+            }
+            Kind::Quest => {
+                let real = !row.name.is_empty();
+                for (n, group, v) in [
+                    (0, "Difficulty", num(m, "difficulty").map(u64::from)),
+                    (1, "Length", param("quest_length")),
+                    (2, "Series", param("quest_series")),
+                    (3, "Age", param("quest_age")),
+                ] {
+                    if let Some((k, name)) = from(n, v) {
+                        t.push(tag(group, if group == "Series" { 0 } else { k }, name));
+                    }
+                }
+                if real {
+                    t.push(tag("Access", 0, if m.contains_key("members") { "Members" } else { "Free" }));
+                }
+            }
+            Kind::Achievement => {
+                let c = num(m, "category").map(u64::from);
+                if let Some((_, name)) = from(0, c) {
+                    let sub = num(m, "subcategory").map(u64::from);
+                    if let Some((_, s)) = from(1, sub).or_else(|| from(2, sub)) {
+                        t.push(tag("Subcategory", 0, format!("{name}: {s}")));
+                    }
+                    t.push(tag("Category", 0, name));
+                }
+            }
+            Kind::Enum => {
+                if let Some(v) = num(m, "value_type") {
+                    t.push(tag("Values", 0, nice(var_type(v))));
+                }
+                t.extend(first_word(&row.internal));
+            }
+            Kind::Param => t.extend((!row.note.is_empty()).then(|| tag("Values", 0, nice(&row.note)))),
+            _ => t.extend(first_word(&row.internal)),
+        }
+        t
+    }
+
     pub fn list(&self, kind: Kind) -> Result<Arc<Vec<Row>>> {
         if let Some(l) = lock(&self.lists).get(&kind) {
             return Ok(l.clone());
@@ -417,6 +598,17 @@ impl Cache {
                 }
             }
         }
+        // Names of the categories, from the game's own tables.
+        let wanted: &[u32] = match kind {
+            Kind::Quest => &[2251, 13354, 3618, 13275],
+            Kind::Achievement => &[16073, 16086, 3482],
+            _ => &[],
+        };
+        let text_of = |v: Value| v.as_str().map(|s| s.replace("<br>", " ").split_whitespace().collect::<Vec<_>>().join(" "));
+        let enums: Vec<BTreeMap<i64, String>> = wanted
+            .iter()
+            .map(|e| self.enum_values(*e).unwrap_or_default().into_iter().filter_map(|(k, v)| Some((k, text_of(v)?))).collect())
+            .collect();
         let mut rows = Vec::with_capacity(decoded.len());
         for (id, m) in decoded {
             let m = m.unwrap_or_else(|e| {
@@ -466,7 +658,9 @@ impl Cache {
                 }
                 _ => {}
             }
-            rows.push(Row::new(id, name, names.get(id).unwrap_or_default(), note));
+            let mut row = Row::new(id, name, names.get(id).unwrap_or_default(), note);
+            row.tags = self.tags(kind, &m, &row, &enums);
+            rows.push(row);
         }
         lock(&self.errors).insert(kind, errors);
         let rows = Arc::new(rows);
@@ -623,15 +817,8 @@ impl Cache {
 
     /// Named music tracks: (file, title). Tracks without a title get their internal name.
     pub fn tracks(&self) -> Result<Vec<Row>> {
-        let values = |id: u32| -> Result<BTreeMap<i64, Value>> {
-            let m = self.config(Kind::Enum, id)?;
-            let long = ["text_values", "number_values"].iter().find_map(|k| m.get(*k)?.as_array().cloned());
-            let short = ["text_list", "number_list"].iter().find_map(|k| m.get(*k)?["values"].as_array().cloned());
-            let all = long.or(short).unwrap_or_default();
-            Ok(all.into_iter().filter_map(|v| Some((v["key"].as_i64()?, v["value"].clone()))).collect())
-        };
         // Enum 1345 (file 5, entry 65) holds titles, enum 1351 the music files.
-        let (titles, files) = (values(5 << 8 | 65)?, values(5 << 8 | 71)?);
+        let (titles, files) = (self.enum_values(5 << 8 | 65)?, self.enum_values(5 << 8 | 71)?);
         let mut seen = HashSet::new();
         let mut out = vec![];
         let have = self.src.present(idx::MUSIC)?;
@@ -712,7 +899,9 @@ impl Cache {
         let t = self.table(index)?;
         let row = |id: &u32| {
             let here = have.as_ref().is_none_or(|h| h.contains(id));
-            Row::new(*id, String::new(), names.get(*id).unwrap_or_default(), if here { "" } else { "not downloaded" }.into())
+            let mut r = Row::new(*id, String::new(), names.get(*id).unwrap_or_default(), if here { "" } else { "not downloaded" }.into());
+            r.tags.extend(first_word(&r.internal));
+            r
         };
         Ok(t.files.keys().map(row).collect())
     }

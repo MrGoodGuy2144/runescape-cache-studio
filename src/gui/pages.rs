@@ -1,8 +1,8 @@
 //! What each page shows.
 use super::detail::{self, Detail};
 use super::work::{self, Task};
-use super::{ACCENT, App, Page};
-use crate::cache::{Cache, Kind, Row};
+use super::{ACCENT, App, List, Page};
+use crate::cache::{Cache, Kind, Row, groups};
 use crate::core::{guess_ext, index_name};
 use crate::export::{self, Sound, What};
 use crate::history::{self, Change};
@@ -65,10 +65,14 @@ impl App {
         let ctx = ui.ctx().clone();
         let l = self.lists.entry(page).or_default();
         if l.rows.is_none() && l.task.is_none() {
-            l.task = Some(Task::new(&ctx, move || match page {
-                Page::Data(k) => cache.list(k).map(|l| l.to_vec()),
-                Page::Music => cache.tracks(),
-                p => cache.index_rows(p.index()),
+            l.task = Some(Task::new(&ctx, move || {
+                let rows = match page {
+                    Page::Data(k) => cache.list(k)?.to_vec(),
+                    Page::Music => cache.tracks()?,
+                    p => cache.index_rows(p.index())?,
+                };
+                let g = groups(&rows);
+                Ok((rows, g))
             }));
         }
         ui.horizontal(|ui| {
@@ -102,6 +106,7 @@ impl App {
                 ui.label(RichText::new(format!("{} of {}", l.shown.len(), rows.len())).weak());
             }
         });
+        self.filters(ui);
         ui.add_space(6.0);
         let l = self.lists.get_mut(&page).unwrap();
         let rows = match &l.rows {
@@ -116,12 +121,14 @@ impl App {
             }
             Some(Ok(r)) => r.clone(),
         };
-        let want = (l.find.trim().to_lowercase(), l.hide_missing);
+        let want = (l.find.trim().to_lowercase(), l.hide_missing, l.picked.clone());
         if l.applied.as_ref() != Some(&want) {
             let words: Vec<&str> = want.0.split_whitespace().collect();
             let number = want.0.parse::<u32>().ok();
             let hit = |r: &Row| {
-                (!want.1 || r.note != "not downloaded") && (number == Some(r.id) || words.iter().all(|w| r.find.contains(w)))
+                (!want.1 || r.note != "not downloaded")
+                    && want.2.iter().all(|(g, n)| r.tags.iter().any(|t| t.group == *g && t.name == *n))
+                    && (number == Some(r.id) || words.iter().all(|w| r.find.contains(w)))
             };
             l.shown = rows.iter().enumerate().filter(|(_, r)| hit(r)).map(|(i, _)| i as u32).collect();
             // An exact number or name comes first.
@@ -151,7 +158,78 @@ impl App {
                 .frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, ..Default::default() }))
                 .show(ui, |ui| self.detail_side(ui));
         }
+        // A link, Back or Forward was clicked above: `rows` belongs to the page just left.
+        if self.page != page {
+            ctx.request_repaint();
+            return;
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| if page.is_grid() { self.grid(ui, &rows) } else { self.rows(ui, &rows) });
+    }
+
+    /// One menu for each group of categories. They can be combined.
+    fn filters(&mut self, ui: &mut egui::Ui) {
+        let page = self.page;
+        let Some(l) = self.lists.get_mut(&page) else { return };
+        let List { groups, picked, find_group, applied, shown, rows, .. } = l;
+        if groups.is_empty() {
+            return;
+        }
+        let mut export = None;
+        ui.horizontal_wrapped(|ui| {
+            for (group, names) in groups.iter() {
+                let now = picked.get(group).cloned();
+                let label = now.as_ref().map_or(RichText::new(*group), |n| RichText::new(n).color(super::accent(ui)).strong());
+                let menu = egui::ComboBox::from_id_salt((page, *group))
+                    .selected_text(label)
+                    .width(if names.len() > 60 { 150.0 } else { 110.0 })
+                    .truncate()
+                    .height(440.0)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                let r = menu.show_ui(ui, |ui| {
+                    ui.set_min_width(260.0);
+                    if names.len() > 25 {
+                        ui.add(egui::TextEdit::singleline(find_group).hint_text("Find a category").desired_width(f32::INFINITY));
+                    }
+                    let f = if names.len() > 25 { find_group.trim().to_lowercase() } else { String::new() };
+                    if ui.selectable_label(now.is_none(), "All").clicked() {
+                        picked.remove(group);
+                        ui.close();
+                    }
+                    for (n, count) in names.iter().filter(|n| f.is_empty() || n.0.to_lowercase().contains(&f)) {
+                        if ui.selectable_label(now.as_ref() == Some(n), format!("{n}  ({count})")).clicked() {
+                            picked.insert(*group, n.clone());
+                            ui.close();
+                        }
+                    }
+                });
+                if r.response.on_hover_text(format!("Filter by {}", group.to_lowercase())).clicked() {
+                    find_group.clear();
+                }
+            }
+            if !picked.is_empty() {
+                if ui.button("Clear filters").clicked() {
+                    picked.clear();
+                }
+                if let (Some(Ok(rows)), Some(_)) = (rows.as_ref(), applied.as_ref()) {
+                    if !shown.is_empty() && ui.button("Export these...").on_hover_text("Opens the export page with exactly the things listed here").clicked() {
+                        export = Some(shown.iter().map(|i| rows[*i as usize].id).collect::<Vec<u32>>());
+                    }
+                }
+            }
+        });
+        if let Some(ids) = export {
+            let k = Kind::ALL.len();
+            self.export.choice = match page {
+                Page::Data(kind) => Kind::ALL.iter().position(|x| *x == kind).unwrap_or(0),
+                Page::Music => k,
+                Page::Sounds => k + 1,
+                Page::Models => k + 2,
+                Page::Sprites => k + 3,
+                _ => return,
+            };
+            self.export.ids = ranges(ids);
+            self.go(Page::Export, None);
+        }
     }
 
     fn thumb(&mut self, ui: &egui::Ui, id: u32, r: egui::Rect) {
@@ -793,6 +871,14 @@ fn detail_table(ui: &mut egui::Ui, l: &[detail::Line]) {
     });
 }
 
+/// Numbers as text for the export page: 1-3, 7
+fn ranges(mut ids: Vec<u32>) -> String {
+    ids.sort_unstable();
+    ids.dedup();
+    let parts = ids.chunk_by(|a, b| a + 1 == *b).map(|c| if c.len() == 1 { c[0].to_string() } else { format!("{}-{}", c[0], c[c.len() - 1]) });
+    parts.collect::<Vec<_>>().join(", ")
+}
+
 /// Checkerboard, so that transparent parts are visible.
 fn checker(ui: &egui::Ui, r: egui::Rect) {
     let v = ui.visuals();
@@ -823,3 +909,13 @@ fn stamp() -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}.{:02}.{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ranges_can_be_read_back() {
+        let t = super::ranges(vec![9, 1, 3, 2, 2]);
+        assert_eq!(t, "1-3, 9");
+        assert_eq!(crate::cli::parse_ids(&t).unwrap(), [1, 2, 3, 9]);
+    }
+}

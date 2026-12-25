@@ -10,6 +10,8 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 
 - **Game data:** items, NPCs, objects, quests, achievements, visual effects, enums, structs and
   parameters, with search, readable properties and links between them.
+- **Categories:** filter items by type, worn slot or game group, NPCs by level, objects by action, quests by
+  difficulty, length, series or age, and more. Filters combine, and the result can be exported.
 - **3D view** of every model, with textures. Save as GLB (Blender) or as a transparent picture.
 - **Music:** all titled tracks with a player. Save as OGG, FLAC or WAV with tags.
 - **Sound effects, sprites, textures** and every raw file.
@@ -31,6 +33,7 @@ Drag to turn a model, right-drag to move it, scroll to zoom.
 
     runescape-cache-studio info
     runescape-cache-studio list items whip
+    runescape-cache-studio list items --category Potions   (--category ? shows all categories)
     runescape-cache-studio show item 4151
     runescape-cache-studio --download export music --format flac --out Music
     runescape-cache-studio snapshot before-update

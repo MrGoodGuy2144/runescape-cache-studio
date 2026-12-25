@@ -29,7 +29,14 @@ pub enum Command {
     /// Show the indexes and how complete they are
     Info,
     /// List things by name: items, npcs, objects, quests, achievements, effects, enums, structs, params, music
-    List { kind: String, #[arg(default_value = "")] find: String },
+    List {
+        kind: String,
+        #[arg(default_value = "")]
+        find: String,
+        /// Only this category, for example Potions; "?" shows all categories
+        #[arg(long)]
+        category: Option<String>,
+    },
     /// Print one thing as JSON
     Show { kind: String, id: u32 },
     /// Export: one of the list kinds, or sprites, textures, models, sounds, music, raw:INDEX
@@ -101,10 +108,17 @@ pub fn run(a: Args) -> Result<()> {
                 println!("{i:3} {:24} {have:7} of {:7} files", crate::core::index_name(i), t.files.len());
             }
         }
-        Command::List { kind: k, find } => {
+        Command::List { kind: k, find, category } => {
             let rows = if k == "music" { Arc::new(c.tracks()?) } else { c.list(kind(&k)?)? };
+            if category.as_deref() == Some("?") {
+                for (group, names) in crate::cache::groups(&rows) {
+                    names.iter().for_each(|(n, count)| println!("{group}\t{n}\t{count}"));
+                }
+                return Ok(());
+            }
             let find = find.to_lowercase();
-            for r in rows.iter().filter(|r| r.find.contains(&find)) {
+            let fits = |r: &&crate::cache::Row| category.as_ref().is_none_or(|c| r.tags.iter().any(|t| t.name.eq_ignore_ascii_case(c)));
+            for r in rows.iter().filter(|r| r.find.contains(&find)).filter(fits) {
                 println!("{}\t{}\t{}\t{}", r.id, r.name, r.internal, r.note);
             }
         }

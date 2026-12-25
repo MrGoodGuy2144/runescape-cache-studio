@@ -5,7 +5,7 @@ pub mod shot;
 mod work;
 
 use crate::audio::{Pcm, Player};
-use crate::cache::{Cache, Kind, Row};
+use crate::cache::{Cache, Groups, Kind, Row};
 use crate::core::idx;
 use crate::export::{Progress, Sound, What};
 use crate::history::Report;
@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow};
 use detail::Detail;
 use eframe::egui::{self, Color32, CornerRadius, Key, Modifiers, RichText, Stroke, vec2};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -143,11 +143,15 @@ impl Settings {
 
 #[derive(Default)]
 struct List {
-    task: Option<Task<Result<Vec<Row>>>>,
+    task: Option<Task<Result<(Vec<Row>, Groups)>>>,
+    groups: Groups,
+    /// Chosen category of each group.
+    picked: BTreeMap<&'static str, String>,
+    find_group: String,
     rows: Option<Result<Arc<Vec<Row>>>>,
     find: String,
     /// Filter the visible rows were made for, and their positions.
-    applied: Option<(String, bool)>,
+    applied: Option<(String, bool, BTreeMap<&'static str, String>)>,
     shown: Vec<u32>,
     hide_missing: bool,
     selected: Option<u32>,
@@ -349,6 +353,7 @@ impl App {
                 if !visible {
                     l.find.clear();
                     l.hide_missing = false;
+                    l.picked.clear();
                 }
             }
         }
@@ -420,7 +425,10 @@ impl App {
         }
         for l in self.lists.values_mut() {
             if let Some(r) = take(&mut l.task) {
-                l.rows = Some(r.map(Arc::new));
+                l.rows = Some(r.map(|(rows, groups)| {
+                    l.groups = groups;
+                    Arc::new(rows)
+                }));
                 l.applied = None;
             }
         }
