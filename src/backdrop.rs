@@ -275,6 +275,28 @@ impl Backdrop {
     pub fn is_empty(&self) -> bool {
         self.floor.is_none() && self.sky.is_none() && !self.grid
     }
+    /// Where the ground begins to fade, and where it ends.
+    pub(crate) fn reach(&self, s: &Scene, cam: &Camera) -> (f32, f32) {
+        match (self.sky.is_some(), cam.wide) {
+            (true, _) => (TILE * 25.0 + s.radius * 8.0, TILE * 90.0 + s.radius * 30.0),
+            (_, true) => (s.radius * 6.0 + TILE, s.radius * 14.0 + TILE * 2.5),
+            _ => (s.radius * 1.6 + TILE, s.radius * 3.2 + TILE * 2.5),
+        }
+    }
+    /// After how many units the ground looks the same again; nothing if it always does.
+    pub fn repeat(&self) -> Option<f32> {
+        let size = match self.floor.as_deref() {
+            Some(Floor::Texture(_, size)) => Some(size.round() as u32),
+            _ => None,
+        };
+        let (size, tile) = (size, self.grid.then_some(TILE as u32));
+        let (a, b) = (size.or(tile)?, tile.or(size)?);
+        let (mut x, mut y) = (a, b);
+        while y > 0 {
+            (x, y) = (y, x % y);
+        }
+        Some((a / x * b) as f32)
+    }
     /// Paints floor and sky wherever the picture of the model lets them through.
     pub fn paint(&self, img: &mut Img, s: &Scene, cam: &Camera) {
         self.paint_blocks(img, s, cam, 1);
@@ -296,10 +318,11 @@ impl Backdrop {
             [x * cy - z * sy, y, x * sy + z * cy]
         };
         let eye = back([0.0, 0.0, -s.radius * 3.6]);
-        let eye: [f32; 3] = std::array::from_fn(|i| eye[i] + s.centre[i]);
+        let middle = s.middle(cam);
+        let eye: [f32; 3] = std::array::from_fn(|i| eye[i] + middle[i]);
         let up = eye[1] - s.floor;
         // Under a sky the ground goes on to the horizon, otherwise it is a round patch.
-        let (solid, end) = if self.sky.is_some() { (TILE * 25.0 + s.radius * 8.0, TILE * 90.0 + s.radius * 30.0) } else { (s.radius * 1.6 + TILE, s.radius * 3.2 + TILE * 2.5) };
+        let (solid, end) = self.reach(s, cam);
         // Lines that can be seen on this floor; one colour for all of it, so that they stay calm.
         let (line, strong) = self.floor.as_ref().map_or((128.0, 0.7), |f| if f.brightness() > 95.0 { (10.0, 0.6) } else { (235.0, 0.5) });
         let wide = img.w;
@@ -316,7 +339,8 @@ impl Backdrop {
                 if (self.floor.is_some() || self.grid) && d[1] < -1e-6 && up > 0.0 {
                     let t = up / -d[1];
                     let at = [eye[0] + d[0] * t, eye[2] + d[2] * t];
-                    let far = (at[0] - s.centre[0]).hypot(at[1] - s.centre[2]);
+                    let far = (at[0] - middle[0]).hypot(at[1] - middle[2]);
+                    let at = [at[0] + cam.ground[0], at[1] + cam.ground[1]];
                     let fade = 1.0 - ((far - solid) / (end - solid)).clamp(0.0, 1.0);
                     if fade > 0.0 {
                         // World units one pixel covers, along the slope of the ground.

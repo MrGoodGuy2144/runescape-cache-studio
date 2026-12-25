@@ -8,6 +8,7 @@ use crate::image2d::Img;
 use crate::palette::Palette;
 use crate::particles::Cloud;
 use crate::model::{Model, Vertex, hsl_to_rgb};
+use crate::travel::{self, Travel, whole};
 use crate::raster::{Camera, Scene};
 use crate::source::write_file;
 use anyhow::{Result, anyhow, bail};
@@ -570,10 +571,13 @@ pub struct GifLook {
     pub repeat: bool,
     /// Nothing but the model: no floor, no sky, no background.
     pub transparent: bool,
+    /// Chosen below the 3D view, with units per second along x and z.
+    #[serde(skip)]
+    pub go: (Travel, [f32; 2]),
 }
 impl Default for GifLook {
     fn default() -> Self {
-        Self { fps: 25, size: 500, quality: GifQuality::Normal, speed: 1.0, turn: false, turn_seconds: 4.0, repeat: true, transparent: false }
+        Self { fps: 25, size: 500, quality: GifQuality::Normal, speed: 1.0, turn: false, turn_seconds: 4.0, repeat: true, transparent: false, go: Default::default() }
     }
 }
 impl GifLook {
@@ -621,8 +625,20 @@ impl GifQuality {
 pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: GifLook, back: [u8; 3], around: &Backdrop, particles: bool, p: &Progress) -> Result<Vec<u8>> {
     let how = how.sane();
     let once = anim.map(|a| a.0.length()).or((particles && !s.sparks.is_empty()).then_some(crate::particles::LOOP)).map(|l| l / how.speed);
-    let turn = how.turn || anim.is_none();
-    let length = if turn { how.turn_time(once) } else { once.unwrap_or(crate::particles::LOOP) };
+    let speed = how.go.1.map(|v| v * how.speed);
+    let go = if speed == [0.0; 2] || anim.is_none() { Travel::Spot } else { how.go.0 };
+    let turn = (how.turn && go != Travel::Past) || anim.is_none();
+    let mut length = if turn { how.turn_time(once) } else { once.unwrap_or(crate::particles::LOOP) };
+    let path = (go == Travel::Past).then(|| travel::Path::new(s, cam, 1.0, speed));
+    let mut far = speed.map(|v| v * length);
+    if let Some(p) = &path {
+        length = p.length() / speed[0].hypot(speed[1]);
+    } else if let (Travel::Across, Some(unit), false) = (go, around.repeat(), how.transparent) {
+        // A few more steps when the ground then fits to its beginning.
+        let most = if turn { 1 } else { (8.0 / length) as usize };
+        let (n, d) = whole(speed, length, unit, most);
+        (length, far) = (length * n as f32, d);
+    }
     let cloud = particles.then(|| Cloud::new(s, anim));
     let (size, best) = (how.size as usize, how.quality == GifQuality::Best);
     // One is needed for "as before".
@@ -635,6 +651,11 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
         let time = k * length % once.unwrap_or(length) * how.speed;
         let dots = cloud.as_ref().map(|c| c.at(time)).unwrap_or_default();
         let turned = Camera { yaw: cam.yaw + if turn { k * std::f32::consts::TAU } else { 0.0 }, ..*cam };
+        let turned = match (&path, go) {
+            (Some(p), _) => p.camera(&turned, p.from + p.length() * k),
+            (_, Travel::Across) => Camera { ground: far.map(|v| v * k), ..turned },
+            _ => turned,
+        };
         let pose = anim.map(|(a, r)| a.pose(&s.model, r, time));
         let mut img = s.render_posed(size, size, &turned, aa, pose.as_deref(), &dots);
         if how.transparent {
@@ -821,6 +842,42 @@ mod tests {
             assert_eq!(f.len(), n);
             assert!(f[0].buffer() == f[n / 2 - 1].buffer() && f[0].buffer() != f[n / 2 + 1].buffer(), "the step comes in the middle");
         }
+    }
+    #[test]
+    fn runs_over_the_ground() {
+        use image::AnimationDecoder;
+        struct Still;
+        impl Motion for Still {
+            fn key(&self) -> u32 {
+                1
+            }
+            fn length(&self) -> f32 {
+                0.6
+            }
+            fn pose(&self, m: &Model, _: &Rest, _: f32) -> Vec<([f32; 3], [f32; 3])> {
+                m.verts.iter().map(|v| (v.pos, v.normal)).collect()
+            }
+        }
+        let v = |x: f32, y: f32| crate::model::Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, -1.0], hsl: 960, alpha: 255, ..Default::default() };
+        let part = crate::model::Part { material: -1, index: vec![0, 1, 2] };
+        let s = Scene::new(Model { verts: vec![v(-150.0, 0.0), v(150.0, 0.0), v(0.0, 500.0)], parts: vec![part], ..Default::default() }, Default::default());
+        let rest = Rest::new(&s.model);
+        let floor = Backdrop { grid: true, ..Default::default() };
+        let film = |go, around: &Backdrop, transparent| {
+            let how = GifLook { fps: 20, size: 120, go: (go, [0.0, -512.0 / 0.6]), transparent, ..Default::default() };
+            let d = gif(&s, Some((&Still, &rest)), &Camera { pitch: 0.4, ..Default::default() }, how, [9, 8, 7], around, false, &Progress::default()).unwrap();
+            image::codecs::gif::GifDecoder::new(std::io::Cursor::new(d)).unwrap().into_frames().collect_frames().unwrap()
+        };
+        let differ = |a: &image::Frame, b: &image::Frame| a.buffer().pixels().zip(b.buffer().pixels()).filter(|(a, b)| a != b).count();
+        // The ground moves, a little with each picture and also from the last to the first.
+        let f = film(Travel::Across, &floor, false);
+        assert_eq!(f.len(), 12);
+        assert!((0..12).all(|i| differ(&f[i], &f[(i + 1) % 12]) > 50));
+        assert!(film(Travel::Spot, &floor, false).windows(2).all(|w| differ(&w[0], &w[1]) == 0));
+        // It comes and goes.
+        let f = film(Travel::Past, &Backdrop::default(), true);
+        let seen: Vec<_> = f.iter().map(|f| f.buffer().pixels().filter(|p| p.0[3] > 0).count()).collect();
+        assert!(seen.iter().max().unwrap() > &300 && *seen.last().unwrap() == 0, "{seen:?}");
     }
     /// Pictures with only the changes look like the whole ones.
     #[test]

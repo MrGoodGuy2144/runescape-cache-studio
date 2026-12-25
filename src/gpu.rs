@@ -242,7 +242,7 @@ impl State {
             Ok(Self {
                 model: Program::new(gl, MODEL_VERTEX, MODEL, &["pos", "normal", "uv", "colour"], &["centre", "turn", "dist", "least", "scale", "size", "pan", "textured", "tinted", "see_through", "cutoff", "glass", "cover", "tex"])?,
                 dots: Program::new(gl, DOTS_VERTEX, DOTS, &["p", "x", "y", "tile", "tint", "level"], &["size", "least", "textured", "glow", "tex"])?,
-                last_step: Program::new(gl, LAST_VERTEX, LAST, &[], &["picture", "floor_tex", "sky_tex", "size", "pan", "scale", "back", "eye", "centre", "up", "reach", "floor_kind", "floor_colour", "floor_size", "floor_level", "sky_kind", "sky_colour", "grid", "tile"])?,
+                last_step: Program::new(gl, LAST_VERTEX, LAST, &[], &["picture", "floor_tex", "sky_tex", "size", "pan", "scale", "back", "eye", "centre", "ground", "up", "reach", "floor_kind", "floor_colour", "floor_size", "floor_level", "sky_kind", "sky_colour", "grid", "tile"])?,
                 empty: gl.create_vertex_array().map_err(|e| anyhow!(e))?,
                 dot_vao: gl.create_vertex_array().map_err(|e| anyhow!(e))?,
                 dot_data: gl.create_buffer().map_err(|e| anyhow!(e))?,
@@ -419,7 +419,7 @@ impl State {
             let columns = [turn([1., 0., 0.]), turn([0., 1., 0.]), turn([0., 0., 1.])];
             let p = &self.model;
             gl.use_program(Some(p.id));
-            gl.uniform_3_f32_slice(p.at("centre"), &s.centre);
+            gl.uniform_3_f32_slice(p.at("centre"), &s.middle(cam));
             gl.uniform_matrix_3_f32_slice(p.at("turn"), false, columns.as_flattened());
             gl.uniform_1_f32(p.at("dist"), s.radius * 3.6);
             gl.uniform_1_f32(p.at("least"), least);
@@ -554,9 +554,10 @@ impl State {
                 [x * cy - z * sy, y, x * sy + z * cy]
             };
             let eye = back([0.0, 0.0, -s.radius * 3.6]);
-            let eye: [f32; 3] = std::array::from_fn(|i| eye[i] + s.centre[i]);
+            let middle = s.middle(cam);
+            let eye: [f32; 3] = std::array::from_fn(|i| eye[i] + middle[i]);
             let columns = [back([1., 0., 0.]), back([0., 1., 0.]), back([0., 0., 1.])];
-            let reach = if b.sky.is_some() { (TILE * 25.0 + s.radius * 8.0, TILE * 90.0 + s.radius * 30.0) } else { (s.radius * 1.6 + TILE, s.radius * 3.2 + TILE * 2.5) };
+            let reach = b.reach(s, cam);
             let grid = b.floor.as_ref().map_or((128.0, 0.7), |f| if f.brightness() > 95.0 { (10.0, 0.6) } else { (235.0, 0.5) });
             let plain = |c: &[u8; 3]| c.map(|v| v as f32 / 255.0);
             let (floor, colour, size, level) = match b.floor.as_deref() {
@@ -581,7 +582,8 @@ impl State {
             gl.uniform_1_f32(p.at("scale"), w.min(h) * 0.5 * 3.4 * cam.zoom);
             gl.uniform_matrix_3_f32_slice(p.at("back"), false, columns.as_flattened());
             gl.uniform_3_f32_slice(p.at("eye"), &eye);
-            gl.uniform_3_f32_slice(p.at("centre"), &s.centre);
+            gl.uniform_3_f32_slice(p.at("centre"), &middle);
+            gl.uniform_2_f32_slice(p.at("ground"), &cam.ground);
             gl.uniform_1_f32(p.at("up"), eye[1] - s.floor);
             gl.uniform_2_f32(p.at("reach"), reach.0, reach.1);
             gl.uniform_1_i32(p.at("floor_kind"), floor);
@@ -613,7 +615,8 @@ out vec2 at; out vec4 tint; out float shade;
 void main() {
     vec3 q = turn * (pos - centre);
     vec3 n = turn * normal;
-    float z = max(q.z + dist, least);
+    // Not limited: the card cuts off what is behind the camera.
+    float z = q.z + dist;
     float l = length(n);
     shade = l < 0.01 ? 1.0 : 0.62 + 0.55 * max(dot(n, normalize(vec3(-0.45, 0.75, -0.6))) / l, -0.35);
     // Thin things have a front and a back in the same place: let the front win.
@@ -684,7 +687,7 @@ void main() {
 const LAST: &str = "
 in vec2 at;
 uniform sampler2D picture, floor_tex; uniform sampler2DArray sky_tex;
-uniform vec2 size, pan, reach, floor_level, grid; uniform float scale, up, floor_size, tile;
+uniform vec2 size, pan, ground, reach, floor_level, grid; uniform float scale, up, floor_size, tile;
 uniform mat3 back; uniform vec3 eye, centre, floor_colour, sky_colour; uniform int floor_kind, sky_kind;
 out vec4 result;
 vec4 sky(vec3 d) {
@@ -706,6 +709,7 @@ void main() {
         float t = up / -d.y;
         vec2 g = eye.xz + d.xz * t;
         float fade = 1.0 - clamp((length(g - centre.xz) - reach.x) / (reach.y - reach.x), 0.0, 1.0);
+        g += ground;
         if (fade > 0.0) {
             float pixel = t / scale * sqrt(length(d) / -d.y);
             vec4 c = vec4(vec3(grid.x), 0.0);
@@ -786,8 +790,10 @@ mod tests {
         let sprites = [dot(0.0, -60.0, true), dot(-20.0, -50.0, false), dot(30.0, 30.0, true)];
         let card = Gpu::default();
         for floor in [None, Some(Arc::new(Floor::Plain([90, 140, 60])))] {
+            // The second time on its way over the ground.
+            let gone = if floor.is_some() { [70.0, 130.0] } else { [0.0; 2] };
+            let cam = Camera { yaw: 0.3, pitch: 0.3, pan: [0.05, -0.1], ground: gone, aim: gone.map(|v| v * -0.3), wide: floor.is_some(), ..Default::default() };
             let around = Backdrop { grid: floor.is_some(), floor, sky: None };
-            let cam = Camera { yaw: 0.3, pitch: 0.3, pan: [0.05, -0.1], ..Default::default() };
             let f = Arc::new(Frame::new(s.clone(), [N; 2], cam, 4, None, &sprites, around.clone()));
             let mut a = Img::new(N, N);
             unsafe {

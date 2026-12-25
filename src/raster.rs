@@ -40,10 +40,36 @@ pub struct Camera {
     pub pan: [f32; 2],
     pub textures: bool,
     pub wire: bool,
+    /// Where it looks along x and z, from the middle of the model.
+    pub aim: [f32; 2],
+    /// How far the model has gone over the ground.
+    pub ground: [f32; 2],
+    /// A bigger patch of ground when there is no sky.
+    pub wide: bool,
 }
 impl Default for Camera {
     fn default() -> Self {
-        Self { yaw: 0.45, pitch: 0.2, roll: 0.0, zoom: 1.0, pan: [0.0; 2], textures: true, wire: false }
+        Self { yaw: 0.45, pitch: 0.2, roll: 0.0, zoom: 1.0, pan: [0.0; 2], textures: true, wire: false, aim: [0.0; 2], ground: [0.0; 2], wide: false }
+    }
+}
+impl Camera {
+    /// From the world to the camera, without moving.
+    pub fn turn(&self, p: [f32; 3]) -> [f32; 3] {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = (-self.pitch).sin_cos(); // positive looks down from above
+        let (sr, cr) = self.roll.sin_cos();
+        let (x, z) = (p[0] * cy + p[2] * sy, p[2] * cy - p[0] * sy);
+        let y = p[1] * cp - z * sp;
+        [x * cr - y * sr, y * cr + x * sr, z * cp + p[1] * sp]
+    }
+    /// The way back.
+    pub fn back(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = (-self.pitch).sin_cos();
+        let (sr, cr) = self.roll.sin_cos();
+        let (x, y) = (x * cr + y * sr, y * cr - x * sr);
+        let (y, z) = (y * cp + z * sp, z * cp - y * sp);
+        [x * cy - z * sy, y, x * sy + z * cy]
     }
 }
 
@@ -71,6 +97,10 @@ impl Scene {
         Scene { model, surfaces: self.surfaces.clone(), centre, radius, floor: 0.0, sparks: HashMap::new() }
     }
 
+    /// The point in the middle of the picture.
+    pub(crate) fn middle(&self, cam: &Camera) -> [f32; 3] {
+        [self.centre[0] + cam.aim[0], self.centre[1], self.centre[2] + cam.aim[1]]
+    }
     /// Transparent background, `aa` is the number of samples per side of a pixel.
     pub fn render(&self, w: usize, h: usize, cam: &Camera, aa: usize) -> Img {
         self.render_posed(w, h, cam, aa, None, &[])
@@ -102,7 +132,7 @@ impl Scene {
             let y = p[1] * cp - z * sp;
             [x * cr - y * sr, y * cr + x * sr, z * cp + p[1] * sp]
         };
-        let dist = self.radius * 3.6;
+        let (dist, middle) = (self.radius * 3.6, self.middle(cam));
         let scale = w.min(h) as f32 * 0.5 * 3.4 * cam.zoom;
         // Particles, the farthest first.
         let mut dots: Vec<(f32, Dot)> = sprites
@@ -110,7 +140,7 @@ impl Scene {
             .filter(|_| !cam.wire)
             .filter_map(|s| {
                 let project = |p: [f32; 3]| {
-                    let q = turn(std::array::from_fn(|i| p[i] - self.centre[i]));
+                    let q = turn(std::array::from_fn(|i| p[i] - middle[i]));
                     let iz = 1.0 / (q[2] + dist).max(self.radius * 0.05);
                     [w as f32 * (0.5 + cam.pan[0]) + q[0] * iz * scale, h as f32 * (0.5 + cam.pan[1]) - q[1] * iz * scale, iz]
                 };
@@ -167,7 +197,7 @@ impl Scene {
             let y = p[1] * cp - z * sp;
             [x * cr - y * sr, y * cr + x * sr, z * cp + p[1] * sp]
         };
-        let dist = self.radius * 3.6;
+        let (dist, middle) = (self.radius * 3.6, self.middle(cam));
         let scale = w.min(h) as f32 * 0.5 * 3.4 * cam.zoom;
         let light = {
             let l = [-0.45f32, 0.75, -0.6];
@@ -181,7 +211,7 @@ impl Scene {
             .enumerate()
             .map(|(i, v)| {
                 let (pos, normal) = pose.and_then(|p| p.get(i).copied()).unwrap_or((v.pos, v.normal));
-                let q = turn(std::array::from_fn(|i| pos[i] - self.centre[i]));
+                let q = turn(std::array::from_fn(|i| pos[i] - middle[i]));
                 let iz = 1.0 / (q[2] + dist).max(self.radius * 0.05);
                 let n = turn(normal);
                 let d = (0..3).map(|i| n[i] * light[i]).sum::<f32>();
@@ -205,12 +235,15 @@ impl Scene {
         // See-through parts are drawn last.
         let parts = self.ordered();
         let band_rows = BAND * aa;
+        let behind = 1.0 / (self.radius * 0.05);
         let mut tris: Vec<Tri> = vec![];
         let mut solid = 0;
         for (surface, part, blend) in &parts {
             let tex = surface.filter(|_| cam.textures).and_then(|s| s.texture.as_ref());
             let mat = surface.map(|s| s.material);
-            tris.par_extend(part.index.as_chunks::<3>().0.par_iter().filter_map(|t| Tri::new(t.map(|i| &verts[i as usize]), tex, mat, *blend, h)));
+            // Nothing that reaches behind the camera.
+            let there = |t: &&[u32; 3]| t.iter().all(|i| verts[*i as usize].p[2] < behind);
+            tris.par_extend(part.index.as_chunks::<3>().0.par_iter().filter(there).filter_map(|t| Tri::new(t.map(|i| &verts[i as usize]), tex, mat, *blend, h)));
             if !blend {
                 solid = tris.len();
             }

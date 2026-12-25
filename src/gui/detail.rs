@@ -560,7 +560,8 @@ impl View {
             }
         }
         if resp.double_clicked() {
-            self.cam = Camera { textures: self.cam.textures, wire: self.cam.wire, ..self.start };
+            let Camera { textures, wire, aim, ground, wide, .. } = self.cam;
+            self.cam = Camera { textures, wire, aim, ground, wide, ..self.start };
         }
         if self.spin {
             self.cam.yaw = (self.cam.yaw + ui.input(|i| i.stable_dt.min(0.1)) * 0.7) % std::f32::consts::TAU;

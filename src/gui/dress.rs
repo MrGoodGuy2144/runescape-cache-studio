@@ -213,7 +213,7 @@ impl App {
             let view = d.view.get_or_insert_with(View::new);
             if let Some(what) = d.viewer.ui(ui, cache, Page::Dress, 0, view, h, &mut self.stage, &mut self.settings) {
                 let c = ui.visuals().extreme_bg_color;
-                if let Some((ext, make)) = d.viewer.save(cache, Page::Dress, 0, view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), self.settings.particles, self.settings.gif, what) {
+                if let Some((ext, make)) = d.viewer.save(cache, Page::Dress, 0, view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), self.settings.particles, self.settings.gif, self.settings.pace, what) {
                     let n = if d.last.is_empty() { "Character".into() } else { crate::export::safe_name(&d.last) };
                     self.save_file(format!("{n}.{ext}"), make);
                 }

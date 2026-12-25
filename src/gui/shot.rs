@@ -241,7 +241,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(80));
             h.settle();
             let d = h.app.detail.as_ref().unwrap();
-            let (_, make) = d.viewer.save(&cache, d.page, d.id, &d.view, [0; 3], h.app.stage.backdrop.clone(), on, Default::default(), crate::gui::viewer::Save::Png).unwrap();
+            let (_, make) = d.viewer.save(&cache, d.page, d.id, &d.view, [0; 3], h.app.stage.backdrop.clone(), on, Default::default(), Default::default(), crate::gui::viewer::Save::Png).unwrap();
             make(&Default::default()).unwrap()
         };
         let (a, b) = (picture(&mut h, true), picture(&mut h, true));
@@ -325,6 +325,35 @@ mod tests {
             assert!(app.card.as_ref().unwrap().works());
             assert!(keys.len() > 60);
         }
+        // Over the ground at the pace of the feet, and past the camera.
+        let shot = |name: &str| {
+            let mut shot = Img::new(1280, 800);
+            unsafe { gl.read_pixels(0, 0, 1280, 800, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut shot.px))) };
+            shot.px = shot.px.chunks_exact(1280 * 4).rev().flatten().copied().collect();
+            if let Some(to) = std::env::var_os("RSCT_SHOT") {
+                std::fs::write(std::path::Path::new(&to).with_file_name(name), shot.png().unwrap()).unwrap();
+            }
+        };
+        for (t, to) in [("across", crate::travel::Travel::Across), ("past", crate::travel::Travel::Past)] {
+            app.settings.travel = to;
+            app.settings.around.grid = true;
+            settle(&mut app, &mut frame);
+            let mut seen = vec![];
+            let begin = Instant::now();
+            while begin.elapsed() < Duration::from_secs(3) {
+                frame(&mut app);
+                let c = app.dress.view.as_ref().unwrap().cam;
+                if seen.len() % 40 == 39 && seen.len() < 200 {
+                    shot(&format!("{t}-{}.png", seen.len() / 40));
+                }
+                seen.push((c.ground, c.aim));
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            assert!(seen.windows(2).filter(|w| w[0].0 != w[1].0).count() > seen.len() / 2, "{t} moves");
+            assert_eq!(seen.iter().any(|c| c.1 != [0.0; 2]), t == "past");
+            println!("{t}: {:?} per second", app.dress.viewer.pace_now());
+        }
+        app.settings.travel = Default::default();
         // A file being saved shows how far it is.
         let p = std::sync::Arc::new(crate::export::Progress::default());
         (p.done.store(90, std::sync::atomic::Ordering::Relaxed), p.total.store(216, std::sync::atomic::Ordering::Relaxed));
@@ -471,7 +500,7 @@ mod tests {
         use super::super::viewer::Save;
         let d = h.app.detail.as_ref().unwrap();
         for (what, head) in [(Save::Glb(false), &b"glTF"[..]), (Save::Png, b"\x89PNG"), (Save::Stl, b""), (Save::Gif, b"GIF89a")] {
-            let (_, make) = d.viewer.save(&c, Page::Transmogs, coins, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), what).unwrap();
+            let (_, make) = d.viewer.save(&c, Page::Transmogs, coins, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), Default::default(), what).unwrap();
             let f = make(&Default::default()).unwrap();
             assert!(f.len() > 200 && f.starts_with(head));
         }
@@ -490,7 +519,7 @@ mod tests {
         let picture = |h: &Hand| {
             use super::super::viewer::Save;
             let d = h.app.detail.as_ref().unwrap();
-            let (_, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), Save::Png).unwrap();
+            let (_, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), Default::default(), Save::Png).unwrap();
             let i = image::load_from_memory(&make(&Default::default()).unwrap()).unwrap().to_rgba8();
             (*i.get_pixel(3, 3), *i.get_pixel(800, 1590))
         };
@@ -561,7 +590,7 @@ mod tests {
         let cache = h.app.cache.clone().unwrap();
         for what in [Save::Glb(true), Save::Stl, Save::Png] {
             let d = &h.app.dress;
-            let (_, make) = d.viewer.save(&cache, Page::Dress, 0, d.view.as_ref().unwrap(), [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), what).unwrap();
+            let (_, make) = d.viewer.save(&cache, Page::Dress, 0, d.view.as_ref().unwrap(), [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), Default::default(), what).unwrap();
             assert!(make(&Default::default()).unwrap().len() > 10_000);
         }
         // Kept under a name.

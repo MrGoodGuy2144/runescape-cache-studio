@@ -529,7 +529,7 @@ impl App {
                 let h = if self.large { d.viewer.room(ui.available_height()) } else { (ui.available_height() * 0.5).clamp(160.0, 900.0) };
                 if let Some(what) = d.viewer.ui(ui, &cache, page, id, &mut d.view, h, &mut self.stage, &mut self.settings) {
                     let c = ui.visuals().extreme_bg_color;
-                    if let Some((ext, make)) = d.viewer.save(&cache, page, id, &d.view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), self.settings.particles, self.settings.gif, what) {
+                    if let Some((ext, make)) = d.viewer.save(&cache, page, id, &d.view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), self.settings.particles, self.settings.gif, self.settings.pace, what) {
                         self.save_file(name(ext), make);
                     }
                 }

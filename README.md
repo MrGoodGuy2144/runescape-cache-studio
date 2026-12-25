@@ -37,7 +37,8 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   Over a thousand ready-made outfits: best in slot for each combat style, matching armour, god sets, Barrows, rares, holidays, skill capes and
   costumes. Choose hair, beard and the game's own colours, mix single pieces, and save your own outfits.
 - **Animations:** NPCs, objects and effects move by themselves. Pick any other animation made for
-  the same skeleton, or type a number; pause, slow down or drag through it. Chat heads, worn
+  the same skeleton, or type a number; pause, slow down or drag through it. Let them run on the spot, across
+  the ground at the speed of their feet, or past the camera. Chat heads, worn
   items and the shapes of an object can be chosen too.
 - **Transmogrifications:** every item that turns the player into something else, with a man or woman
   changing into each of its forms. The game's own animation is used where the files have one; for the

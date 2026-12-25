@@ -12,12 +12,14 @@ use crate::model::Model;
 use crate::particles::Cloud;
 use crate::raster::{Camera, Scene};
 use crate::transmog::{self, Show, Transmog};
+use crate::travel::{self, Pace, Path, Travel};
 use anyhow::Result;
 use eframe::egui::{self, RichText, vec2};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub type Named = Vec<(String, u32)>;
+type Key = (u32, usize);
 /// A model with what is needed to move it.
 #[derive(Clone)]
 pub struct Shown {
@@ -118,6 +120,16 @@ pub struct Viewer {
     /// Seconds for the particles of things that do not move.
     clock: f32,
     last: f64,
+    /// The last choice of how to move.
+    travel: Travel,
+    /// What the feet do, for an animation and a model.
+    feet: Option<(Key, [f32; 2])>,
+    feet_task: Option<Task<Result<(Key, [f32; 2])>>>,
+    /// How far it went over the ground, and along its way past the camera.
+    gone: [f32; 2],
+    along: f32,
+    /// Seconds the slider was moved.
+    pulled: f32,
     error: Option<String>,
 }
 /// What the save menu asks for.
@@ -168,7 +180,7 @@ impl Viewer {
         }
     }
     pub fn busy(&self) -> bool {
-        self.look_task.is_some() || self.anim_task.is_some() || self.fit_task.is_some() || self.users_task.is_some() || self.act.as_ref().is_some_and(|a| a.task.is_some())
+        self.feet_task.is_some() || self.look_task.is_some() || self.anim_task.is_some() || self.fit_task.is_some() || self.users_task.is_some() || self.act.as_ref().is_some_and(|a| a.task.is_some())
     }
     /// What moves the model now.
     fn motion(&self) -> Option<Arc<dyn Motion>> {
@@ -273,6 +285,73 @@ impl Viewer {
         self.own.iter().chain(self.users.iter().flatten()).cloned().collect()
     }
 
+    /// Units per second along x and z in the time of the animation.
+    fn speed(&self, pace: Pace) -> [f32; 2] {
+        let (None, Some(anim), Some((_, feet))) = (&self.act, &self.anim, self.feet) else { return [0.0; 2] };
+        // Where the feet are hard to read, the name helps.
+        let name = self.own.iter().find(|x| x.1 == anim.id).map_or("", |x| x.0.as_str());
+        let feet = match name {
+            n if n.starts_with("Stand") => [0.0; 2],
+            "Walk" if feet == [0.0; 2] => Pace::Walk.speed(feet),
+            "Run" if feet == [0.0; 2] => Pace::Run.speed(feet),
+            _ => feet,
+        };
+        pace.speed(feet)
+    }
+    #[cfg(test)]
+    pub fn pace_now(&self) -> [f32; 2] {
+        self.speed(Pace::Feet)
+    }
+    /// Lets it go on for some seconds of the animation, and points the camera.
+    fn go_on(&mut self, ui: &egui::Ui, c: &Arc<Cache>, page: Page, s: &Shown, view: &mut View, wide: f32, time: f32, stage: &Stage, settings: &Settings) {
+        let to = settings.travel;
+        if self.travel != to {
+            // Standing leads nowhere.
+            if self.travel == Travel::Spot && self.act.is_none() {
+                let own = self.offered(page);
+                let now = own.iter().find(|x| Some(x.1) == self.wanted);
+                let run = ["Run", "Walk", "Turn"].iter().find_map(|n| own.iter().find(|x| x.0.starts_with(n)));
+                if let (Some(a), true) = (run, now.is_none_or(|n| n.0.starts_with("Stand") || n.0.starts_with("Animation"))) {
+                    self.load(ui.ctx(), c, a.1);
+                }
+            }
+            (self.travel, self.gone, self.along) = (to, [0.0; 2], f32::MIN);
+        }
+        (view.cam.aim, view.cam.ground, view.cam.wide) = ([0.0; 2], [0.0; 2], false);
+        if to == Travel::Spot || self.act.is_some() {
+            return;
+        }
+        if let Some(r) = take(&mut self.feet_task) {
+            self.feet = r.ok();
+        }
+        let Some(a) = &self.anim else { return };
+        let key = (a.id, Arc::as_ptr(&s.scene) as usize);
+        if self.feet_task.is_none() && self.feet.is_none_or(|f| f.0 != key) {
+            let (a, s) = (a.clone(), s.clone());
+            self.feet_task = Some(Task::new(ui.ctx(), move || Ok((key, travel::feet(&s.scene, &s.rest, &*a)))));
+        }
+        let v = self.speed(settings.pace);
+        if v == [0.0; 2] {
+            return;
+        }
+        if to == Travel::Across {
+            // Kept small: far away places become inexact.
+            let unit = stage.backdrop.repeat().unwrap_or(4096.0);
+            self.gone = [0, 1].map(|i| (self.gone[i] + v[i] * time).rem_euclid(unit));
+            view.cam.ground = self.gone;
+        } else {
+            let p = Path::new(&s.scene, &view.cam, wide, v);
+            self.along += v[0].hypot(v[1]) * time;
+            if self.along > p.to {
+                self.along = p.from;
+            } else if self.along < p.from {
+                // Just begun, or pulled back.
+                self.along = if self.along < p.from * 4.0 { p.from } else { p.to };
+            }
+            view.cam = p.camera(&view.cam, self.along);
+        }
+    }
+
     /// Height for the view so that everything below it still fits.
     pub fn room(&self, all: f32) -> f32 {
         (all - 10.0 - self.below.max(102.0)).max(160.0)
@@ -287,6 +366,8 @@ impl Viewer {
         if let (Some(a), true) = (&pose, self.playing) {
             self.time = (self.time + dt * self.speed) % a.length();
         }
+        let step = if self.playing { dt * self.speed } else { 0.0 } + std::mem::take(&mut self.pulled);
+        self.go_on(ui, c, page, &s, view, ui.available_width() / height.max(1.0), step, stage, settings);
         let lively = settings.particles && !s.scene.sparks.is_empty();
         if lively && pose.is_none() {
             self.clock = (self.clock + dt) % crate::particles::LOOP;
@@ -327,6 +408,9 @@ impl Viewer {
                     self.playing = !self.playing;
                 }
             }
+            if pose.is_some() && self.act.is_none() {
+                self.movement(ui, settings);
+            }
             ui.menu_button("Save  ⏷", |ui| {
                 let moving = pose.is_some();
                 let act = self.act.is_some();
@@ -339,15 +423,17 @@ impl Viewer {
                 item(ui, moving && !act, "3D model with this animation (GLB)", "With bones, for Blender and other 3D programs", Save::Glb(true));
                 item(ui, true, "3D print (STL)", if act { "The shape of what it turns into, without colours" } else { "The shape as shown now, without colours" }, Save::Stl);
                 item(ui, true, "Picture (PNG)", "As shown now, 1600 x 1600; transparent without floor and sky", Save::Png);
-                item(ui, true, if moving { "Moving picture of this animation (GIF)" } else { "Moving picture, turning round (GIF)" }, &format!("{0} x {0}, {1} frames per second, {3} x speed{4}, {2}. Can be changed in the settings.", settings.gif.size, settings.gif.fps, if settings.gif.turn || !moving { "one full turn from where you look now" } else { "seen from where you look now" }, settings.gif.speed, if settings.gif.transparent { ", transparent background" } else { "" }), Save::Gif);
+                item(ui, true, if moving { "Moving picture of this animation (GIF)" } else { "Moving picture, turning round (GIF)" }, &format!("{0} x {0}, {1} frames per second, {3} x speed{4}, {2}. Can be changed in the settings.", settings.gif.size, settings.gif.fps, if !moving || settings.gif.turn && settings.travel != Travel::Past { "one full turn from where you look now" } else { "seen from where you look now" }, settings.gif.speed, if settings.gif.transparent { ", transparent background" } else { "" }), Save::Gif);
             });
         });
         if let Some(a) = pose {
             ui.horizontal(|ui| {
                 ui.spacing_mut().slider_width = (ui.available_width() - 230.0).clamp(80.0, 700.0);
+                let was = self.time;
                 if ui.add(egui::Slider::new(&mut self.time, 0.0..=(a.length() - 0.001)).show_value(false)).dragged() {
                     self.playing = false;
                 }
+                self.pulled += self.time - was;
                 ui.label(RichText::new(format!("{:.2} / {:.2} s", self.time, a.length())).monospace().size(12.0));
                 egui::ComboBox::from_id_salt("speed").width(60.0).selected_text(format!("{} x", self.speed)).show_ui(ui, |ui| {
                     for s in [0.1, 0.25, 0.5, 1.0, 1.5, 2.0] {
@@ -358,6 +444,9 @@ impl Viewer {
             if self.look_task.is_none() && self.act.is_none() && self.anim.as_ref().is_some_and(|a| !a.fits(&s.scene.model)) {
                 ui.label(RichText::new("This animation is for other bones and does not move this model.").weak());
             }
+        }
+        if settings.travel != Travel::Spot && self.act.is_none() && self.anim.is_some() && !self.busy() && self.speed(settings.pace) == [0.0; 2] {
+            ui.label(RichText::new("This animation stays in its place. Pick one that walks or runs, or a walking or running pace.").weak());
         }
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(ui.visuals().warn_fg_color));
@@ -385,6 +474,32 @@ impl Viewer {
         save
     }
 
+    fn movement(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        let now = Travel::ALL.iter().find(|t| t.0 == settings.travel).map_or("", |t| t.1);
+        let text = RichText::new(format!("{now}  ⏷"));
+        let text = if settings.travel == Travel::Spot { text } else { text.color(super::accent(ui)) };
+        ui.menu_button(text, |ui| {
+            for (t, name, tip) in Travel::ALL {
+                if ui.selectable_label(settings.travel == t, name).on_hover_text(tip).clicked() {
+                    // Without any ground there would be nothing to see of it.
+                    if t != Travel::Spot && settings.travel == Travel::Spot && settings.around.floor == super::stage::FloorKind::None {
+                        settings.around.grid = true;
+                    }
+                    settings.travel = t;
+                    ui.close();
+                }
+            }
+            ui.separator();
+            for (p, name, tip) in Pace::ALL {
+                if ui.add_enabled(settings.travel != Travel::Spot, egui::Button::selectable(settings.pace == p, name)).on_hover_text(tip).clicked() {
+                    settings.pace = p;
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Where it runs");
+    }
     fn menu(&mut self, ui: &mut egui::Ui, c: &Arc<Cache>, page: Page, id: u32) {
         let title = match (self.wanted, self.anim_name.as_str()) {
             (None, _) => "No animation".to_string(),
@@ -452,11 +567,12 @@ impl Viewer {
     }
 
     /// Extension and the work for a save, to be run after a file was chosen.
-    pub fn save(&self, c: &Arc<Cache>, page: Page, id: u32, view: &View, back: [u8; 3], around: Arc<Backdrop>, particles: bool, gif: export::GifLook, what: Save) -> Option<(&'static str, Make)> {
+    pub fn save(&self, c: &Arc<Cache>, page: Page, id: u32, view: &View, back: [u8; 3], around: Arc<Backdrop>, particles: bool, mut gif: export::GifLook, pace: Pace, what: Save) -> Option<(&'static str, Make)> {
         let s = self.shown.clone()?;
         let (anim, time, cam) = (self.motion(), self.time, view.cam);
         let pose = move |s: &Shown| anim.as_ref().map(|a| a.pose(&s.scene.model, &s.rest, time));
         let motion = self.motion();
+        gif.go = (self.travel, self.speed(pace));
         // As they are at this moment.
         let still = self.motion();
         let clock = if still.is_some() { self.time } else { self.clock };
