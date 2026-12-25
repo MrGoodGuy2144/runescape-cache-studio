@@ -6,6 +6,20 @@ One program for Linux, Windows and macOS, nothing else to install.
 
 A modern successor to [Viller's RuneScape Cache Tools](https://github.com/villermen/runescape-cache-tools).
 
+[![Trying on outfits in the model viewer](docs/model-viewer.webp)](docs/model-viewer.mp4)
+
+*Trying on outfits in the model viewer. Click it for the full video.*
+
+## Examples
+
+<p align="center"><img src="docs/ranged-dual-wield.gif" width="420" alt="A running character in the best ranged dual wield outfit, turning once around"></p>
+<p align="center"><em>A GIF saved by the program, with a transparent background and a full turn of the camera</em></p>
+
+| | |
+| --- | --- |
+| [![NPCs](docs/npcs.png)](docs/npcs.png)<br>NPCs with their animations and properties | [![Objects](docs/objects.png)](docs/objects.png)<br>Objects on one of the game's own floors and skies |
+| [![Search everything](docs/search-everything.png)](docs/search-everything.png)<br>Search everything at once | [![Sound effects](docs/sound-effects.png)](docs/sound-effects.png)<br>Play and save sound effects |
+
 ## What it does
 
 - **Game data:** items, NPCs, objects, quests, achievements, visual effects, enums, structs and
