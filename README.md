@@ -8,7 +8,7 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 
 [![Trying on outfits in the model viewer](docs/model-viewer.webp)](docs/model-viewer.mp4)
 
-*Trying on outfits in the model viewer. Click it for the full video.*
+*Trying on outfits in the model viewer. This is a smaller preview: [download the video](docs/model-viewer.mp4?raw=true) for full quality.*
 
 ## Examples
 
@@ -16,7 +16,7 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 <a href="docs/magic-staff.gif"><img src="docs/magic-staff.webp" width="400" alt="A running character in the best magic outfit with a staff, turning once around"></a>
 <a href="docs/melee-two-handed.gif"><img src="docs/melee-two-handed.webp" width="400" alt="A running character in the best melee outfit with a two-handed weapon, turning once around"></a>
 </p>
-<p align="center"><em>GIFs saved by the program, with a transparent background and a full turn of the camera. Click one for the full size.</em></p>
+<p align="center"><em>GIFs saved by the program, with a transparent background and a full turn of the camera. These are smaller previews.<br>Download them for full quality: <a href="docs/magic-staff.gif?raw=true">magic staff</a> (18 MB), <a href="docs/melee-two-handed.gif?raw=true">melee two-handed</a> (18 MB)</em></p>
 
 | | |
 | --- | --- |
