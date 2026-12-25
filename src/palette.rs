@@ -20,8 +20,8 @@ fn nearest(all: &[Colour], c: Colour) -> usize {
     (0..all.len()).min_by(|a, b| apart(all[*a], c).total_cmp(&apart(all[*b], c))).unwrap_or(0)
 }
 impl Palette {
-    /// `keep` is in it for certain.
-    pub fn new(look: &[Img], keep: Option<[u8; 3]>) -> Self {
+    /// At most `size` colours, up to 256. `keep` is in it for certain.
+    pub fn new(look: &[Img], keep: Option<[u8; 3]>, size: usize) -> Self {
         let mut count = vec![(0u32, [0u64; 3]); 1 << 18];
         for p in look.iter().flat_map(|i| i.px.as_chunks::<4>().0) {
             let c = &mut count[cell([p[0], p[1], p[2]])];
@@ -30,7 +30,7 @@ impl Palette {
         }
         // Small bright things matter as well as big dull ones.
         let used: Vec<(Colour, f32)> = count.iter().filter(|c| c.0 > 0).map(|c| (c.1.map(|v| v as f32 / c.0 as f32), (c.0 as f32).powf(0.5))).collect();
-        let most = 256 - keep.is_some() as usize;
+        let most = size.clamp(2, 256) - keep.is_some() as usize;
         // Split the box with the most disorder until there are enough.
         let mut boxes = vec![used.clone()];
         let spread = |b: &[(Colour, f32)]| -> (f32, usize) {
@@ -82,8 +82,9 @@ impl Palette {
         }
         Self { colours: all.iter().map(|c| c.map(|v| v.round() as u8)).collect(), near }
     }
-    /// Colours in between become a fine, steady pattern of two that are there.
-    pub fn apply(&self, img: &mut Img) {
+    /// The nearest colours. With `mix`, those in between become a fine, steady pattern of two
+    /// that are there: that looks better, but makes bigger files.
+    pub fn apply(&self, img: &mut Img, mix: bool) {
         const ORDER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
         let w = img.w;
         for (n, p) in img.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -91,7 +92,7 @@ impl Palette {
             let a = self.colours[self.near[cell(c)] as usize];
             let mut pick = a;
             let f = |c: [u8; 3]| c.map(|v| v as f32);
-            if apart(f(a), f(c)) > 30.0 {
+            if mix && apart(f(a), f(c)) > 30.0 {
                 // The one on the other side of the wanted colour.
                 let b = self.colours[self.near[cell(std::array::from_fn(|i| (c[i] as i32 * 2 - a[i] as i32).clamp(0, 255) as u8))] as usize];
                 let (d, e): (Colour, Colour) = (std::array::from_fn(|i| b[i] as f32 - a[i] as f32), std::array::from_fn(|i| c[i] as f32 - a[i] as f32));
@@ -118,8 +119,8 @@ mod tests {
             *p = if y < 100 { [20, 21, 22, 255] } else if x < 8 && y < 108 { [30, 230, 90, 255] } else { [(x / 2 + y / 3) as u8, (x / 2 + y / 4) as u8, (y / 2 + 40) as u8, 255] };
         }
         let before = i.clone();
-        let p = Palette::new(std::slice::from_ref(&i), Some([20, 21, 22]));
-        p.apply(&mut i);
+        let p = Palette::new(std::slice::from_ref(&i), Some([20, 21, 22]), 256);
+        p.apply(&mut i, true);
         let mut seen = std::collections::HashSet::new();
         for (a, b) in before.px.as_chunks::<4>().0.iter().zip(i.px.as_chunks::<4>().0) {
             seen.insert(*b);

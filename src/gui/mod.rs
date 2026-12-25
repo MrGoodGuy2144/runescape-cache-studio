@@ -173,6 +173,8 @@ pub struct Settings {
     pub quality: detail::Quality,
     /// Let the graphics card draw it.
     pub card: bool,
+    /// Saved moving pictures.
+    pub gif: crate::export::GifLook,
 }
 
 /// Starred things: for each kind of page the numbers and their names.
@@ -201,7 +203,7 @@ impl Favorites {
 impl Default for Settings {
     fn default() -> Self {
         let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
-        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true }
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, gif: Default::default() }
     }
 }
 impl Settings {

@@ -1035,6 +1035,9 @@ impl Cache {
         for i in models {
             whole.merge(self.model(*i)?);
         }
+        if kind == Kind::Item {
+            whole.join_loose();
+        }
         whole.recolour(&pairs(&m, "recolour"), &pairs(&m, "retexture"));
         Ok(whole)
     }

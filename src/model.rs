@@ -284,6 +284,51 @@ impl Model {
         }));
         self.emitters.extend(o.emitters.into_iter().map(|e| Emitter { at: e.at.map(|i| i + first), ..e }));
     }
+    /// Some worn pieces have corners the game forgot to put into a group. They would stay where
+    /// they are while all around them moves, so they go with what they are attached to.
+    pub fn join_loose(&mut self) {
+        let mut used: Vec<u32> = self.parts.iter().flat_map(|p| &p.index).copied().collect();
+        used.sort_unstable();
+        used.dedup();
+        if used.iter().all(|i| self.verts[*i as usize].bone > 0) {
+            return;
+        }
+        let key = |v: &Vertex| v.pos.map(f32::to_bits);
+        loop {
+            // The same place in another triangle, or else the nearest corner of its own one.
+            let at: std::collections::HashMap<_, _> = used.iter().map(|i| &self.verts[*i as usize]).filter(|v| v.bone > 0).map(|v| (key(v), v.bone)).collect();
+            let mut found: std::collections::BTreeMap<u32, (f32, u16)> = used.iter().filter(|i| self.verts[**i as usize].bone == 0).filter_map(|i| Some((*i, (0.0, *at.get(&key(&self.verts[*i as usize]))?)))).collect();
+            if found.is_empty() {
+                for t in self.parts.iter().flat_map(|p| p.index.as_chunks::<3>().0) {
+                    for i in t.iter().filter(|i| self.verts[**i as usize].bone == 0) {
+                        for v in t.iter().map(|j| &self.verts[*j as usize]).filter(|v| v.bone > 0) {
+                            let d = apart(v.pos, self.verts[*i as usize].pos);
+                            let n = found.entry(*i).or_insert((f32::MAX, v.bone));
+                            if d < n.0 {
+                                *n = (d, v.bone);
+                            }
+                        }
+                    }
+                }
+            }
+            if found.is_empty() {
+                break;
+            }
+            found.into_iter().for_each(|(i, (_, b))| self.verts[i as usize].bone = b);
+        }
+    }
+    /// The same for corners that are attached to nothing: they go with the nearest place of a
+    /// body that hangs on the same bone. Those without a bone are meant to stay.
+    pub fn join_body(&mut self, body: &Model) {
+        let main = |v: &Vertex| v.skin.iter().filter(|s| s.1 > 0).max_by_key(|s| s.1).map(|s| s.0);
+        for v in self.verts.iter_mut().filter(|v| v.bone == 0) {
+            let Some(bone) = main(v) else { continue };
+            let same = body.verts.iter().filter(|b| b.bone > 0 && main(b) == Some(bone));
+            if let Some(b) = same.min_by(|a, b| apart(a.pos, v.pos).total_cmp(&apart(b.pos, v.pos))) {
+                v.bone = b.bone;
+            }
+        }
+    }
     pub fn recolour(&mut self, colours: &[(u16, u16)], materials: &[(u16, u16)]) {
         for v in &mut self.verts {
             if let Some(c) = colours.iter().find(|c| c.0 == v.hsl) {
@@ -342,6 +387,10 @@ pub struct Material {
     /// 0 solid, 1 cut-out, 2 see-through.
     pub alpha: u8,
     pub cutoff: u8,
+}
+
+fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
 }
 
 impl Material {

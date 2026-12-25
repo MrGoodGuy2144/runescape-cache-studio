@@ -460,6 +460,9 @@ pub fn show(c: &Cache, t: &Transmog, form: usize, person: usize, texture: usize)
     let thing = t.things[form];
     let load = |id: u32, once: bool| -> Result<Arc<Animation>> {
         let mut a = c.animation(id)?;
+        if !once {
+            a = a.looping();
+        }
         a.once = once;
         Ok(Arc::new(a))
     };

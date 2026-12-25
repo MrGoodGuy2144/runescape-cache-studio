@@ -4,6 +4,7 @@ use crate::audio;
 use crate::backdrop::Backdrop;
 use crate::cache::{Cache, Kind};
 use crate::core::{guess_ext, idx};
+use crate::palette::Palette;
 use crate::particles::Cloud;
 use crate::model::{Model, Vertex, hsl_to_rgb};
 use crate::raster::{Camera, Scene};
@@ -549,13 +550,63 @@ pub fn stl(m: &Model, pose: Option<&[([f32; 3], [f32; 3])]>) -> Result<Vec<u8>> 
     Ok(out)
 }
 
+/// How moving pictures are made.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GifLook {
+    /// Pictures in a second.
+    pub fps: u32,
+    /// Width and height.
+    pub size: u32,
+    pub quality: GifQuality,
+}
+impl Default for GifLook {
+    fn default() -> Self {
+        Self { fps: 25, size: 500, quality: GifQuality::Normal }
+    }
+}
+impl GifLook {
+    /// Programs that show them slow down when it is more than 50.
+    pub const FPS: [u32; 6] = [10, 15, 20, 25, 30, 50];
+    pub const SIZES: [u32; 6] = [250, 350, 500, 750, 1000, 1200];
+    /// Whatever stands in the settings file: something that works.
+    fn sane(self) -> Self {
+        Self { fps: self.fps.clamp(1, 50), size: self.size.clamp(16, 2000), ..self }
+    }
+    /// How many pictures, and how long each is shown in hundredths of a second. Together they
+    /// take as long as the animation, as exactly as a GIF can.
+    fn times(self, length: f32) -> Vec<u32> {
+        let all = ((length * 100.0).round() as u32).max(2);
+        let n = ((length * self.fps as f32).round() as u32).clamp(1, 1000).min(all / 2);
+        (0..n).map(|i| (all * (i + 1) + n / 2) / n - (all * i + n / 2) / n).collect()
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum GifQuality {
+    Small,
+    #[default]
+    Normal,
+    Best,
+}
+impl GifQuality {
+    pub const ALL: [(Self, &str, &str); 3] = [
+        (Self::Small, "Small file", "64 colours, without mixing them"),
+        (Self::Normal, "Normal", "The same 256 colours for all of its pictures"),
+        (Self::Best, "Best", "256 new colours for every picture and the smoothest edges; takes longer to save"),
+    ];
+}
+
 /// A looping picture of an animation, or of the model turning round once.
-pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, size: usize, back: [u8; 3], around: &Backdrop, particles: bool) -> Result<Vec<u8>> {
+#[allow(clippy::too_many_arguments)]
+pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: GifLook, back: [u8; 3], around: &Backdrop, particles: bool) -> Result<Vec<u8>> {
     use image::codecs::gif::{GifEncoder, Repeat};
     let length = anim.map_or(crate::particles::LOOP, |a| a.0.length());
     let cloud = particles.then(|| Cloud::new(s, anim));
-    let n = ((length * 25.0).round() as usize).clamp(1, 300);
-    let delay = image::Delay::from_numer_denom_ms(((length * 100.0 / n as f32).round() as u32).max(2) * 10, 1);
+    let how = how.sane();
+    let (size, best) = (how.size as usize, how.quality == GifQuality::Best);
+    let colours = if how.quality == GifQuality::Small { 64 } else { 256 };
+    let times = how.times(length);
+    let n = times.len();
     let draw = |i: usize, size: usize, aa: usize| {
         let k = i as f32 / n as f32;
         let dots = cloud.as_ref().map(|c| c.at(k * length)).unwrap_or_default();
@@ -570,9 +621,9 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, size: us
         }
         img
     };
-    // One set of colours for the whole film, or they would flicker from picture to picture.
-    let look: Vec<_> = (0..n.min(16)).into_par_iter().map(|i| draw(i * n / n.min(16), size / 2, 1)).collect();
-    let palette = crate::palette::Palette::new(&look, Some(back));
+    // One set of colours for the whole film is calmer; one for each picture is closer.
+    let look: Vec<_> = (0..if best { 0 } else { n.min(16) }).into_par_iter().map(|i| draw(i * n / n.min(16), size / 2, 1)).collect();
+    let palette = (!best).then(|| Palette::new(&look, Some(back), colours));
     drop(look);
     let mut out = vec![];
     // With no more than 256 colours the encoder keeps them as they are.
@@ -583,8 +634,12 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, size: us
         let frames: Vec<image::Frame> = part
             .par_iter()
             .map(|i| {
-                let mut img = draw(*i, size, 2);
-                palette.apply(&mut img);
+                let mut img = draw(*i, size, if best { 3 } else { 2 });
+                match &palette {
+                    Some(p) => p.apply(&mut img, how.quality != GifQuality::Small),
+                    None => Palette::new(std::slice::from_ref(&img), Some(back), colours).apply(&mut img, true),
+                }
+                let delay = image::Delay::from_numer_denom_ms(times[*i] * 10, 1);
                 let img = image::RgbaImage::from_raw(size as u32, size as u32, img.px).expect("size fits");
                 image::Frame::from_parts(img, 0, 0, delay)
             })
@@ -598,6 +653,34 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, size: us
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gifs_last_as_long_as_they_should() {
+        for fps in GifLook::FPS {
+            for length in [0.02, 0.6, 2.4, 7.77, 60.0] {
+                let t = GifLook { fps, ..Default::default() }.times(length);
+                assert!((t.iter().sum::<u32>() as f32 / 100.0 - length).abs() < 0.011, "{fps} {length}");
+                assert!(t.iter().all(|t| *t >= 2) && t.len() <= 1000);
+                assert!(length < 0.5 || length > 20.0 || (t.len() as f32 - length * fps as f32).abs() <= 1.0);
+            }
+        }
+        assert!(serde_json::from_str::<GifLook>("{\"fps\":0}").unwrap().sane().fps == 1);
+    }
+    #[test]
+    fn gif_follows_the_settings() {
+        use image::AnimationDecoder;
+        let v = |x: f32, y: f32, hsl| crate::model::Vertex { pos: [x, y, 0.0], normal: [0.3, 0.2, -1.0], hsl, alpha: 255, ..Default::default() };
+        let part = crate::model::Part { material: -1, index: vec![0, 1, 2] };
+        let s = Scene::new(Model { verts: vec![v(-50.0, 0.0, 960), v(50.0, 0.0, 22000), v(0.0, 90.0, 44000)], parts: vec![part], ..Default::default() }, Default::default());
+        for (quality, most) in [(GifQuality::Small, 64), (GifQuality::Normal, 256), (GifQuality::Best, 256)] {
+            let d = gif(&s, None, &Camera::default(), GifLook { fps: 10, size: 90, quality }, [9, 8, 7], &Default::default(), false).unwrap();
+            let f = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(d)).unwrap().into_frames().collect_frames().unwrap();
+            assert_eq!(f.len(), (crate::particles::LOOP * 10.0).round() as usize);
+            for f in &f {
+                let seen: std::collections::HashSet<_> = f.buffer().pixels().map(|p| p.0).collect();
+                assert!(f.buffer().dimensions() == (90, 90) && seen.len() <= most && seen.contains(&[9, 8, 7, 255]), "{quality:?} {}", seen.len());
+            }
+        }
+    }
     #[test]
     fn names_work_everywhere() {
         assert_eq!(safe_name("Who? What: \"A/B\"."), "Who_ What_ _A_B_");

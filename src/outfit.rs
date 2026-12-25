@@ -498,9 +498,29 @@ pub fn model(c: &Cache, w: &Wardrobe, l: &Look) -> Result<(Model, Vec<String>)> 
         part.recolour(&k.recolour, &k.retexture);
         whole.merge(part);
     }
+    // The whole body, also what is covered.
+    let mut body: Option<Model> = None;
     for p in worn {
         match c.worn_model(p.id, l.woman) {
-            Ok(m) => whole.merge(m),
+            Ok(mut m) => {
+                if m.verts.iter().any(|v| v.bone == 0) {
+                    if body.is_none() {
+                        let mut all = Model::default();
+                        for (i, (_, _, usual)) in PARTS.iter().enumerate() {
+                            let id = l.parts[l.woman as usize].get(&(i as u8)).copied().or(usual[l.woman as usize]);
+                            let Some((_, d)) = id.and_then(|id| kits.iter().find(|k| k.0 == id)) else { continue };
+                            for m in Kit::parse(d)?.models {
+                                all.merge(c.model(m)?);
+                            }
+                        }
+                        body = Some(all);
+                    }
+                    if let Some(b) = &body {
+                        m.join_body(b);
+                    }
+                }
+                whole.merge(m);
+            }
             Err(_) => missing.push(p.title().to_string()),
         }
     }

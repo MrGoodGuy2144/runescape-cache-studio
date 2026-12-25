@@ -241,7 +241,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(80));
             h.settle();
             let d = h.app.detail.as_ref().unwrap();
-            let (_, make) = d.viewer.save(&cache, d.page, d.id, &d.view, [0; 3], h.app.stage.backdrop.clone(), on, crate::gui::viewer::Save::Png).unwrap();
+            let (_, make) = d.viewer.save(&cache, d.page, d.id, &d.view, [0; 3], h.app.stage.backdrop.clone(), on, Default::default(), crate::gui::viewer::Save::Png).unwrap();
             make().unwrap()
         };
         let (a, b) = (picture(&mut h, true), picture(&mut h, true));
@@ -444,7 +444,7 @@ mod tests {
         use super::super::viewer::Save;
         let d = h.app.detail.as_ref().unwrap();
         for (what, head) in [(Save::Glb(false), &b"glTF"[..]), (Save::Png, b"\x89PNG"), (Save::Stl, b""), (Save::Gif, b"GIF89a")] {
-            let (_, make) = d.viewer.save(&c, Page::Transmogs, coins, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, what).unwrap();
+            let (_, make) = d.viewer.save(&c, Page::Transmogs, coins, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), what).unwrap();
             let f = make().unwrap();
             assert!(f.len() > 200 && f.starts_with(head));
         }
@@ -463,7 +463,7 @@ mod tests {
         let picture = |h: &Hand| {
             use super::super::viewer::Save;
             let d = h.app.detail.as_ref().unwrap();
-            let (_, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Save::Png).unwrap();
+            let (_, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), Save::Png).unwrap();
             let i = image::load_from_memory(&make().unwrap()).unwrap().to_rgba8();
             (*i.get_pixel(3, 3), *i.get_pixel(800, 1590))
         };
@@ -534,7 +534,7 @@ mod tests {
         let cache = h.app.cache.clone().unwrap();
         for what in [Save::Glb(true), Save::Stl, Save::Png] {
             let d = &h.app.dress;
-            let (_, make) = d.viewer.save(&cache, Page::Dress, 0, d.view.as_ref().unwrap(), [0; 3], h.app.stage.backdrop.clone(), true, what).unwrap();
+            let (_, make) = d.viewer.save(&cache, Page::Dress, 0, d.view.as_ref().unwrap(), [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), what).unwrap();
             assert!(make().unwrap().len() > 10_000);
         }
         // Kept under a name.

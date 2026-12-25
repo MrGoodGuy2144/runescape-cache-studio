@@ -372,6 +372,18 @@ impl Animation {
         Ok(Self { id, length: ((to - from) * 0.02).max(0.02), skeleton, once: false, sk, motion: Moves::Curves { tracks, start: from } })
     }
 
+    /// For showing it again and again. Many end with the picture they begin with: seen twice in a
+    /// row, everything would stand still for a moment.
+    pub fn looping(mut self) -> Self {
+        if let Moves::Frames(f) = &mut self.motion {
+            let same = |a: &[[f32; 4]], b: &[[f32; 4]]| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-4);
+            while f.len() > 2 && same(&f[0].1, &f[f.len() - 1].1) {
+                self.length = f[f.len() - 1].0;
+                f.pop();
+            }
+        }
+        self
+    }
     pub fn is_skeletal(&self) -> bool {
         matches!(self.motion, Moves::Curves { .. })
     }
@@ -524,6 +536,29 @@ mod tests {
     fn curve_hits_its_keys() {
         let t = Track { bone: 0, kind: 0, keys: vec![[0.0, 1.0, 2.0, 0.0, 2.0, 0.0], [10.0, 5.0, 2.0, 0.0, 2.0, 0.0]] };
         assert!((t.at(0.0) - 1.0).abs() < 1e-3 && (t.at(10.0) - 5.0).abs() < 1e-3 && (t.at(5.0) - 3.0).abs() < 1e-2 && t.at(99.0) == 5.0);
+    }
+    #[test]
+    fn loops_do_not_stand_still() {
+        let sk = std::sync::Arc::new(Skeleton { steps: vec![(1, vec![0])], bones: vec![] });
+        let film = |x: &[f32]| Animation { id: 1, length: x.len() as f32 * 0.1, skeleton: 0, once: false, sk: sk.clone(), motion: Moves::Frames(x.iter().enumerate().map(|(i, x)| (i as f32 * 0.1, vec![[*x, 0.0, 0.0, 0.0]])).collect()) };
+        let rest = Rest { centres: vec![([0.0; 3], 1.0); 2] };
+        let a = film(&[0.0, 4.0, 8.0, 0.0, 0.0]).looping();
+        assert!((a.length - 0.3).abs() < 1e-6);
+        assert!((a.bones(&rest, 0.25)[1][0][3] - 4.0).abs() < 1e-3, "on its way back to the start");
+        // Others stay as they are, also those that never move.
+        assert_eq!(film(&[0.0, 4.0, 8.0]).looping().length, film(&[0.0, 4.0, 8.0]).length);
+        assert!(film(&[1.0; 5]).looping().length > 0.1);
+    }
+    #[test]
+    fn forgotten_corners_move_along() {
+        let v = |x: f32, bone, skin| crate::model::Vertex { pos: [x, 0.0, 0.0], bone, skin: [(skin, 255), (0, 0), (0, 0), (0, 0)], ..Default::default() };
+        let part = |index| crate::model::Part { material: -1, index };
+        // The third corner hangs on the second, the next on the third; the last triangle on nothing.
+        let mut m = Model { verts: vec![v(0.0, 4, 1), v(5.0, 6, 1), v(6.0, 0, 1), v(9.0, 0, 1), v(50.0, 0, 2), v(51.0, 0, 2), v(52.0, 0, 9)], parts: vec![part(vec![0, 1, 2, 2, 3, 2]), part(vec![4, 5, 6])], ..Default::default() };
+        m.join_loose();
+        assert_eq!(m.verts.iter().map(|v| v.bone).collect::<Vec<_>>(), [4, 6, 6, 6, 0, 0, 0]);
+        m.join_body(&Model { verts: vec![v(50.0, 7, 1), v(80.0, 8, 2)], ..Default::default() });
+        assert_eq!(m.verts.iter().map(|v| v.bone).collect::<Vec<_>>(), [4, 6, 6, 6, 8, 8, 0]);
     }
     #[test]
     fn touching_parts_share_bones() {

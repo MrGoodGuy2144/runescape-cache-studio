@@ -4,7 +4,7 @@ use super::work::{self, Task};
 use super::{ACCENT, App, List, Page, stage};
 use crate::cache::{Cache, Kind, Row, groups};
 use crate::core::{guess_ext, index_name};
-use crate::export::{self, Sound, What};
+use crate::export::{self, GifLook, GifQuality, Sound, What};
 use crate::history::{self, Change};
 use crate::search::Query;
 use crate::source::*;
@@ -529,7 +529,7 @@ impl App {
                 let h = if self.large { d.viewer.room(ui.available_height()) } else { (ui.available_height() * 0.5).clamp(160.0, 900.0) };
                 if let Some(what) = d.viewer.ui(ui, &cache, page, id, &mut d.view, h, &mut self.stage, &mut self.settings) {
                     let c = ui.visuals().extreme_bg_color;
-                    if let Some((ext, make)) = d.viewer.save(&cache, page, id, &d.view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), self.settings.particles, what) {
+                    if let Some((ext, make)) = d.viewer.save(&cache, page, id, &d.view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), self.settings.particles, self.settings.gif, what) {
                         self.save_file(name(ext), make);
                     }
                 }
@@ -1067,6 +1067,27 @@ impl App {
             ui.add_enabled(works, egui::Checkbox::new(&mut self.settings.card, "Draw with the graphics card: much smoother"))
                 .on_hover_text("Turn this off if the 3D view looks wrong. The processor then draws the same pictures, only slower.")
                 .on_disabled_hover_text("The graphics card of this computer or its driver cannot do this, so the processor draws the 3D view.");
+        });
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "Moving pictures (GIF)");
+            let g = &mut self.settings.gif;
+            egui::Grid::new("gif").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                ui.label("Frames per second");
+                ui.horizontal(|ui| GifLook::FPS.into_iter().for_each(|f| drop(ui.selectable_value(&mut g.fps, f, f.to_string()))));
+                ui.end_row();
+                ui.label("Width and height");
+                ui.horizontal(|ui| GifLook::SIZES.into_iter().for_each(|s| drop(ui.selectable_value(&mut g.size, s, s.to_string()))));
+                ui.end_row();
+                ui.label("Quality");
+                ui.horizontal(|ui| GifQuality::ALL.into_iter().for_each(|(q, name, tip)| drop(ui.selectable_value(&mut g.quality, q, name).on_hover_text(tip))));
+                ui.end_row();
+            });
+            ui.label(RichText::new("Used by Save > Moving picture below the 3D view. More frames, a bigger picture and better quality make bigger files.").weak());
+            if ui.add_enabled(*g != GifLook::default(), egui::Button::new("Back to the usual")).clicked() {
+                *g = GifLook::default();
+            }
         });
         ui.add_space(10.0);
         card(ui, |ui| {

@@ -225,7 +225,7 @@ impl Viewer {
         self.wanted = Some(id);
         self.anim_name = c.internal("animation", id).unwrap_or_default();
         let c = c.clone();
-        self.anim_task = Some(Task::new(ctx, move || c.animation(id)));
+        self.anim_task = Some(Task::new(ctx, move || c.animation(id).map(|a| a.looping())));
     }
     fn stop(&mut self) {
         (self.anim, self.wanted, self.anim_task, self.error) = (None, None, None, None);
@@ -336,7 +336,7 @@ impl Viewer {
                 item(ui, moving && !act, "3D model with this animation (GLB)", "With bones, for Blender and other 3D programs", Save::Glb(true));
                 item(ui, true, "3D print (STL)", if act { "The shape of what it turns into, without colours" } else { "The shape as shown now, without colours" }, Save::Stl);
                 item(ui, true, "Picture (PNG)", "As shown now, 1600 x 1600; transparent without floor and sky", Save::Png);
-                item(ui, true, if moving { "Moving picture of this animation (GIF)" } else { "Moving picture, turning round (GIF)" }, "500 x 500, seen from where you look now", Save::Gif);
+                item(ui, true, if moving { "Moving picture of this animation (GIF)" } else { "Moving picture, turning round (GIF)" }, &format!("{0} x {0}, {1} frames per second, seen from where you look now. Can be changed in the settings.", settings.gif.size, settings.gif.fps), Save::Gif);
             });
         });
         if let Some(a) = pose {
@@ -449,7 +449,7 @@ impl Viewer {
     }
 
     /// Extension and the work for a save, to be run after a file was chosen.
-    pub fn save(&self, c: &Arc<Cache>, page: Page, id: u32, view: &View, back: [u8; 3], around: Arc<Backdrop>, particles: bool, what: Save) -> Option<(&'static str, Box<dyn FnOnce() -> Result<Vec<u8>> + Send>)> {
+    pub fn save(&self, c: &Arc<Cache>, page: Page, id: u32, view: &View, back: [u8; 3], around: Arc<Backdrop>, particles: bool, gif: export::GifLook, what: Save) -> Option<(&'static str, Box<dyn FnOnce() -> Result<Vec<u8>> + Send>)> {
         let s = self.shown.clone()?;
         let (anim, time, cam) = (self.motion(), self.time, view.cam);
         let pose = move |s: &Shown| anim.as_ref().map(|a| a.pose(&s.scene.model, &s.rest, time));
@@ -479,7 +479,7 @@ impl Viewer {
                     i.png()
                 }),
             ),
-            Save::Gif => ("gif", Box::new(move || export::gif(&s.scene, motion.as_deref().map(|a| (a, &*s.rest)), &cam, 500, back, &around, particles))),
+            Save::Gif => ("gif", Box::new(move || export::gif(&s.scene, motion.as_deref().map(|a| (a, &*s.rest)), &cam, gif, back, &around, particles))),
         })
     }
 }
