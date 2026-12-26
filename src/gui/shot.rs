@@ -944,4 +944,76 @@ mod tests {
         println!("{clicks} links followed: {followed:?}");
         assert!(followed.len() >= 5, "{followed:?}");
     }
+
+    /// The button and the right-click menu give the browser the right address.
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn wiki_links() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        // Where a text is painted, and the addresses the program asked to open.
+        fn frame(h: &mut Hand, text: &str, events: Vec<Event>) -> (Vec<egui::Pos2>, Vec<String>) {
+            fn look(s: &egui::Shape, text: &str, at: &mut Vec<egui::Pos2>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| look(s, text, at)),
+                    egui::Shape::Text(t) if t.galley.text() == text => at.push(t.visual_bounding_rect().center()),
+                    _ => {}
+                }
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Default::default(), vec2(1280.0, 800.0))),
+                time: Some(h.begin.elapsed().as_secs_f64()),
+                events,
+                ..Default::default()
+            };
+            let app = &mut h.app;
+            let mut out = h.ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            let mut at = vec![];
+            out.shapes.iter().for_each(|s| look(&s.shape, text, &mut at));
+            let urls = out.platform_output.commands.into_iter().filter_map(|c| match c {
+                egui::OutputCommand::OpenUrl(u) => Some(u.url),
+                _ => None,
+            });
+            (at, urls.collect())
+        }
+        fn press(h: &mut Hand, pos: egui::Pos2, button: PointerButton) -> Vec<String> {
+            let e = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            let urls = [Event::PointerMoved(pos), e(true), e(false)].into_iter().flat_map(|e| frame(h, "", vec![e]).1).collect();
+            h.settle();
+            urls
+        }
+        let list = [
+            ("items=4151", "Abyssal whip", "type=item&id=4151&name=Abyssal%20whip"),
+            ("npcs=2745", "", "type=npc&id=2745&"),
+            ("objects=409", "", "type=object&id=409&"),
+            ("quests=1", "Tower of Life", "type=quest&id=1&"),
+            ("achievements=400", "", "type=achievement&id=400&"),
+            ("transmogs=6583", "Ring of stone", "type=item&id=6583&"),
+            ("music=3170", "7th Realm", "search=7th%20Realm&"),
+            ("models=5409", "", ""),
+        ];
+        for (start, name, wiki) in list {
+            let (p, id) = start.split_once('=').unwrap();
+            h.app.go(Page::parse(p).unwrap(), Some(id.parse().unwrap()));
+            h.settle();
+            let at = frame(&mut h, "Wiki", vec![]).0;
+            assert_eq!(at.len(), !wiki.is_empty() as usize, "{start}");
+            let Some(at) = at.first() else { continue };
+            let urls = press(&mut h, *at, PointerButton::Primary);
+            assert!(urls.len() == 1 && urls[0].contains(wiki), "{start} {urls:?}");
+            if name.is_empty() {
+                continue;
+            }
+            // The same from the list on the left.
+            let row = frame(&mut h, name, vec![]).0.into_iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+            press(&mut h, row, PointerButton::Secondary);
+            let at = frame(&mut h, "Open wiki page", vec![]).0;
+            assert_eq!(at.len(), 1, "{start}");
+            assert_eq!(press(&mut h, at[0], PointerButton::Primary), urls, "{start}");
+        }
+    }
 }

@@ -90,6 +90,10 @@ impl Page {
             _ => "File",
         }
     }
+    /// Shown for things that have no name at all.
+    pub(crate) fn nameless(self, id: u32) -> String {
+        format!("{} {id}", self.single())
+    }
     fn is_list(self) -> bool {
         !matches!(self, Page::Home | Page::Search | Page::Favorites | Page::Dress | Page::Compare | Page::Export | Page::Settings)
     }

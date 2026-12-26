@@ -29,6 +29,8 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   parameters, with search, readable properties and links between them.
 - **Search everything** at once by name or number: all game data, music, sounds, models, sprites and
   textures. It can also look inside descriptions, options and quest requirements.
+- **Wiki links:** items, NPCs, objects, quests, achievements, transmogrifications and music open their page
+  on the [RuneScape Wiki](https://runescape.wiki), with the Wiki button or a right-click in any list.
 - **Categories:** filter items by type, worn slot or game group, NPCs by level, objects by action, quests by
   difficulty, length, series or age, and more. Filters combine, and the result can be exported.
 - **3D view** of every model, with textures, wireframe and a large view. Put it on a plain

@@ -41,6 +41,7 @@ pub struct Data {
     pub files: Vec<(u32, Vec<u8>)>,
     /// Can be put on.
     pub looks_worn: bool,
+    pub wiki: Option<String>,
 }
 pub struct Detail {
     pub page: Page,
@@ -267,6 +268,7 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
         json: String::new(),
         scene: None,
         looks_worn: false,
+        wiki: crate::wiki::of(c, page, id),
         camera: camera_for(c, page, id),
         looks: vec![],
         own: vec![],

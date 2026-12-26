@@ -49,6 +49,8 @@ pub enum Command {
     },
     /// Print one thing as JSON
     Show { kind: String, id: u32 },
+    /// Print the link to the RuneScape Wiki: items, npcs, objects, quests, achievements, transmogs or music
+    Wiki { kind: String, id: u32 },
     /// Export: all, one of the list kinds, or sprites, textures, models, sounds, music, raw:INDEX
     Export {
         what: String,
@@ -162,6 +164,10 @@ pub fn run(a: Args) -> Result<()> {
         Command::Show { kind: k, id } => {
             let k = kind(&k)?;
             println!("{}", serde_json::to_string_pretty(&c.readable(k, c.config(k, id)?))?);
+        }
+        Command::Wiki { kind: k, id } => {
+            let p = crate::gui::Page::parse(&k).filter(|p| crate::wiki::has(*p)).ok_or_else(|| anyhow!("the wiki has no pages for \"{k}\""))?;
+            println!("{}", crate::wiki::of(&c, p, id).ok_or_else(|| anyhow!("{k} {id} does not exist or has no name"))?);
         }
         Command::Export { what, ids, find, format, out } => {
             let f = format.as_deref();

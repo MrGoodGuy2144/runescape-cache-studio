@@ -412,6 +412,7 @@ impl App {
                     let g = ui.painter().layout_job(job);
                     ui.painter().galley(egui::pos2(r.left() + 52.0, r.center().y + y - g.size().y / 2.0), g, colour);
                 }
+                self.wiki_menu(&resp, ITEMS, *id, p.title());
                 let on = self.settings.favorites.has(&key, *id);
                 if star(ui, egui::pos2(r.right() - 16.0, r.center().y), resp.id, on, resp.hovered() || worn) {
                     self.settings.favorites.toggle(&key, *id, p.title());

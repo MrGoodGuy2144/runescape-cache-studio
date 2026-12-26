@@ -38,7 +38,7 @@ pub(super) fn title(ui: &mut egui::Ui, t: &str) {
 }
 
 pub(super) fn label_of(page: Page, row: &Row) -> String {
-    if row.title() == "(no name)" { format!("{} {}", page.single(), row.id) } else { row.title().to_string() }
+    if row.title() == "(no name)" { page.nameless(row.id) } else { row.title().to_string() }
 }
 /// A star that can be clicked. Empty ones are only shown when asked.
 pub(super) fn star(ui: &mut egui::Ui, at: egui::Pos2, id: egui::Id, on: bool, show: bool) -> bool {
@@ -359,6 +359,7 @@ impl App {
                 if sub {
                     p.text(egui::pos2(x, r.center().y + 9.0), egui::Align2::LEFT_CENTER, &row.internal, egui::FontId::proportional(11.0), v.weak_text_color());
                 }
+                self.wiki_menu(&resp, page, row.id, row.title());
                 let on = self.settings.favorites.has(&key, row.id);
                 if star(ui, egui::pos2(r.right() - 16.0, r.center().y), resp.id, on, resp.hovered() || selected == Some(row.id)) {
                     self.settings.favorites.toggle(&key, row.id, &label_of(page, row));
@@ -511,6 +512,13 @@ impl App {
             }
             if page == Page::Data(Kind::Item) && data.looks_worn && ui.button("Put on").on_hover_text("Show it on a character in the model viewer").clicked() {
                 self.try_on(id);
+            }
+            if let Some(url) = &data.wiki {
+                let r = ui.button("Wiki").on_hover_text(format!("Open its page on the RuneScape Wiki in your browser; right-click to copy the link\n{url}"));
+                if r.clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+                self.wiki_menu(&r, page, id, &data.title);
             }
             if !data.json.is_empty() && ui.button("Copy JSON").clicked() {
                 ui.ctx().copy_text(data.json.clone());
@@ -812,6 +820,26 @@ impl App {
     }
 
     /// A thing on a page that mixes kinds, with its star. True when it was clicked.
+    /// Right-click menu of anything the RuneScape Wiki may have a page about.
+    pub(super) fn wiki_menu(&mut self, r: &egui::Response, page: Page, id: u32, name: &str) {
+        if !crate::wiki::has(page) {
+            return;
+        }
+        r.context_menu(|ui| {
+            let Some(url) = crate::wiki::link(page, id, name) else {
+                ui.label(RichText::new("Without a name there is no wiki page").weak());
+                return;
+            };
+            if ui.button("Open wiki page").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+            }
+            if ui.button("Copy wiki link").clicked() {
+                ui.ctx().copy_text(url);
+                self.say("Copied", false);
+            }
+        });
+    }
+
     pub(super) fn tile(&mut self, ui: &mut egui::Ui, page: Option<Page>, kind: &str, id: u32, name: &str, below: &str) -> bool {
         let (r, resp) = ui.allocate_exact_size(vec2(260.0, 48.0), Sense::click());
         if !ui.is_rect_visible(r) {
@@ -831,6 +859,9 @@ impl App {
             job.wrap = egui::text::TextWrapping::truncate_at_width(width);
             let g = ui.painter().layout_job(job);
             ui.painter().galley(egui::pos2(x, r.center().y + y - g.size().y / 2.0), g, colour);
+        }
+        if let Some(p) = page {
+            self.wiki_menu(&resp, p, id, name);
         }
         let on = self.settings.favorites.has(kind, id);
         if star(ui, egui::pos2(r.right() - 17.0, r.center().y), resp.id, on, resp.hovered()) {
