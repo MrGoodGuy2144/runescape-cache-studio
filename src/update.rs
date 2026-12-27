@@ -3,6 +3,8 @@ use anyhow::{Context, Result};
 use std::time::Duration;
 
 const LATEST: &str = "https://api.github.com/repos/MrGoodGuy2144/runescape-cache-studio/releases/latest";
+/// The project itself.
+pub const HOME: &str = "https://github.com/MrGoodGuy2144/runescape-cache-studio";
 /// The page where it can be downloaded.
 pub const PAGE: &str = "https://github.com/MrGoodGuy2144/runescape-cache-studio/releases/latest";
 

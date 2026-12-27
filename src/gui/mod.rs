@@ -878,6 +878,9 @@ impl App {
             ui.label(RichText::new("RuneScape").size(19.0).strong().color(accent(ui)));
             ui.label(RichText::new("Cache Studio").size(13.0).weak());
             ui.add_space(8.0);
+            egui::Panel::bottom("project").resizable(false).show_separator_line(false).frame(egui::Frame::new().inner_margin(egui::Margin { left: 10, top: 6, ..Default::default() })).show(ui, |ui| {
+                ui.hyperlink_to("GitHub page", crate::update::HOME).on_hover_text(crate::update::HOME);
+            });
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let files = Page::Files(match self.page { Page::Files(i) => i, _ => 2 });
@@ -894,7 +897,7 @@ impl App {
                     }
                     for p in list {
                         let on = p == self.page;
-                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 23.0), egui::Sense::click());
                         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, p.title()));
                         let v = ui.visuals();
                         if on {

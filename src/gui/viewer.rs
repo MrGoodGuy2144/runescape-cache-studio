@@ -117,7 +117,7 @@ pub struct Viewer {
     users_task: Option<Task<Result<Named>>>,
     find: String,
     pub playing: bool,
-    speed: f32,
+    pub speed: f32,
     pub time: f32,
     /// Seconds for the particles of things that do not move.
     clock: f32,
@@ -188,7 +188,7 @@ impl Viewer {
         self.feet_task.is_some() || self.look_task.is_some() || self.anim_task.is_some() || self.fit_task.is_some() || self.users_task.is_some() || self.act.as_ref().is_some_and(|a| a.task.is_some())
     }
     /// What moves the model now.
-    fn motion(&self) -> Option<Arc<dyn Motion>> {
+    pub fn motion(&self) -> Option<Arc<dyn Motion>> {
         match &self.act {
             Some(a) => Some(a.show.clone()),
             None => self.anim.clone().map(|a| a as Arc<dyn Motion>),
@@ -473,11 +473,18 @@ impl Viewer {
         if let Some(a) = pose {
             ui.horizontal(|ui| {
                 ui.spacing_mut().slider_width = (ui.available_width() - 230.0).clamp(80.0, 700.0);
-                let was = self.time;
-                if ui.add(egui::Slider::new(&mut self.time, 0.0..=(a.length() - 0.001)).show_value(false)).dragged() {
+                // The slider keeps its number within its range. That must not touch the time while it
+                // plays: slow movements would never get past the last moment.
+                let end = a.length() - 0.001;
+                let at = self.time.min(end);
+                let mut to = at;
+                if ui.add(egui::Slider::new(&mut to, 0.0..=end).show_value(false)).dragged() {
                     self.playing = false;
                 }
-                self.pulled += self.time - was;
+                if to != at {
+                    self.pulled += to - self.time;
+                    self.time = to;
+                }
                 ui.label(RichText::new(format!("{:.2} / {:.2} s", self.time, a.length())).monospace().size(12.0));
                 egui::ComboBox::from_id_salt("speed").width(60.0).selected_text(format!("{} x", self.speed)).show_ui(ui, |ui| {
                     for s in [0.1, 0.25, 0.5, 1.0, 1.5, 2.0] {

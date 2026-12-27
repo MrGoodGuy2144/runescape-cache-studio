@@ -1133,6 +1133,56 @@ mod tests {
         }
     }
 
+    /// Slow movements on a quick screen go on from their end to their start without a stop.
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn slow_loops() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        h.app.go(Page::parse("npcs").unwrap(), Some(1));
+        h.settle();
+        // The slider begins under the time. Using it stops the movement, and it keeps the keyboard.
+        let time = |h: &Hand| { let v = &h.app.detail.as_ref().unwrap().viewer; (v.time, v.playing) };
+        let long = h.app.detail.as_ref().unwrap().viewer.motion().unwrap().length();
+        let play = h.the("1 x");
+        let mut seen = vec![];
+        for x in [330.0, 260.0] {
+            let from = pos2(play.x - x, play.y);
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            h.frame(vec![Event::PointerMoved(from)]);
+            h.frame(vec![button(from, true)]);
+            h.frame(vec![Event::PointerMoved(from + vec2(20.0, 0.0))]);
+            h.frame(vec![button(from + vec2(20.0, 0.0), false)]);
+            seen.push(time(&h));
+        }
+        assert!(!seen[0].1 && !seen[1].1 && seen[0].0 + 0.05 < seen[1].0 && seen[1].0 < long, "{seen:?} at {play:?}");
+        let mut now = h.begin.elapsed().as_secs_f64() + 1.0;
+        for rate in [60.0, 144.0, 240.0, 500.0] {
+            for speed in [0.1, 0.25, 1.0] {
+                let v = &mut h.app.detail.as_mut().unwrap().viewer;
+                let long = v.motion().unwrap().length();
+                (v.speed, v.playing, v.time) = (speed, true, long - 0.01);
+                let step = speed / rate as f32;
+                let mut was = long - 0.01;
+                for i in 0..(0.02 / step) as usize + 3 {
+                    now += 1.0 / rate;
+                    let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Default::default(), vec2(1280.0, 800.0))), time: Some(now), ..Default::default() };
+                    let app = &mut h.app;
+                    h.ctx.run_ui(input, |ui| app.frame(ui)).textures_delta.clear();
+                    let time = h.app.detail.as_ref().unwrap().viewer.time;
+                    let gone = (time - was).rem_euclid(long);
+                    // The first frame comes after a pause.
+                    assert!(i == 0 || (gone - step).abs() < step * 0.1 + 1e-5, "{rate} frames, {speed} x: from {was} to {time} of {long}");
+                    was = time;
+                }
+                assert!(was < 0.1, "{rate} frames, {speed} x: still at {was}");
+            }
+        }
+    }
+
     #[test]
     #[ignore = "needs a game cache: set RSCT_CACHE"]
     fn favorites_and_export() {
@@ -1432,6 +1482,9 @@ mod tests {
         let app = App::new(&ctx, s, false);
         let mut h = Hand { ctx, app, begin: Instant::now() };
         h.settle();
+        let at = h.look("GitHub page", vec![]).0;
+        assert_eq!(at.len(), 1);
+        assert_eq!(h.press(at[0], PointerButton::Primary), [crate::update::HOME]);
         let list = [
             ("items=4151", "Abyssal whip", "type=item&id=4151&name=Abyssal%20whip"),
             ("npcs=2745", "", "type=npc&id=2745&"),
