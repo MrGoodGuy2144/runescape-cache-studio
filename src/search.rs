@@ -50,6 +50,16 @@ impl Query {
         hits.sort_unstable();
         (hits.iter().map(|h| h.4).collect(), hits.first().map_or(u8::MAX, |h| h.0), all)
     }
+    /// Positions of the newest rows, also without a text, and how many there are in all. Files have a
+    /// date. Game data has none, but there new things get the next free number.
+    pub fn newest(&self, rows: &[Row], most: usize) -> (Vec<u32>, usize) {
+        // Without a text, things without any name say nothing, unless the whole list is like that.
+        let named = |r: &Row| !r.name.is_empty() || !r.internal.is_empty();
+        let all = !self.text.is_empty() || !rows.iter().any(named);
+        let mut v: Vec<_> = rows.iter().enumerate().filter(|(_, r)| (all || named(r)) && self.fits(r)).map(|(i, r)| (r.date.map(|d| d / 86400), r.id, i as u32)).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        (v.iter().take(most).map(|x| x.2).collect(), v.len())
+    }
     fn in_text(&self, s: &str) -> bool {
         let s = s.to_lowercase();
         self.words.iter().all(|w| s.contains(w))
@@ -71,8 +81,9 @@ pub struct Inside {
     pub title: String,
     pub place: String,
 }
-/// Things with the words in the text of a property though not in their name: the first ones and the number of all.
-pub fn inside(c: &Cache, kind: Kind, q: &Query, most: usize, stop: &AtomicBool) -> Result<(Vec<Inside>, usize)> {
+/// Things with the words in the text of a property though not in their name: the first or newest ones
+/// and the number of all.
+pub fn inside(c: &Cache, kind: Kind, q: &Query, newest: bool, most: usize, stop: &AtomicBool) -> Result<(Vec<Inside>, usize)> {
     if q.text.is_empty() {
         return Ok((vec![], 0));
     }
@@ -90,6 +101,9 @@ pub fn inside(c: &Cache, kind: Kind, q: &Query, most: usize, stop: &AtomicBool) 
         })
         .collect();
     hits.sort_by_key(|h| h.0);
+    if newest {
+        hits.reverse();
+    }
     let all = hits.len();
     let show = |(id, m): (u32, Map<String, Value>)| {
         // The readable form has names in place of parameter numbers.
@@ -135,6 +149,24 @@ mod tests {
         assert_eq!(ids("77", 9), (vec![77], 0, 1));
         assert_eq!(ids("whip old", 9), (vec![1], 4, 1));
         assert_eq!(ids("", 9), (vec![], u8::MAX, 0));
+    }
+
+    #[test]
+    fn newest_first() {
+        let row = |id, name: &str, date| Row { date, ..Row::new(id, name.into(), String::new(), String::new()) };
+        let ids = |rows: &[Row], t: &str, n| {
+            let (v, all) = Query::new(t).newest(rows, n);
+            (v.iter().map(|i| rows[*i as usize].id).collect::<Vec<_>>(), all)
+        };
+        let files = [row(1, "Old", None), row(2, "Filled gap", Some(900_000)), row(3, "Older", Some(500_002)), row(4, "", Some(900_000)), row(5, "Gap", Some(500_001))];
+        assert_eq!(ids(&files, "", 3), (vec![2, 5, 3], 4));
+        assert_eq!(ids(&files, "gap", 9), (vec![2, 5], 2));
+        assert_eq!(ids(&files, "4", 9), (vec![4], 1));
+        let nameless = [row(1, "", None), row(2, "", None)];
+        assert_eq!(ids(&nameless, "", 9), (vec![2, 1], 2));
+        for (s, d) in [(0, "1 Jan 1970"), (951_782_400, "29 Feb 2000"), (1_796_902_852, "10 Dec 2026"), (1_798_761_599, "31 Dec 2026"), (1_798_761_600, "1 Jan 2027")] {
+            assert_eq!(crate::core::day(s), d);
+        }
     }
 
     #[test]

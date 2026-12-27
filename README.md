@@ -28,11 +28,14 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 - **Game data:** items, NPCs, objects, quests, achievements, visual effects, enums, structs and
   parameters, with search, readable properties and links between them.
 - **Search everything** at once by name or number: all game data, music, sounds, models, sprites and
-  textures. It can also look inside descriptions, options and quest requirements.
+  textures. It can also look inside descriptions, options and quest requirements,
+  and "Newest" shows what was added to the game last.
 - **Wiki links:** items, NPCs, objects, quests, achievements, transmogrifications and music open their page
   on the [RuneScape Wiki](https://runescape.wiki), with the Wiki button or a right-click in any list.
+- **History:** go back and forward as in a browser; right-click the arrows to jump to any item, track or other thing you opened before.
 - **Categories:** filter items by type, worn slot or game group, NPCs by level, objects by action, quests by
-  difficulty, length, series or age, and more. Filters combine, and the result can be exported.
+  status (enabled or disabled), difficulty, length, series or age, and more. Filters combine, and the result can be exported.
+  Achievements can also be sorted by RuneScore.
 - **3D view** of every model, with textures, wireframe and a large view. Put it on a plain
   colour or any of the game's own grounds, with one of the game's skies behind it and a tile grid if you like.
 - **Model viewer:** dress a man or woman in anything the game has, with the right stance for the weapon.
@@ -47,12 +50,13 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   rest a puff of smoke is added. The files do not say which item belongs to which form, so that list
   is part of the program; guesses are marked.
 - **Save models** as GLB (Blender, also with bones and animation), STL (3D printing), a
-  transparent PNG or a looping GIF, with the frames per second, size, quality, speed, camera turn and
-  transparent background from the settings. Sparks, smoke and glows of models are shown too, and can be switched off.
+  picture or a looping GIF. The gear next to the save menu, or the settings, have the file type (PNG, WebP or JPG), shape, size up to 5000 pixels and background of
+  pictures, and the frames per second, size, quality, speed, turning (the camera or the model) and transparent background of GIFs. Sparks, smoke and glows of models are shown too, and can be switched off.
   The quality of the view can be set from fast to best. The graphics card draws it (OpenGL 3.3 or
   OpenGL ES 3); without a suitable one the processor draws the same pictures, only slower.
 - **Music:** all titled tracks with a player. Save as OGG, FLAC or WAV with tags.
-- **Sound effects, sprites, textures** and every raw file.
+- **Sound effects, sprites, textures** and every raw file. Many sprites are pieces of a larger picture, such as
+  login screens, maps and buttons; one click puts them together.
 - **What changed:** save a snapshot, compare after an update, or compare two cache folders.
 - **Favorites:** star anything, also floors and skies, and find it again on one page.
 - **Export** everything at once, your favorites, or one kind in bulk: JSON, CSV, PNG, GLB, OGG/FLAC/WAV or raw files.
@@ -74,6 +78,7 @@ Drag to turn a model, right-drag to move it, scroll to zoom.
     runescape-cache-studio list items whip
     runescape-cache-studio list items --category Potions   (--category ? shows all categories)
     runescape-cache-studio search "abyssal whip"      (--inside also looks at descriptions)
+    runescape-cache-studio search --newest            (the newest things of every kind)
     runescape-cache-studio show item 4151
     runescape-cache-studio --download export music --format flac --out Music
     runescape-cache-studio snapshot before-update

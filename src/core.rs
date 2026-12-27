@@ -153,6 +153,31 @@ pub struct FileInfo {
     pub entries: Vec<u32>,
 }
 
+impl FileInfo {
+    /// When this file was added or last changed, in seconds since 1970. Old files have a counter instead.
+    pub fn date(&self) -> Option<u32> {
+        Some(self.version).filter(|v| *v > 1_000_000_000)
+    }
+}
+/// A moment in seconds since 1970 as a day, such as 9 Dec 2026.
+pub fn day(seconds: u32) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let leap = |y: u32| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let (mut d, mut y, mut m) = (seconds / 86400, 1970, 0);
+    while d >= 365 + leap(y) as u32 {
+        d -= 365 + leap(y) as u32;
+        y += 1;
+    }
+    loop {
+        let n = [31, 28 + leap(y) as u32, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m];
+        if d < n {
+            return format!("{} {} {y}", d + 1, MONTHS[m]);
+        }
+        d -= n;
+        m += 1;
+    }
+}
+
 /// Lists every file of one index.
 #[derive(Clone, Debug, Default)]
 pub struct RefTable {

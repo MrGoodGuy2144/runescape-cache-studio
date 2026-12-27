@@ -552,6 +552,148 @@ pub fn stl(m: &Model, pose: Option<&[([f32; 3], [f32; 3])]>) -> Result<Vec<u8>> 
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum PictureKind {
+    #[default]
+    Png,
+    Webp,
+    Jpg,
+}
+impl PictureKind {
+    pub const ALL: [(Self, &str, &str); 3] = [
+        (Self::Png, "PNG", "Exact, can be transparent, and every program opens it"),
+        (Self::Webp, "WebP", "Exact and can be transparent, in a smaller file; some older programs cannot open it"),
+        (Self::Jpg, "JPG", "The smallest files, but not exact and never transparent"),
+    ];
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Webp => "webp",
+            Self::Jpg => "jpg",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        Self::ALL.into_iter().find(|k| k.0 == self).map_or("", |k| k.1)
+    }
+}
+/// What is behind the model in a picture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Behind {
+    /// Floor and sky, and nothing where there is none.
+    #[default]
+    Around,
+    /// The same, on the plain background of the window.
+    Shown,
+    Nothing,
+    Colour,
+}
+impl Behind {
+    pub const ALL: [(Self, &str, &str); 4] = [
+        (Self::Around, "Floor and sky", "Those chosen for the 3D view; transparent where there are none"),
+        (Self::Shown, "As shown", "With the floor and sky of the 3D view, or its plain background"),
+        (Self::Nothing, "Transparent", "Only the model, even when the 3D view has a floor or sky"),
+        (Self::Colour, "One colour", "Only the model, on the colour next to this"),
+    ];
+}
+/// How pictures are saved.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PictureLook {
+    pub kind: PictureKind,
+    /// Of JPG files, up to 100.
+    pub quality: u8,
+    /// Width to height.
+    pub shape: [u32; 2],
+    /// The longer side.
+    pub size: u32,
+    /// Samples per side of a pixel.
+    pub smooth: u32,
+    pub behind: Behind,
+    pub colour: [u8; 3],
+    /// Without the empty space around the model.
+    pub cut: bool,
+}
+impl Default for PictureLook {
+    fn default() -> Self {
+        Self { kind: PictureKind::Png, quality: 90, shape: [1, 1], size: 1600, smooth: 2, behind: Behind::Around, colour: [255; 3], cut: false }
+    }
+}
+impl PictureLook {
+    pub const SIZES: [u32; 7] = [500, 1000, 1600, 1920, 2560, 3840, 5000];
+    pub const SHAPES: [([u32; 2], &str); 5] = [([1, 1], "Square"), ([4, 3], "4:3"), ([16, 9], "Wide 16:9"), ([3, 4], "3:4"), ([9, 16], "Tall 9:16")];
+    pub const SMOOTH: [(u32, &str, &str); 3] = [(1, "Hard", "Every point is the model or not, with steps along the edges"), (2, "Smooth", "Good for most pictures"), (4, "Smoothest", "Takes longer to save")];
+    pub const QUALITIES: [(u8, &str); 3] = [(75, "Small file"), (90, "Normal"), (100, "Best")];
+    /// Width and height, also when something strange stands in the settings file.
+    pub fn sides(&self) -> [usize; 2] {
+        let long = self.size.clamp(16, 8000) as u64;
+        let most = self.shape[0].max(self.shape[1]).max(1) as u64;
+        self.shape.map(|s| (long * s as u64 / most).max(16) as usize)
+    }
+}
+
+/// The colour comes behind everything that is see-through.
+fn fill(img: &mut Img, back: [u8; 3]) {
+    for p in img.px.as_chunks_mut::<4>().0 {
+        let a = p[3] as u32;
+        (0..3).for_each(|c| p[c] = ((p[c] as u32 * a + back[c] as u32 * (255 - a)) / 255) as u8);
+        p[3] = 255;
+    }
+}
+/// Only the part with something in it, and a little space around that.
+fn cut(img: Img) -> Img {
+    let there = |x: usize, y: usize| img.px[(y * img.w + x) * 4 + 3] > 0;
+    let (mut lo, mut hi) = ([img.w, img.h], [0, 0]);
+    for y in 0..img.h {
+        if let Some(a) = (0..img.w).find(|x| there(*x, y)) {
+            let b = (0..img.w).rfind(|x| there(*x, y)).unwrap_or(a);
+            lo = [lo[0].min(a), lo[1].min(y)];
+            hi = [hi[0].max(b + 1), y + 1];
+        }
+    }
+    if hi[1] == 0 {
+        return img;
+    }
+    let edge = img.w.max(img.h) / 100;
+    let (x0, y0) = (lo[0].saturating_sub(edge), lo[1].saturating_sub(edge));
+    let (x1, y1) = ((hi[0] + edge).min(img.w), (hi[1] + edge).min(img.h));
+    let mut out = Img::new(x1 - x0, y1 - y0);
+    for (y, line) in out.px.chunks_exact_mut((x1 - x0) * 4).enumerate() {
+        let from = ((y0 + y) * img.w + x0) * 4;
+        line.copy_from_slice(&img.px[from..from + line.len()]);
+    }
+    out
+}
+/// A single picture of the model, in the position and with the particles of this moment.
+/// `back` is the plain background of the window.
+#[allow(clippy::too_many_arguments)]
+pub fn picture(s: &Scene, pose: Option<&[([f32; 3], [f32; 3])]>, dots: &[crate::particles::Sprite], cam: &Camera, how: PictureLook, back: [u8; 3], around: &Backdrop) -> Result<Vec<u8>> {
+    let [w, h] = how.sides();
+    let mut img = s.render_posed(w, h, cam, how.smooth.clamp(1, 4) as usize, pose, dots);
+    if matches!(how.behind, Behind::Around | Behind::Shown) {
+        around.paint(&mut img, s, cam);
+    }
+    if how.cut {
+        img = cut(img);
+    }
+    match how.behind {
+        Behind::Colour => fill(&mut img, how.colour),
+        Behind::Shown => fill(&mut img, back),
+        _ if how.kind == PictureKind::Jpg => fill(&mut img, back),
+        _ => {}
+    }
+    let (w, h) = (img.w as u32, img.h as u32);
+    let mut out = vec![];
+    match how.kind {
+        PictureKind::Png => return img.png(),
+        PictureKind::Webp => image::codecs::webp::WebPEncoder::new_lossless(&mut out).encode(&img.px, w, h, image::ExtendedColorType::Rgba8)?,
+        PictureKind::Jpg => {
+            let rgb: Vec<u8> = img.px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, how.quality.clamp(1, 100)).encode(&rgb, w, h, image::ExtendedColorType::Rgb8)?
+        }
+    }
+    Ok(out)
+}
+
 /// How moving pictures are made.
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -565,6 +707,8 @@ pub struct GifLook {
     pub speed: f32,
     /// The camera goes round once, while the animation repeats as often as fits.
     pub turn: bool,
+    /// Not the camera goes round but the model, before a floor and sky that stand still.
+    pub spin: bool,
     /// Seconds that takes, about.
     pub turn_seconds: f32,
     /// Start again at the end.
@@ -577,7 +721,7 @@ pub struct GifLook {
 }
 impl Default for GifLook {
     fn default() -> Self {
-        Self { fps: 25, size: 500, quality: GifQuality::Normal, speed: 1.0, turn: false, turn_seconds: 4.0, repeat: true, transparent: false, go: Default::default() }
+        Self { fps: 25, size: 500, quality: GifQuality::Normal, speed: 1.0, turn: false, spin: false, turn_seconds: 4.0, repeat: true, transparent: false, go: Default::default() }
     }
 }
 impl GifLook {
@@ -631,9 +775,10 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
     let mut length = if turn { how.turn_time(once) } else { once.unwrap_or(crate::particles::LOOP) };
     let path = (go == Travel::Past).then(|| travel::Path::new(s, cam, 1.0, speed));
     let mut far = speed.map(|v| v * length);
+    let spin = turn && how.spin;
     if let Some(p) = &path {
         length = p.length() / speed[0].hypot(speed[1]);
-    } else if let (Travel::Across, Some(unit), false) = (go, around.repeat(), how.transparent) {
+    } else if let (Travel::Across, Some(unit), false) = (go, around.repeat(), how.transparent || spin) {
         // A few more steps when the ground then fits to its beginning.
         let most = if turn { 1 } else { (8.0 / length) as usize };
         let (n, d) = whole(speed, length, unit, most);
@@ -662,12 +807,17 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
             all_or_nothing(&mut img);
             return img;
         }
-        around.paint(&mut img, s, &turned);
-        for p in img.px.as_chunks_mut::<4>().0 {
-            let a = p[3] as u32;
-            (0..3).for_each(|c| p[c] = ((p[c] as u32 * a + back[c] as u32 * (255 - a)) / 255) as u8);
-            p[3] = 255;
-        }
+        // A model that turns looks as if the camera went round it; only what is behind stays.
+        let ground = match go {
+            // It then runs in a circle, back to where it began.
+            Travel::Across => {
+                let (sin, cos) = (k * std::f32::consts::TAU).sin_cos();
+                [far[0] * sin + far[1] * (1.0 - cos), far[1] * sin - far[0] * (1.0 - cos)].map(|v| v / std::f32::consts::TAU)
+            }
+            _ => cam.ground,
+        };
+        around.paint(&mut img, s, &if spin { Camera { ground, ..*cam } } else { turned });
+        fill(&mut img, back);
         img
     };
     // One set of colours for the whole film is calmer; one for each picture is closer.
@@ -814,6 +964,43 @@ mod tests {
         }
     }
     #[test]
+    fn pictures_as_asked() {
+        let v = |x: f32, y: f32| crate::model::Vertex { pos: [x, y, 0.0], normal: [0.3, 0.2, -1.0], hsl: 960, alpha: 255, ..Default::default() };
+        let part = crate::model::Part { material: -1, index: vec![0, 1, 2] };
+        let s = Scene::new(Model { verts: vec![v(-50.0, 0.0), v(50.0, 0.0), v(0.0, 90.0)], parts: vec![part], ..Default::default() }, Default::default());
+        let sky = Backdrop { floor: None, sky: Some(std::sync::Arc::new(crate::backdrop::Sky::Plain([1, 2, 250]))), grid: false };
+        let small = PictureLook { size: 160, ..Default::default() };
+        let make = |how: PictureLook, around: &Backdrop| {
+            let d = picture(&s, None, &[], &Camera::default(), how, [9, 8, 7], around).unwrap();
+            let kind = image::guess_format(&d).unwrap();
+            assert!(kind.extensions_str().contains(&how.kind.ext()), "{kind:?}");
+            image::load_from_memory(&d).unwrap().to_rgba8()
+        };
+        let none = Backdrop::default();
+        // As it was before there were settings.
+        let plain = make(small, &none);
+        assert!(plain.as_raw() == &s.render(160, 160, &Camera::default(), 2).px && plain.dimensions() == (160, 160));
+        for (shape, size) in [([16, 9], (160, 90)), ([9, 16], (90, 160)), ([0, 0], (16, 16))] {
+            assert_eq!(make(PictureLook { shape, ..small }, &none).dimensions(), size);
+        }
+        let corner = |behind, kind, around: &Backdrop| make(PictureLook { behind, kind, colour: [250, 20, 30], ..small }, around).get_pixel(0, 0).0;
+        for kind in [PictureKind::Png, PictureKind::Webp] {
+            assert_eq!(corner(Behind::Around, kind, &none)[3], 0);
+            assert_eq!(corner(Behind::Around, kind, &sky), [1, 2, 250, 255]);
+            assert_eq!(corner(Behind::Shown, kind, &none), [9, 8, 7, 255]);
+            assert_eq!(corner(Behind::Nothing, kind, &sky)[3], 0);
+            assert_eq!(corner(Behind::Colour, kind, &sky), [250, 20, 30, 255]);
+        }
+        let near = |a: [u8; 4], b: [u8; 3]| (0..3).all(|i| a[i].abs_diff(b[i]) < 6);
+        assert!(near(corner(Behind::Nothing, PictureKind::Jpg, &sky), [9, 8, 7]) && near(corner(Behind::Colour, PictureKind::Jpg, &none), [250, 20, 30]));
+        // Cut off: all of the model is left, and one point of space.
+        let less = make(PictureLook { cut: true, ..small }, &none);
+        let count = |i: &image::RgbaImage| i.pixels().filter(|p| p.0[3] > 0).count();
+        assert!(count(&less) == count(&plain) && less.width() < 160 && less.height() < 160);
+        assert!((0..less.width()).all(|x| less.get_pixel(x, 0).0[3] == 0) && (0..less.width()).any(|x| less.get_pixel(x, 1).0[3] > 0));
+        assert_eq!(make(PictureLook { cut: true, ..small }, &sky).dimensions(), (160, 160), "a sky is not empty");
+    }
+    #[test]
     fn slower_gifs_last_longer() {
         use image::AnimationDecoder;
         /// Moves to the right, one step in each second.
@@ -842,6 +1029,30 @@ mod tests {
             assert_eq!(f.len(), n);
             assert!(f[0].buffer() == f[n / 2 - 1].buffer() && f[0].buffer() != f[n / 2 + 1].buffer(), "the step comes in the middle");
         }
+    }
+    #[test]
+    fn the_model_turns_or_the_camera() {
+        use image::AnimationDecoder;
+        let v = |x: f32, y: f32| crate::model::Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, -1.0], hsl: 960, alpha: 255, ..Default::default() };
+        let part = crate::model::Part { material: -1, index: vec![0, 1, 2] };
+        let s = Scene::new(Model { verts: vec![v(-60.0, 0.0), v(60.0, 0.0), v(0.0, 90.0)], parts: vec![part], ..Default::default() }, Default::default());
+        let film = |spin, around: &Backdrop, transparent| {
+            let how = GifLook { fps: 10, size: 120, spin, transparent, quality: GifQuality::Best, ..Default::default() };
+            let d = gif(&s, None, &Camera { pitch: 0.4, yaw: 0.3, ..Default::default() }, how, [9, 8, 7], around, false, &Progress::default()).unwrap();
+            image::codecs::gif::GifDecoder::new(std::io::Cursor::new(d)).unwrap().into_frames().collect_frames().unwrap()
+        };
+        let floor = Backdrop { grid: true, ..Default::default() };
+        // The model itself looks the same both ways.
+        let (a, b) = (film(false, &floor, true), film(true, &floor, true));
+        assert!(a.len() == 40 && a.iter().zip(&b).all(|(a, b)| a.buffer() == b.buffer()));
+        // Beside it, where no picture has the model, the floor turns or stands still.
+        let near = |x: i32, y: i32| (-3..=3).flat_map(move |dx| (-3..=3).map(move |dy| (x + dx, y + dy))).filter(|(x, y)| (0..120).contains(x) && (0..120).contains(y));
+        let model_there: Vec<bool> = (0..120 * 120).map(|i| a.iter().any(|f| f.buffer().get_pixel(i % 120, i / 120).0[3] > 0)).collect();
+        let beside: Vec<_> = (0..120 * 120).map(|i| (i % 120, i / 120)).filter(|(x, y)| near(*x, *y).all(|(x, y)| !model_there[(y * 120 + x) as usize])).map(|(x, y)| (x as u32, y as u32)).collect();
+        let moves = |f: &[image::Frame]| f.iter().filter(|x| beside.iter().any(|(px, py)| x.buffer().get_pixel(*px, *py).0.iter().zip(f[0].buffer().get_pixel(*px, *py).0).any(|(a, b)| a.abs_diff(b) > 12))).count();
+        let (camera, model) = (film(false, &floor, false), film(true, &floor, false));
+        assert!(moves(&camera) > 30 && moves(&model) == 0, "{} {} at {} points", moves(&camera), moves(&model), beside.len());
+        assert!(model[0].buffer() != model[10].buffer());
     }
     #[test]
     fn runs_over_the_ground() {
@@ -874,6 +1085,12 @@ mod tests {
         assert_eq!(f.len(), 12);
         assert!((0..12).all(|i| differ(&f[i], &f[(i + 1) % 12]) > 50));
         assert!(film(Travel::Spot, &floor, false).windows(2).all(|w| differ(&w[0], &w[1]) == 0));
+        // Turning while it runs: in a circle, without a jump at the end.
+        let how = GifLook { fps: 20, size: 120, go: (Travel::Across, [0.0, -512.0 / 0.6]), turn: true, spin: true, turn_seconds: 3.0, ..Default::default() };
+        let d = gif(&s, Some((&Still, &rest)), &Camera { pitch: 0.4, ..Default::default() }, how, [9, 8, 7], &floor, false, &Progress::default()).unwrap();
+        let f = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(d)).unwrap().into_frames().collect_frames().unwrap();
+        let steps: Vec<_> = (0..f.len()).map(|i| differ(&f[i], &f[(i + 1) % f.len()])).collect();
+        assert!(steps.iter().all(|s| *s > 50) && steps[f.len() - 1] < steps.iter().max().unwrap() * 3 / 2, "{steps:?}");
         // It comes and goes.
         let f = film(Travel::Past, &Backdrop::default(), true);
         let seen: Vec<_> = f.iter().map(|f| f.buffer().pixels().filter(|p| p.0[3] > 0).count()).collect();

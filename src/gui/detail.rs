@@ -3,6 +3,7 @@ use super::work::{Task, camera_for, take, to_texture};
 use super::Page;
 use super::stage::Stage;
 use super::viewer::{Act, Named, Shown, Viewer};
+use crate::whole::{Pieces, Whole};
 use crate::anim::Motion;
 use crate::cache::{Cache, Kind, var_type};
 use crate::core::{guess_ext, idx};
@@ -38,6 +39,8 @@ pub struct Data {
     own: Named,
     act: Option<Act>,
     pub images: Vec<Img>,
+    /// The picture a sprite is a piece of.
+    pub whole: Option<Whole>,
     pub files: Vec<(u32, Vec<u8>)>,
     /// Can be put on.
     pub looks_worn: bool,
@@ -54,6 +57,9 @@ pub struct Detail {
     play: bool,
     pub textures: Vec<egui::TextureHandle>,
     pub frame: usize,
+    /// Shows the whole picture instead of the piece.
+    pub whole: bool,
+    pub whole_texture: Option<egui::TextureHandle>,
     pub entry: usize,
     pub find: String,
 }
@@ -274,6 +280,7 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
         own: vec![],
         act: None,
         images: vec![],
+        whole: None,
         files: vec![],
     };
     let info = |d: &mut Data, k: &str, v: String| d.lines.push(Line { depth: 0, key: k.into(), value: v, link: None, colour: None });
@@ -373,7 +380,7 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
                 if let Some(x) = x {
                     info(&mut d, &format!("{k}: animation"), format!("{}  ({})", c.internal("animation", x.player).unwrap_or_default(), x.player));
                     if let Some(e) = x.effect_for(0) {
-                        d.lines.push(link(&format!("{k}: effect"), format!("{}  ({e})", c.internal("effect", e).unwrap_or_default()), (Page::Data(Kind::Effect), e)));
+                        d.lines.push(link(&format!("{k}: effect"), format!("{}  ({e})", c.name_of("effect", e as i64).unwrap_or_default()), (Page::Data(Kind::Effect), e)));
                     }
                 }
             }
@@ -406,6 +413,7 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
         Page::Sprites => {
             d.internal = c.internal("sprite", id).unwrap_or_default();
             d.images = c.sprite(id)?;
+            d.whole = Pieces::new(c).whole(c, id);
             let n = d.images.len().to_string();
             info(&mut d, "pictures", n);
             if let Some(i) = d.images.first() {
@@ -462,6 +470,8 @@ impl Detail {
             play,
             textures: vec![],
             frame: 0,
+            whole: false,
+            whole_texture: None,
             entry: 0,
             find: String::new(),
         }

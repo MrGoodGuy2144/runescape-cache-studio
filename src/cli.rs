@@ -39,7 +39,11 @@ pub enum Command {
     },
     /// Search all game data, music, sounds, models, sprites and textures by name or number
     Search {
+        #[arg(required_unless_present = "newest", default_value = "")]
         text: String,
+        /// Newest things first, also without a text
+        #[arg(long)]
+        newest: bool,
         /// Also look at the text of properties, such as descriptions
         #[arg(long)]
         inside: bool,
@@ -134,7 +138,7 @@ pub fn run(a: Args) -> Result<()> {
                 println!("{}\t{}\t{}\t{}", r.id, r.name, r.internal, r.note);
             }
         }
-        Command::Search { text, inside, most } => {
+        Command::Search { text, newest, inside, most } => {
             use rayon::prelude::*;
             let q = crate::search::Query::new(&text);
             let pages = crate::gui::Page::lists();
@@ -142,9 +146,15 @@ pub fn run(a: Args) -> Result<()> {
             for (p, rows) in pages.iter().zip(lists) {
                 match rows {
                     Ok(rows) => {
-                        let (best, _, all) = q.best(&rows, most);
+                        let (best, all) = if newest {
+                            q.newest(&rows, most)
+                        } else {
+                            let (best, _, all) = q.best(&rows, most);
+                            (best, all)
+                        };
                         for r in best.iter().map(|i| &rows[*i as usize]) {
-                            println!("{}\t{}\t{}\t{}\t{}", p.key(), r.id, r.name, r.internal, r.note);
+                            let date = r.date.filter(|_| newest).map(|d| format!("\t{}", crate::core::day(d))).unwrap_or_default();
+                            println!("{}\t{}\t{}\t{}\t{}{date}", p.key(), r.id, r.name, r.internal, r.note);
                         }
                         if all > best.len() {
                             eprintln!("{}: {} of {all} shown", p.key(), best.len());
@@ -154,7 +164,7 @@ pub fn run(a: Args) -> Result<()> {
                 }
             }
             for k in Kind::ALL.into_iter().filter(|_| inside) {
-                let (list, all) = crate::search::inside(&c, k, &q, most, &Default::default())?;
+                let (list, all) = crate::search::inside(&c, k, &q, newest, most, &Default::default())?;
                 list.iter().for_each(|x| println!("{}\t{}\t{}\t\t{}", k.key(), x.id, x.title, x.place));
                 if all > list.len() {
                     eprintln!("inside {}: {} of {all} shown", k.key(), list.len());

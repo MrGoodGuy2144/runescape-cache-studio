@@ -20,4 +20,5 @@ pub mod search;
 pub mod source;
 pub mod transmog;
 pub mod travel;
+pub mod whole;
 pub mod wiki;

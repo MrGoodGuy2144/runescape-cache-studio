@@ -7,7 +7,7 @@ use super::Page;
 use crate::anim::{Animation, Motion, Rest};
 use crate::backdrop::Backdrop;
 use crate::cache::{Cache, Kind};
-use crate::export;
+use crate::export::{self, Behind, PictureKind};
 use crate::model::Model;
 use crate::particles::Cloud;
 use crate::raster::{Camera, Scene};
@@ -137,7 +137,7 @@ pub enum Save {
     Glb(bool),
     Stl,
     Gif,
-    Png,
+    Picture,
 }
 
 /// The model of a page, in one of its looks.
@@ -422,9 +422,42 @@ impl Viewer {
                 item(ui, true, if act { "3D model of what it turns into (GLB)" } else { "3D model (GLB)" }, "For Blender and other 3D programs", Save::Glb(false));
                 item(ui, moving && !act, "3D model with this animation (GLB)", "With bones, for Blender and other 3D programs", Save::Glb(true));
                 item(ui, true, "3D print (STL)", if act { "The shape of what it turns into, without colours" } else { "The shape as shown now, without colours" }, Save::Stl);
-                item(ui, true, "Picture (PNG)", "As shown now, 1600 x 1600; transparent without floor and sky", Save::Png);
-                item(ui, true, if moving { "Moving picture of this animation (GIF)" } else { "Moving picture, turning round (GIF)" }, &format!("{0} x {0}, {1} frames per second, {3} x speed{4}, {2}. Can be changed in the settings.", settings.gif.size, settings.gif.fps, if !moving || settings.gif.turn && settings.travel != Travel::Past { "one full turn from where you look now" } else { "seen from where you look now" }, settings.gif.speed, if settings.gif.transparent { ", transparent background" } else { "" }), Save::Gif);
+                let p = settings.picture;
+                let ([w, h], cut) = (p.sides(), if p.cut { ", without the empty space around it" } else { "" });
+                let behind = match p.behind {
+                    Behind::Around if p.kind != PictureKind::Jpg => "transparent without floor and sky",
+                    Behind::Around | Behind::Shown => "background as shown",
+                    Behind::Nothing if p.kind != PictureKind::Jpg => "transparent background",
+                    Behind::Nothing => "plain background",
+                    Behind::Colour => "on one colour",
+                };
+                item(ui, true, &format!("Picture ({})", p.kind.name()), &format!("As it stands now, {w} x {h}, {behind}{cut}. The gear next to this menu changes that."), Save::Picture);
+                item(ui, true, if moving { "Moving picture of this animation (GIF)" } else { "Moving picture, turning round (GIF)" }, &format!("{0} x {0}, {1} frames per second, {3} x speed{4}, {2}. The gear next to this menu changes that.", settings.gif.size, settings.gif.fps, if !moving || settings.gif.turn && settings.travel != Travel::Past { if settings.gif.spin { "the model turns round once" } else { "one full turn from where you look now" } } else { "seen from where you look now" }, settings.gif.speed, if settings.gif.transparent { ", transparent background" } else { "" }), Save::Gif);
             });
+            // Kept outside of this viewer, because every new thing gets its own.
+            let key = egui::Id::unique("export settings");
+            let (mut open, mut gif) = ui.data(|d| d.get_temp::<(bool, bool)>(key)).unwrap_or_default();
+            if ui.button("⚙").on_hover_text("How pictures and GIFs are saved").clicked() {
+                open = !open;
+            }
+            // Beside the model, as far as there is room.
+            egui::Window::new("Export settings")
+                .id(key)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .pivot(egui::Align2::RIGHT_BOTTOM)
+                .default_pos(egui::pos2(ui.max_rect().left() - 12.0, top - 8.0))
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(590.0);
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut gif, false, "Pictures");
+                        ui.selectable_value(&mut gif, true, "Moving pictures (GIF)");
+                    });
+                    ui.separator();
+                    if gif { super::pages::gif_options(ui, &mut settings.gif) } else { super::pages::picture_options(ui, &mut settings.picture) }
+                });
+            ui.data_mut(|d| d.insert_temp(key, (open, gif)));
         });
         if let Some(a) = pose {
             ui.horizontal(|ui| {
@@ -567,12 +600,13 @@ impl Viewer {
     }
 
     /// Extension and the work for a save, to be run after a file was chosen.
-    pub fn save(&self, c: &Arc<Cache>, page: Page, id: u32, view: &View, back: [u8; 3], around: Arc<Backdrop>, particles: bool, mut gif: export::GifLook, pace: Pace, what: Save) -> Option<(&'static str, Make)> {
+    pub fn save(&self, c: &Arc<Cache>, page: Page, id: u32, view: &View, back: [u8; 3], around: Arc<Backdrop>, set: &Settings, what: Save) -> Option<(&'static str, Make)> {
         let s = self.shown.clone()?;
         let (anim, time, cam) = (self.motion(), self.time, view.cam);
         let pose = move |s: &Shown| anim.as_ref().map(|a| a.pose(&s.scene.model, &s.rest, time));
         let motion = self.motion();
-        gif.go = (self.travel, self.speed(pace));
+        let (particles, look) = (set.particles, set.picture);
+        let gif = export::GifLook { go: (self.travel, self.speed(set.pace)), ..set.gif };
         // As they are at this moment.
         let still = self.motion();
         let clock = if still.is_some() { self.time } else { self.clock };
@@ -589,13 +623,11 @@ impl Viewer {
                 ("glb", Box::new(move |_| export::glb_moving(&c.scene(own.map_or_else(|| model(&c, page, id, look.as_deref()), Ok)?, 2048), anim.as_deref().map(|a| (a, name.as_str())))))
             }
             Save::Stl => ("stl", Box::new(move |_| export::stl(&s.scene.model, pose(&s).as_deref()))),
-            Save::Png => (
-                "png",
+            Save::Picture => (
+                look.kind.ext(),
                 Box::new(move |_| {
                     let dots = if particles { Cloud::new(&s.scene, still.as_deref().map(|a| (a, &*s.rest))).at(clock) } else { vec![] };
-                    let mut i = s.scene.render_posed(1600, 1600, &cam, 2, pose(&s).as_deref(), &dots);
-                    around.paint(&mut i, &s.scene, &cam);
-                    i.png()
+                    export::picture(&s.scene, pose(&s).as_deref(), &dots, &cam, look, back, &around)
                 }),
             ),
             Save::Gif => ("gif", Box::new(move |p| export::gif(&s.scene, motion.as_deref().map(|a| (a, &*s.rest)), &cam, gif, back, &around, particles, p))),

@@ -15,7 +15,7 @@ pub struct Shot {
     pub cache: Option<PathBuf>,
     pub light: bool,
     pub large: bool,
-    /// Places to click once everything is loaded.
+    /// Places to click once everything is loaded, as x,y; with the right button after an r.
     pub click: Vec<String>,
     /// Ground material and dome model.
     pub around: [Option<u32>; 2],
@@ -51,8 +51,9 @@ pub fn shoot(o: &Shot) -> Result<Img> {
         .iter()
         .filter_map(|c| c.split_once(','))
         .flat_map(|(x, y)| {
+            let (x, button) = x.strip_prefix('r').map_or((x, egui::PointerButton::Primary), |x| (x, egui::PointerButton::Secondary));
             let pos = egui::pos2(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
-            let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
             [egui::Event::PointerMoved(pos), press(true), press(false)]
         })
         .collect();
@@ -179,6 +180,7 @@ fn paint(list: &[egui::ClippedPrimitive], tex: &HashMap<egui::TextureId, Img>, s
 
 #[cfg(test)]
 mod tests {
+    use super::super::Order;
     use super::*;
     use eframe::egui::{Event, Key, Modifiers, PointerButton, pos2, vec2};
 
@@ -215,6 +217,44 @@ mod tests {
             self.frame(vec![button(false)]);
             self.settle();
         }
+        // Where a text is painted, and the addresses the program asked to open.
+        fn look(&mut self, text: &str, events: Vec<Event>) -> (Vec<egui::Pos2>, Vec<String>) {
+            fn find(s: &egui::Shape, text: &str, at: &mut Vec<egui::Pos2>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find(s, text, at)),
+                    egui::Shape::Text(t) if t.galley.text() == text => at.push(t.visual_bounding_rect().center()),
+                    _ => {}
+                }
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Default::default(), vec2(1280.0, 800.0))),
+                time: Some(self.begin.elapsed().as_secs_f64()),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            let mut at = vec![];
+            out.shapes.iter().for_each(|s| find(&s.shape, text, &mut at));
+            let urls = out.platform_output.commands.into_iter().filter_map(|c| match c {
+                egui::OutputCommand::OpenUrl(u) => Some(u.url),
+                _ => None,
+            });
+            (at, urls.collect())
+        }
+        fn press(&mut self, pos: egui::Pos2, button: PointerButton) -> Vec<String> {
+            let e = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            let urls = [Event::PointerMoved(pos), e(true), e(false)].into_iter().flat_map(|e| self.look("", vec![e]).1).collect::<Vec<_>>();
+            self.settle();
+            urls
+        }
+        /// The only place with this text.
+        fn the(&mut self, text: &str) -> egui::Pos2 {
+            let at = self.look(text, vec![]).0;
+            assert_eq!(at.len(), 1, "{text}");
+            at[0]
+        }
         fn key(&mut self, key: Key, modifiers: Modifiers) {
             for pressed in [true, false] {
                 self.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
@@ -241,7 +281,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(80));
             h.settle();
             let d = h.app.detail.as_ref().unwrap();
-            let (_, make) = d.viewer.save(&cache, d.page, d.id, &d.view, [0; 3], h.app.stage.backdrop.clone(), on, Default::default(), Default::default(), crate::gui::viewer::Save::Png).unwrap();
+            let (_, make) = d.viewer.save(&cache, d.page, d.id, &d.view, [0; 3], h.app.stage.backdrop.clone(), &h.app.settings, crate::gui::viewer::Save::Picture).unwrap();
             make(&Default::default()).unwrap()
         };
         let (a, b) = (picture(&mut h, true), picture(&mut h, true));
@@ -499,8 +539,8 @@ mod tests {
         // What the save menu makes.
         use super::super::viewer::Save;
         let d = h.app.detail.as_ref().unwrap();
-        for (what, head) in [(Save::Glb(false), &b"glTF"[..]), (Save::Png, b"\x89PNG"), (Save::Stl, b""), (Save::Gif, b"GIF89a")] {
-            let (_, make) = d.viewer.save(&c, Page::Transmogs, coins, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), Default::default(), what).unwrap();
+        for (what, head) in [(Save::Glb(false), &b"glTF"[..]), (Save::Picture, b"\x89PNG"), (Save::Stl, b""), (Save::Gif, b"GIF89a")] {
+            let (_, make) = d.viewer.save(&c, Page::Transmogs, coins, &d.view, [0; 3], h.app.stage.backdrop.clone(), &h.app.settings, what).unwrap();
             let f = make(&Default::default()).unwrap();
             assert!(f.len() > 200 && f.starts_with(head));
         }
@@ -519,7 +559,7 @@ mod tests {
         let picture = |h: &Hand| {
             use super::super::viewer::Save;
             let d = h.app.detail.as_ref().unwrap();
-            let (_, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), Default::default(), Save::Png).unwrap();
+            let (_, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), &h.app.settings, Save::Picture).unwrap();
             let i = image::load_from_memory(&make(&Default::default()).unwrap()).unwrap().to_rgba8();
             (*i.get_pixel(3, 3), *i.get_pixel(800, 1590))
         };
@@ -528,6 +568,17 @@ mod tests {
         h.app.settings.around = Around { floor: FloorKind::Plain, floor_colour: [200, 10, 10], sky: SkyKind::Plain, sky_colour: [10, 10, 200], grid: false };
         h.settle();
         assert_eq!((picture(&h).0.0, picture(&h).1.0), ([10, 10, 200, 255], [200, 10, 10, 255]));
+        // The settings count, also the largest ones.
+        use crate::export::{Behind, PictureKind, PictureLook};
+        for (kind, head) in [(PictureKind::Png, &b"\x89PNG"[..]), (PictureKind::Webp, b"RIFF"), (PictureKind::Jpg, b"\xff\xd8")] {
+            h.app.settings.picture = PictureLook { kind, size: 5000, shape: [16, 9], smooth: 4, behind: Behind::Shown, ..Default::default() };
+            let (t, d) = (Instant::now(), h.app.detail.as_ref().unwrap());
+            let (ext, make) = d.viewer.save(h.app.cache.as_ref().unwrap(), npcs, 2745, &d.view, [0; 3], h.app.stage.backdrop.clone(), &h.app.settings, super::super::viewer::Save::Picture).unwrap();
+            let f = make(&Default::default()).unwrap();
+            println!("{ext}: {} KB, {:?}", f.len() / 1000, t.elapsed());
+            assert!(ext == kind.ext() && f.starts_with(head));
+        }
+        h.app.settings.picture = Default::default();
         // The grid goes on top of a floor, and works without one.
         let version = h.app.stage.version;
         h.app.settings.around.grid = true;
@@ -588,9 +639,9 @@ mod tests {
         assert!(h.app.settings.look.woman && h.app.dress.built.as_ref() == Some(&h.app.settings.look));
         // What is seen can be saved, also as a model.
         let cache = h.app.cache.clone().unwrap();
-        for what in [Save::Glb(true), Save::Stl, Save::Png] {
+        for what in [Save::Glb(true), Save::Stl, Save::Picture] {
             let d = &h.app.dress;
-            let (_, make) = d.viewer.save(&cache, Page::Dress, 0, d.view.as_ref().unwrap(), [0; 3], h.app.stage.backdrop.clone(), true, Default::default(), Default::default(), what).unwrap();
+            let (_, make) = d.viewer.save(&cache, Page::Dress, 0, d.view.as_ref().unwrap(), [0; 3], h.app.stage.backdrop.clone(), &h.app.settings, what).unwrap();
             assert!(make(&Default::default()).unwrap().len() > 10_000);
         }
         // Kept under a name.
@@ -707,6 +758,41 @@ mod tests {
         h.frame(vec![]);
         println!("everything with an a: {} ms", t.elapsed().as_millis());
         assert!(t.elapsed().as_millis() < 1500);
+        // The newest things, with and without a text.
+        h.app.search.find.clear();
+        h.settle();
+        assert!(h.app.search.hits.is_empty());
+        for x in (790..870).step_by(10) {
+            if !h.app.search.newest {
+                h.click(x as f32, 24.0);
+            }
+        }
+        h.settle();
+        assert!(h.app.search.newest, "the button can be clicked");
+        assert_eq!(h.app.search.hits.len(), Page::lists().len());
+        for text in ["", "dragon"] {
+            h.app.search.find = text.into();
+            h.settle();
+            for (p, best, _, all) in &h.app.search.hits {
+                let rows = h.app.lists[p].rows.as_ref().unwrap().as_ref().unwrap();
+                let v: Vec<_> = best.iter().map(|i| &rows[*i as usize]).collect();
+                assert!(v.len() == 600.min(*all) && v.is_sorted_by_key(|r| std::cmp::Reverse((r.date.map(|d| d / 86400), r.id))) && v.iter().all(|r| r.find.contains(text)), "{p:?}");
+                let dated = matches!(p, Page::Music | Page::Sounds | Page::Models | Page::Sprites | Page::Textures);
+                assert_eq!(v[0].date.is_some(), dated, "{p:?}");
+                if text.is_empty() {
+                    let last = rows.iter().filter(|r| !r.name.is_empty() || !r.internal.is_empty()).map(|r| (r.date.map(|d| d / 86400), r.id)).max();
+                    assert!(last.is_none_or(|l| l == (v[0].date.map(|d| d / 86400), v[0].id)), "{p:?}");
+                }
+            }
+        }
+        h.key(Key::F, Modifiers::COMMAND | Modifiers::SHIFT);
+        h.settle();
+        h.key(Key::Enter, Modifiers::NONE);
+        h.settle();
+        assert_eq!(h.app.page, items, "Enter opens the first one");
+        h.app.go(Page::Search, None);
+        h.app.search.newest = false;
+        h.app.search.find = "a".into();
         // Another cache starts over.
         h.app.open_cache();
         assert!(h.app.search.hits.is_empty());
@@ -905,6 +991,65 @@ mod tests {
         let l = &h.app.lists[&items];
         let Some(Ok(rows)) = &l.rows else { panic!() };
         assert!(l.shown.len() > 300 && l.shown.iter().all(|i| ["Potions", "Tradeable"].iter().all(|n| rows[*i as usize].tags.iter().any(|t| t.name == *n))));
+        // Cabin Fever is there twice: 0 is the old version, 296 the current one.
+        let quests = Page::parse("quests").unwrap();
+        for (status, here, not) in [("Enabled", 296, 0), ("Disabled", 0, 296)] {
+            h.app.go(quests, None);
+            h.app.lists.get_mut(&quests).unwrap().picked = [("Status", status.to_string())].into();
+            h.settle();
+            let l = &h.app.lists[&quests];
+            let Some(Ok(rows)) = &l.rows else { panic!() };
+            let ids: Vec<u32> = l.shown.iter().map(|i| rows[*i as usize].id).collect();
+            println!("{status}: {} of {}", ids.len(), rows.len());
+            assert!(ids.contains(&here) && !ids.contains(&not));
+        }
+        // Effects are called after their model, with the animation below it.
+        let effects = Page::parse("effects").unwrap();
+        let c = h.app.cache.clone().unwrap();
+        assert_eq!(c.name_of("effect", 6).as_deref(), Some("Ft3 fairy enchant impact"));
+        h.app.go(effects, None);
+        h.settle();
+        let Some(Ok(rows)) = &h.app.lists[&effects].rows else { panic!() };
+        assert!(rows.len() > 9000 && rows.iter().all(|r| !r.name.is_empty()));
+        assert_eq!((rows[7].name.as_str(), rows[7].internal.as_str()), ("Ft3 fairy enchant", "FT3_FAIRY_ENCHANT_SPOTANIM"));
+        assert!(rows.iter().all(|r| c.name_of("effect", r.id as i64).as_deref() == Some(&r.name)));
+        // A piece of a loading screen, and the whole of it.
+        let piece = c.names(49).by_name()["bg_loadingscreen_vista_4"];
+        h.app.go(Page::Sprites, Some(piece));
+        h.settle();
+        for (button, whole) in [("Show whole picture", true), ("Show only this piece", false)] {
+            let at = h.the(button);
+            h.press(at, PointerButton::Primary);
+            h.settle();
+            let d = h.app.detail.as_ref().unwrap();
+            assert_eq!((d.whole, d.whole_texture.as_ref().map(|t| t.resolution())), (whole, Some([1920, 1080])));
+        }
+        // Achievements by RuneScore, chosen in the menu.
+        let page = Page::parse("achievements").unwrap();
+        h.app.go(page, None);
+        h.app.lists.get_mut(&page).unwrap().picked.clear();
+        h.settle();
+        let mut all = h.app.lists[&page].shown.clone();
+        all.sort_unstable();
+        for (menu, name, order) in [("Sort by", "RuneScore, highest first", Order::Highest), ("RuneScore, highest first", "RuneScore, lowest first", Order::Lowest)] {
+            let at = h.the(menu);
+            h.press(at, PointerButton::Primary);
+            let at = h.the(name);
+            h.press(at, PointerButton::Primary);
+            h.settle();
+            let l = &h.app.lists[&page];
+            let Some(Ok(rows)) = &l.rows else { panic!() };
+            assert_eq!(l.order, order);
+            let scores: Vec<Option<u32>> = l.shown.iter().map(|i| rows[*i as usize].score).collect();
+            let known: Vec<u32> = scores.iter().flatten().copied().collect();
+            println!("{name}: {:?} ... {:?}", known.first(), known.last());
+            assert!(scores[..known.len()].iter().all(|s| s.is_some()), "those without a score come last");
+            assert!(known.is_sorted_by(|a, b| if order == Order::Highest { a >= b } else { a <= b }));
+            assert!(known.iter().max() > known.iter().min());
+            let mut same = l.shown.clone();
+            same.sort_unstable();
+            assert_eq!(same, all);
+        }
         // A link to something the filter hides must still show it.
         h.app.go(items, Some(4151));
         h.settle();
@@ -954,38 +1099,6 @@ mod tests {
         let app = App::new(&ctx, s, false);
         let mut h = Hand { ctx, app, begin: Instant::now() };
         h.settle();
-        // Where a text is painted, and the addresses the program asked to open.
-        fn frame(h: &mut Hand, text: &str, events: Vec<Event>) -> (Vec<egui::Pos2>, Vec<String>) {
-            fn look(s: &egui::Shape, text: &str, at: &mut Vec<egui::Pos2>) {
-                match s {
-                    egui::Shape::Vec(v) => v.iter().for_each(|s| look(s, text, at)),
-                    egui::Shape::Text(t) if t.galley.text() == text => at.push(t.visual_bounding_rect().center()),
-                    _ => {}
-                }
-            }
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Default::default(), vec2(1280.0, 800.0))),
-                time: Some(h.begin.elapsed().as_secs_f64()),
-                events,
-                ..Default::default()
-            };
-            let app = &mut h.app;
-            let mut out = h.ctx.run_ui(input, |ui| app.frame(ui));
-            out.textures_delta.clear();
-            let mut at = vec![];
-            out.shapes.iter().for_each(|s| look(&s.shape, text, &mut at));
-            let urls = out.platform_output.commands.into_iter().filter_map(|c| match c {
-                egui::OutputCommand::OpenUrl(u) => Some(u.url),
-                _ => None,
-            });
-            (at, urls.collect())
-        }
-        fn press(h: &mut Hand, pos: egui::Pos2, button: PointerButton) -> Vec<String> {
-            let e = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
-            let urls = [Event::PointerMoved(pos), e(true), e(false)].into_iter().flat_map(|e| frame(h, "", vec![e]).1).collect();
-            h.settle();
-            urls
-        }
         let list = [
             ("items=4151", "Abyssal whip", "type=item&id=4151&name=Abyssal%20whip"),
             ("npcs=2745", "", "type=npc&id=2745&"),
@@ -1000,20 +1113,96 @@ mod tests {
             let (p, id) = start.split_once('=').unwrap();
             h.app.go(Page::parse(p).unwrap(), Some(id.parse().unwrap()));
             h.settle();
-            let at = frame(&mut h, "Wiki", vec![]).0;
+            let at = h.look("Wiki", vec![]).0;
             assert_eq!(at.len(), !wiki.is_empty() as usize, "{start}");
             let Some(at) = at.first() else { continue };
-            let urls = press(&mut h, *at, PointerButton::Primary);
+            let urls = h.press(*at, PointerButton::Primary);
             assert!(urls.len() == 1 && urls[0].contains(wiki), "{start} {urls:?}");
             if name.is_empty() {
                 continue;
             }
             // The same from the list on the left.
-            let row = frame(&mut h, name, vec![]).0.into_iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
-            press(&mut h, row, PointerButton::Secondary);
-            let at = frame(&mut h, "Open wiki page", vec![]).0;
+            let row = h.look(name, vec![]).0.into_iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+            h.press(row, PointerButton::Secondary);
+            let at = h.look("Open wiki page", vec![]).0;
             assert_eq!(at.len(), 1, "{start}");
-            assert_eq!(press(&mut h, at[0], PointerButton::Primary), urls, "{start}");
+            assert_eq!(h.press(at[0], PointerButton::Primary), urls, "{start}");
+        }
+    }
+
+    /// The history of the arrows at the top, and the window of the gear.
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn history_and_gear() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        let (items, quests) = (Page::parse("items").unwrap(), Page::parse("quests").unwrap());
+        h.app.go(items, Some(4151));
+        h.settle();
+        // A click in the list counts, the arrow keys do not.
+        let row = h.look("Granite maul", vec![]).0[0];
+        h.press(row, PointerButton::Primary);
+        assert_eq!(h.app.selected(), Some(4153));
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.app.go(quests, Some(1));
+        h.settle();
+        h.app.go(Page::Settings, None);
+        h.settle();
+        let all = [(Page::Home, None), (items, Some(4151)), (items, Some(4154)), (quests, Some(1))];
+        assert_eq!(h.app.back, all);
+        let arrow = h.the("⬅");
+        h.press(arrow, PointerButton::Secondary);
+        for t in ["Tower of Life", "Granite maul (noted)"] {
+            h.the(t);
+        }
+        // Pages are only on the left, not in the history.
+        assert_eq!(h.look("Overview", vec![]).0.len(), 1);
+        let whip = h.the("Abyssal whip");
+        h.press(whip, PointerButton::Primary);
+        assert_eq!((h.app.page, h.app.selected()), (items, Some(4151)));
+        assert_eq!((&h.app.back[..], &h.app.forward[..]), (&all[..1], &[(Page::Settings, None), all[3], all[2]][..]));
+        // And forward again; the arrow itself also goes to pages.
+        let arrow = h.the("➡");
+        h.press(arrow, PointerButton::Secondary);
+        assert_eq!(h.look("Settings", vec![]).0.len(), 1);
+        let quest = h.the("Tower of Life");
+        h.press(quest, PointerButton::Primary);
+        assert_eq!((h.app.page, &h.app.back[..], h.app.forward.len()), (quests, &all[..3], 1));
+        let arrow = h.the("➡");
+        h.press(arrow, PointerButton::Primary);
+        assert_eq!((h.app.page, &h.app.back[..], h.app.forward.len()), (Page::Settings, &all[..], 0));
+
+        for page in [Page::Dress, items] {
+            h.app.go(page, (page == items).then_some(4151));
+            h.settle();
+            h.app.settings.picture = Default::default();
+            h.app.settings.gif = Default::default();
+            assert!(h.look("Export settings", vec![]).0.is_empty());
+            let gear = h.the("⚙");
+            h.press(gear, PointerButton::Primary);
+            h.the("Export settings");
+            // The first time it opens on pictures; after that where it was.
+            for (tab, choice) in [("Pictures", "WebP"), ("Moving pictures (GIF)", "The model")] {
+                let at = h.the(tab);
+                h.press(at, PointerButton::Primary);
+                let at = h.the(choice);
+                h.press(at, PointerButton::Primary);
+            }
+            assert!(h.app.settings.picture.kind == crate::export::PictureKind::Webp && h.app.settings.gif.turn && h.app.settings.gif.spin);
+            // Stays open for the next thing, and the gear closes it.
+            if page == items {
+                h.app.go(items, Some(1205));
+                h.settle();
+                h.the("Export settings");
+            }
+            let gear = h.the("⚙");
+            h.press(gear, PointerButton::Primary);
+            std::thread::sleep(Duration::from_millis(400)); // it fades out
+            h.settle();
+            assert!(h.look("Export settings", vec![]).0.is_empty());
         }
     }
 }

@@ -1,10 +1,10 @@
 //! What each page shows.
 use super::detail::{self, Data, Detail};
 use super::work::{self, Task};
-use super::{ACCENT, App, List, Page, stage};
+use super::{ACCENT, App, List, Order, Page, stage};
 use crate::cache::{Cache, Kind, Row, groups};
 use crate::core::{guess_ext, index_name};
-use crate::export::{self, GifLook, GifQuality, Sound, What};
+use crate::export::{self, Behind, GifLook, GifQuality, PictureKind, PictureLook, Sound, What};
 use crate::history::{self, Change};
 use crate::search::Query;
 use crate::source::*;
@@ -79,12 +79,67 @@ impl App {
         }
     }
 
-    pub(super) fn header(&mut self, ui: &mut egui::Ui) {
-        if ui.add_enabled(!self.back.is_empty(), egui::Button::new("⬅")).on_hover_text("Back (Alt+Left)").clicked() {
-            self.step(true);
+    /// The things opened before as a menu, each once and the nearest first; pages without one are
+    /// left out. Returns how many steps away the clicked one is.
+    fn trail(&mut self, ui: &mut egui::Ui, back: bool) -> usize {
+        let mut seen = std::collections::HashSet::from([(self.page, self.selected())]);
+        let all = if back { &self.back } else { &self.forward }.iter().rev().enumerate();
+        let list: Vec<_> = all.filter_map(|(i, (p, id))| Some((i, *p, (*id)?)).filter(|_| seen.insert((*p, *id)))).take(50).collect();
+        let mut steps = 0;
+        if list.is_empty() {
+            ui.label(RichText::new("Nothing was opened here").weak());
+            return 0;
         }
-        if ui.add_enabled(!self.forward.is_empty(), egui::Button::new("➡")).on_hover_text("Forward (Alt+Right)").clicked() {
-            self.step(false);
+        ui.set_width(330.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+            for (i, page, id) in list {
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                if !ui.is_rect_visible(r) {
+                    continue;
+                }
+                let name = self.name_of(page, id);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                let v = ui.visuals().clone();
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, 6.0, v.widgets.hovered.weak_bg_fill);
+                }
+                if page.has_thumbs() {
+                    self.thumb(ui, page, id, egui::Rect::from_center_size(egui::pos2(r.left() + 17.0, r.center().y), vec2(26.0, 26.0)));
+                }
+                let end = ui.painter().text(egui::pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, page.title(), egui::FontId::proportional(11.0), v.weak_text_color()).left() - 8.0;
+                let x = r.left() + 36.0;
+                let mut job = egui::text::LayoutJob::simple_singleline(name, egui::FontId::proportional(14.0), v.text_color());
+                job.wrap = egui::text::TextWrapping::truncate_at_width(end - x);
+                let g = ui.painter().layout_job(job);
+                ui.painter().galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, v.text_color());
+                if resp.clicked() {
+                    steps = i + 1;
+                    ui.close();
+                }
+            }
+        });
+        steps
+    }
+    fn name_of(&self, page: Page, id: u32) -> String {
+        let rows = self.lists.get(&page).and_then(|l| l.rows.as_ref()).and_then(|r| r.as_ref().ok());
+        // Most lists are in the order of their numbers.
+        let row = rows.and_then(|r| r.binary_search_by_key(&id, |r| r.id).ok().map(|i| &r[i]).or_else(|| r.iter().find(|r| r.id == id)));
+        row.map_or_else(|| page.nameless(id), |r| label_of(page, r))
+    }
+
+    pub(super) fn header(&mut self, ui: &mut egui::Ui) {
+        for (back, sign, tip) in [(true, "⬅", "Back (Alt+Left)"), (false, "➡", "Forward (Alt+Right)")] {
+            let any = !if back { &self.back } else { &self.forward }.is_empty();
+            let r = ui.add_enabled(any, egui::Button::new(sign)).on_hover_text(format!("{tip}\nRight-click for what was opened"));
+            if r.clicked() {
+                self.step(back, 1);
+            }
+            let mut steps = 0;
+            r.context_menu(|ui| steps = self.trail(ui, back));
+            if steps > 0 {
+                self.step(back, steps);
+            }
         }
         ui.heading(self.page.title());
     }
@@ -167,7 +222,7 @@ impl App {
             }
             Some(Ok(r)) => r.clone(),
         };
-        let want = (l.find.trim().to_lowercase(), l.hide_missing, l.picked.clone(), l.only_favorites.then(|| self.settings.favorites.ids(&page.key())));
+        let want = (l.find.trim().to_lowercase(), l.hide_missing, l.picked.clone(), l.only_favorites.then(|| self.settings.favorites.ids(&page.key())), l.order);
         if l.applied.as_ref() != Some(&want) {
             let q = Query::new(&want.0);
             let number = want.0.parse::<u32>().ok();
@@ -178,10 +233,11 @@ impl App {
                     && q.fits(r)
             };
             l.shown = rows.iter().enumerate().filter(|(_, r)| hit(r)).map(|(i, _)| i as u32).collect();
+            want.4.sort(&mut l.shown, &rows);
             // An exact number or name comes first.
             let exact = l.shown.iter().position(|i| number == Some(rows[*i as usize].id));
             let exact = exact.or_else(|| l.shown.iter().position(|i| !want.0.is_empty() && rows[*i as usize].name.to_lowercase() == want.0));
-            if let Some(e) = exact {
+            if let Some(e) = exact.filter(|_| want.4 == Order::Number) {
                 l.shown[..=e].rotate_right(1);
             }
             l.applied = Some(want);
@@ -217,7 +273,7 @@ impl App {
     fn filters(&mut self, ui: &mut egui::Ui) {
         let page = self.page;
         let Some(l) = self.lists.get_mut(&page) else { return };
-        let List { groups, picked, find_group, applied, shown, rows, .. } = l;
+        let List { groups, picked, find_group, applied, shown, rows, order, to_top, .. } = l;
         if groups.is_empty() {
             return;
         }
@@ -252,6 +308,19 @@ impl App {
                 if r.response.on_hover_text(format!("Filter by {}", group.to_lowercase())).clicked() {
                     find_group.clear();
                 }
+            }
+            if page == Page::Data(Kind::Achievement) {
+                let label = match Order::ALL.iter().find(|o| o.0 == *order) {
+                    Some((o, name)) if *o != Order::Number => RichText::new(*name).color(super::accent(ui)).strong(),
+                    _ => RichText::new("Sort by"),
+                };
+                let menu = egui::ComboBox::from_id_salt((page, "sort")).selected_text(label).width(110.0);
+                let r = menu.show_ui(ui, |ui| {
+                    for (o, name) in Order::ALL {
+                        *to_top |= ui.selectable_value(order, o, name).changed();
+                    }
+                });
+                r.response.on_hover_text("Order of this list");
             }
             if !picked.is_empty() {
                 if ui.button("Clear filters").clicked() {
@@ -306,6 +375,9 @@ impl App {
             return;
         }
         let mut area = egui::ScrollArea::vertical().id_salt(page).auto_shrink([false, false]);
+        if std::mem::take(&mut l.to_top) {
+            area = area.vertical_scroll_offset(0.0);
+        }
         if std::mem::take(&mut l.jump) {
             if let Some(p) = selected.and_then(|id| l.shown.iter().position(|i| rows[*i as usize].id == id)) {
                 let view = ui.available_height();
@@ -364,7 +436,7 @@ impl App {
                 if star(ui, egui::pos2(r.right() - 16.0, r.center().y), resp.id, on, resp.hovered() || selected == Some(row.id)) {
                     self.settings.favorites.toggle(&key, row.id, &label_of(page, row));
                 } else if resp.clicked() {
-                    self.lists.get_mut(&page).unwrap().selected = Some(row.id);
+                    self.pick(row.id);
                 }
             }
         });
@@ -427,7 +499,7 @@ impl App {
                         if star(ui, r.right_top() + vec2(-14.0, 14.0), resp.id, on, resp.hovered() || selected == Some(row.id)) {
                             self.settings.favorites.toggle(&key, row.id, &label_of(page, row));
                         } else if resp.clicked() {
-                            self.lists.get_mut(&page).unwrap().selected = Some(row.id);
+                            self.pick(row.id);
                         }
                         if !row.internal.is_empty() {
                             resp.on_hover_text(&row.internal);
@@ -504,10 +576,11 @@ impl App {
                     self.large = !self.large;
                 }
             }
-            if let Some(i) = data.images.get(d.frame) {
+            if let Some(i) = data.whole.as_ref().filter(|_| d.whole).map(|w| &w.img).or(data.images.get(d.frame)) {
                 if ui.button("Save PNG").clicked() {
                     let i = i.clone();
-                    self.save_file(name("png"), move |_| i.png());
+                    let n = if d.whole { name("png").replace(".png", " (whole).png") } else { name("png") };
+                    self.save_file(n, move |_| i.png());
                 }
             }
             if page == Page::Data(Kind::Item) && data.looks_worn && ui.button("Put on").on_hover_text("Show it on a character in the model viewer").clicked() {
@@ -537,7 +610,7 @@ impl App {
                 let h = if self.large { d.viewer.room(ui.available_height()) } else { (ui.available_height() * 0.5).clamp(160.0, 900.0) };
                 if let Some(what) = d.viewer.ui(ui, &cache, page, id, &mut d.view, h, &mut self.stage, &mut self.settings) {
                     let c = ui.visuals().extreme_bg_color;
-                    if let Some((ext, make)) = d.viewer.save(&cache, page, id, &d.view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), self.settings.particles, self.settings.gif, self.settings.pace, what) {
+                    if let Some((ext, make)) = d.viewer.save(&cache, page, id, &d.view, [c.r(), c.g(), c.b()], self.stage.backdrop.clone(), &self.settings, what) {
                         self.save_file(name(ext), make);
                     }
                 }
@@ -552,7 +625,7 @@ impl App {
         }
         if !d.textures.is_empty() {
             d.frame = d.frame.min(d.textures.len() - 1);
-            let t = &d.textures[d.frame];
+            let t = d.whole_texture.as_ref().filter(|_| d.whole).unwrap_or(&d.textures[d.frame]);
             let small = matches!(page, Page::Data(_));
             let h = if small { 90.0 } else { (ui.available_height() * 0.6).max(140.0) };
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
@@ -562,6 +635,18 @@ impl App {
             let k = if k > 1.0 { k.floor() } else { k };
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
             ui.painter_at(r).image(t.id(), egui::Rect::from_center_size(r.center(), s * k), uv, Color32::WHITE);
+            if let Some(w) = &data.whole {
+                ui.horizontal_wrapped(|ui| {
+                    let t = if d.whole { "Show only this piece" } else { "Show whole picture" };
+                    if ui.button(t).on_hover_text("This sprite is a piece of a larger picture. The program puts the pieces together by their names and edges.").clicked() {
+                        d.whole = !d.whole;
+                        let most = ui.input(|i| i.max_texture_side).min(8192);
+                        d.whole_texture.get_or_insert_with(|| work::to_texture(ui.ctx(), "whole", &w.img.clone().shrink_to(most)));
+                    }
+                    let size = if w.frame { "a frame that can have any size".into() } else { format!("{} x {} pixels", w.img.w, w.img.h) };
+                    ui.label(RichText::new(format!("{} pieces, {size}", w.parts.len())).weak());
+                });
+            }
             if d.textures.len() > 1 {
                 ui.horizontal(|ui| {
                     ui.label("Picture");
@@ -1105,51 +1190,14 @@ impl App {
         ui.add_space(10.0);
         card(ui, |ui| {
             ui.set_width(ui.available_width());
+            title(ui, "Pictures");
+            picture_options(ui, &mut self.settings.picture);
+        });
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
             title(ui, "Moving pictures (GIF)");
-            let g = &mut self.settings.gif;
-            egui::Grid::new("gif").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-                ui.label("Frames per second");
-                ui.horizontal(|ui| GifLook::FPS.into_iter().for_each(|f| drop(ui.selectable_value(&mut g.fps, f, f.to_string()))));
-                ui.end_row();
-                ui.label("Width and height");
-                ui.horizontal(|ui| GifLook::SIZES.into_iter().for_each(|s| drop(ui.selectable_value(&mut g.size, s, s.to_string()))));
-                ui.end_row();
-                ui.label("Quality");
-                ui.horizontal(|ui| GifQuality::ALL.into_iter().for_each(|(q, name, tip)| drop(ui.selectable_value(&mut g.quality, q, name).on_hover_text(tip))));
-                ui.end_row();
-                ui.label("Background");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut g.transparent, false, "As shown").on_hover_text("With the floor and sky of the 3D view, or its plain background");
-                    ui.selectable_value(&mut g.transparent, true, "Transparent").on_hover_text("Only the model and its animation. Smoke and glows become a pattern of dots, because a GIF has nothing in between.");
-                });
-                ui.end_row();
-                ui.label("Animation speed");
-                ui.horizontal(|ui| GifLook::SPEEDS.into_iter().for_each(|s| drop(ui.selectable_value(&mut g.speed, s, format!("{s} x")))))
-                    .response
-                    .on_hover_text("Slower ones last longer and need more pictures. The speed chosen below the 3D view does not count here.");
-                ui.end_row();
-                ui.label("Camera");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut g.turn, false, "Stands still").on_hover_text("One round of the animation. Things without one are always turned round.");
-                    ui.selectable_value(&mut g.turn, true, "Turns once around").on_hover_text("A full circle of 360 degrees while the animation plays, then it ends.");
-                });
-                ui.end_row();
-                ui.label("Time for a turn");
-                ui.horizontal(|ui| GifLook::TURNS.into_iter().for_each(|t| drop(ui.selectable_value(&mut g.turn_seconds, t, format!("{t} s")))))
-                    .response
-                    .on_hover_text("About: the animation always plays to its end, as often as fits best.");
-                ui.end_row();
-                ui.label("At the end");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut g.repeat, true, "Start again");
-                    ui.selectable_value(&mut g.repeat, false, "Stop");
-                });
-                ui.end_row();
-            });
-            ui.label(RichText::new("Used by Save > Moving picture below the 3D view. More frames, a bigger picture and better quality make bigger files. Some programs cannot show big ones with 50 frames per second smoothly.").weak());
-            if ui.add_enabled(*g != GifLook::default(), egui::Button::new("Back to the usual")).clicked() {
-                *g = GifLook::default();
-            }
+            gif_options(ui, &mut self.settings.gif);
         });
         ui.add_space(10.0);
         card(ui, |ui| {
@@ -1174,6 +1222,108 @@ impl App {
             ui.label("Successor to Viller's RuneScape Cache Tools. File layouts were checked against the work of the rsmv project.");
             ui.label(RichText::new("Not made or supported by Jagex. The game's content belongs to Jagex Ltd.").weak());
         });
+    }
+}
+
+/// How pictures are saved: in the settings and next to the 3D view.
+pub(super) fn picture_options(ui: &mut egui::Ui, p: &mut PictureLook) {
+    egui::Grid::new("picture").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+        ui.label("File type");
+        ui.horizontal(|ui| PictureKind::ALL.into_iter().for_each(|(k, name, tip)| drop(ui.selectable_value(&mut p.kind, k, name).on_hover_text(tip))));
+        ui.end_row();
+        if p.kind == PictureKind::Jpg {
+            ui.label("JPG quality");
+            ui.horizontal(|ui| PictureLook::QUALITIES.into_iter().for_each(|(q, name)| drop(ui.selectable_value(&mut p.quality, q, name))));
+            ui.end_row();
+        }
+        ui.label("Shape");
+        ui.horizontal(|ui| PictureLook::SHAPES.into_iter().for_each(|(s, name)| drop(ui.selectable_value(&mut p.shape, s, name))));
+        ui.end_row();
+        ui.label("Longer side");
+        ui.horizontal(|ui| {
+            PictureLook::SIZES.into_iter().for_each(|s| drop(ui.selectable_value(&mut p.size, s, s.to_string())));
+            let [w, h] = p.sides();
+            ui.label(RichText::new(format!("{w} x {h}")).weak());
+        });
+        ui.end_row();
+        ui.label("Edges");
+        ui.horizontal(|ui| PictureLook::SMOOTH.into_iter().for_each(|(s, name, tip)| drop(ui.selectable_value(&mut p.smooth, s, name).on_hover_text(tip))));
+        ui.end_row();
+        ui.label("Background");
+        ui.horizontal(|ui| {
+            Behind::ALL.into_iter().for_each(|(b, name, tip)| drop(ui.selectable_value(&mut p.behind, b, name).on_hover_text(tip)));
+            if p.behind == Behind::Colour {
+                ui.color_edit_button_srgb(&mut p.colour);
+            }
+        });
+        ui.end_row();
+        ui.label("Empty space");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut p.cut, false, "Keep");
+            ui.selectable_value(&mut p.cut, true, "Cut off").on_hover_text("The picture ends just around the model, so it is smaller than the size above. A sky fills everything, so then nothing is cut off.");
+        });
+        ui.end_row();
+    });
+    if p.kind == PictureKind::Jpg && matches!(p.behind, Behind::Around | Behind::Nothing) {
+        ui.label(RichText::new("A JPG cannot be transparent: it gets the plain background of the 3D view instead.").weak());
+    }
+    ui.label(RichText::new("Used by Save > Picture below the 3D view.").weak());
+    if ui.add_enabled(*p != PictureLook::default(), egui::Button::new("Back to the usual")).clicked() {
+        *p = PictureLook::default();
+    }
+}
+/// The same for moving pictures.
+pub(super) fn gif_options(ui: &mut egui::Ui, g: &mut GifLook) {
+    egui::Grid::new("gif").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+        ui.label("Frames per second");
+        ui.horizontal(|ui| GifLook::FPS.into_iter().for_each(|f| drop(ui.selectable_value(&mut g.fps, f, f.to_string()))));
+        ui.end_row();
+        ui.label("Width and height");
+        ui.horizontal(|ui| GifLook::SIZES.into_iter().for_each(|s| drop(ui.selectable_value(&mut g.size, s, s.to_string()))));
+        ui.end_row();
+        ui.label("Quality");
+        ui.horizontal(|ui| GifQuality::ALL.into_iter().for_each(|(q, name, tip)| drop(ui.selectable_value(&mut g.quality, q, name).on_hover_text(tip))));
+        ui.end_row();
+        ui.label("Background");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut g.transparent, false, "As shown").on_hover_text("With the floor and sky of the 3D view, or its plain background");
+            ui.selectable_value(&mut g.transparent, true, "Transparent").on_hover_text("Only the model and its animation. Smoke and glows become a pattern of dots, because a GIF has nothing in between.");
+        });
+        ui.end_row();
+        ui.label("Animation speed");
+        ui.horizontal(|ui| GifLook::SPEEDS.into_iter().for_each(|s| drop(ui.selectable_value(&mut g.speed, s, format!("{s} x")))))
+            .response
+            .on_hover_text("Slower ones last longer and need more pictures. The speed chosen below the 3D view does not count here.");
+        ui.end_row();
+        ui.label("Turning");
+        ui.horizontal(|ui| {
+            let now = (g.turn, g.turn && g.spin);
+            for (to, name, tip) in [
+                ((false, false), "Nothing turns", "One round of the animation. For things without one the camera always turns."),
+                ((true, false), "The camera", "Goes round the model once, a full circle of 360 degrees, while the animation plays. Floor and sky go round with it."),
+                ((true, true), "The model", "Turns round once on its place, a full circle of 360 degrees, while the animation plays. Floor and sky stand still; without them it looks the same as when the camera turns."),
+            ] {
+                if ui.selectable_label(now == to, name).on_hover_text(tip).clicked() {
+                    (g.turn, g.spin) = to;
+                }
+            }
+        });
+        ui.end_row();
+        ui.label("Time for a turn");
+        ui.horizontal(|ui| GifLook::TURNS.into_iter().for_each(|t| drop(ui.selectable_value(&mut g.turn_seconds, t, format!("{t} s")))))
+            .response
+            .on_hover_text("About: the animation always plays to its end, as often as fits best.");
+        ui.end_row();
+        ui.label("At the end");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut g.repeat, true, "Start again");
+            ui.selectable_value(&mut g.repeat, false, "Stop");
+        });
+        ui.end_row();
+    });
+    ui.label(RichText::new("Used by Save > Moving picture below the 3D view. More frames, a bigger picture and better quality make bigger files. Some programs cannot show big ones with 50 frames per second smoothly.").weak());
+    if ui.add_enabled(*g != GifLook::default(), egui::Button::new("Back to the usual")).clicked() {
+        *g = GifLook::default();
     }
 }
 

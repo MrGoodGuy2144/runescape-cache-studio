@@ -177,6 +177,8 @@ pub struct Settings {
     pub quality: detail::Quality,
     /// Let the graphics card draw it.
     pub card: bool,
+    /// Saved pictures.
+    pub picture: crate::export::PictureLook,
     /// Saved moving pictures.
     pub gif: crate::export::GifLook,
     /// Running on the spot or over the ground.
@@ -210,7 +212,7 @@ impl Favorites {
 impl Default for Settings {
     fn default() -> Self {
         let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
-        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, gif: Default::default(), travel: Default::default(), pace: Default::default() }
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, picture: Default::default(), gif: Default::default(), travel: Default::default(), pace: Default::default() }
     }
 }
 impl Settings {
@@ -225,6 +227,27 @@ impl Settings {
     }
 }
 
+/// Order of a list.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+enum Order {
+    #[default]
+    Number,
+    Highest,
+    Lowest,
+}
+impl Order {
+    const ALL: [(Order, &str); 3] = [(Order::Number, "Number"), (Order::Highest, "RuneScore, highest first"), (Order::Lowest, "RuneScore, lowest first")];
+    /// Equal ones keep the order of their numbers; those without a score come last.
+    fn sort(self, shown: &mut [u32], rows: &[Row]) {
+        let score = |i: &u32| rows[*i as usize].score;
+        match self {
+            Order::Number => {}
+            Order::Highest => shown.sort_by_key(|i| std::cmp::Reverse(score(i))),
+            Order::Lowest => shown.sort_by_key(|i| (score(i).is_none(), score(i))),
+        }
+    }
+}
+
 #[derive(Default)]
 struct List {
     task: Option<Task<Result<(Arc<Vec<Row>>, Groups)>>>,
@@ -235,8 +258,11 @@ struct List {
     rows: Option<Result<Arc<Vec<Row>>>>,
     find: String,
     /// Filter the visible rows were made for, and their positions.
-    applied: Option<(String, bool, BTreeMap<&'static str, String>, Option<Vec<u32>>)>,
+    applied: Option<(String, bool, BTreeMap<&'static str, String>, Option<Vec<u32>>, Order)>,
     only_favorites: bool,
+    order: Order,
+    /// Scroll back to the start.
+    to_top: bool,
     shown: Vec<u32>,
     hide_missing: bool,
     selected: Option<u32>,
@@ -485,12 +511,25 @@ impl App {
             }
         }
     }
-    fn step(&mut self, back: bool) {
-        let to = if back { self.back.pop() } else { self.forward.pop() };
-        if let Some((p, id)) = to {
-            let here = (self.page, self.selected());
-            if back { self.forward.push(here) } else { self.back.push(here) }
-            self.show(p, id);
+    /// Something clicked in the list of this page. Like a page of a browser it can be gone back to;
+    /// moving through the list with the arrow keys would only fill the history.
+    fn pick(&mut self, id: u32) {
+        if let Some(old) = self.selected().filter(|o| *o != id) {
+            self.back.push((self.page, Some(old)));
+            self.forward.clear();
+        }
+        self.lists.entry(self.page).or_default().selected = Some(id);
+    }
+    /// Through the history, by one or more steps at once.
+    fn step(&mut self, back: bool, steps: usize) {
+        let mut at = (self.page, self.selected());
+        let (from, to) = if back { (&mut self.back, &mut self.forward) } else { (&mut self.forward, &mut self.back) };
+        let steps = steps.min(from.len());
+        for next in from.drain(from.len() - steps..).rev() {
+            to.push(std::mem::replace(&mut at, next));
+        }
+        if steps > 0 {
+            self.show(at.0, at.1);
         }
     }
 
@@ -730,8 +769,8 @@ impl App {
             self.go(Page::Search, None);
             self.focus_find = true;
         }
-        if back { self.step(true) }
-        if fwd { self.step(false) }
+        if back { self.step(true, 1) }
+        if fwd { self.step(false, 1) }
         if space && self.now.is_some() {
             let on = !self.player.playing();
             let _ = self.player.set_playing(on);

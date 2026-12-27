@@ -234,6 +234,11 @@ pub struct Row {
     /// Lower case text the search looks through.
     pub find: String,
     pub note: String,
+    /// RuneScore of an achievement.
+    pub score: Option<u32>,
+    /// When its file was added or last changed, in seconds since 1970. Unknown for game data,
+    /// where one file holds many things.
+    pub date: Option<u32>,
     pub tags: Vec<Tag>,
 }
 /// A category this row belongs to, such as Difficulty: Master.
@@ -271,8 +276,8 @@ pub fn groups(rows: &[Row]) -> Groups {
     };
     order.into_iter().map(menu).filter(|m| !m.1.is_empty()).collect()
 }
-const GROUPS: [&str; 17] =
-    ["Type", "Category", "Subcategory", "Worn on", "Difficulty", "Length", "Series", "Age", "Level", "Action", "Access", "Properties", "Game group", "Values", "Name", "In the game's menu", "Transform animation"];
+const GROUPS: [&str; 18] =
+    ["Type", "Category", "Subcategory", "Worn on", "Status", "Difficulty", "Length", "Series", "Age", "Level", "Action", "Access", "Properties", "Game group", "Values", "Name", "In the game's menu", "Transform animation"];
 
 /// Grand Exchange categories. The numbers are in the game data, the names are not.
 const GE: [&str; 51] = [
@@ -320,7 +325,7 @@ fn first_word(internal: &str) -> Option<Tag> {
 impl Row {
     pub fn new(id: u32, name: String, internal: String, note: String) -> Self {
         let find = format!("{} {} {}", name.to_lowercase(), internal.to_lowercase(), internal.replace('_', " ").to_lowercase());
-        Self { id, name, internal, find, note, tags: vec![] }
+        Self { id, name, internal, find, note, score: None, date: None, tags: vec![] }
     }
     pub fn title(&self) -> &str {
         if !self.name.is_empty() {
@@ -560,6 +565,9 @@ impl Cache {
             }
             Kind::Quest => {
                 let real = !row.name.is_empty();
+                // The game keeps old versions of quests and marks them.
+                let off = param("quest_disabled").is_some_and(|v| v != 0);
+                t.push(tag("Status", off as u32, if off { "Disabled" } else { "Enabled" }));
                 for (n, group, v) in [
                     (0, "Difficulty", num(m, "difficulty").map(u64::from)),
                     (1, "Length", param("quest_length")),
@@ -674,7 +682,12 @@ impl Cache {
                 }
                 _ => {}
             }
-            let mut row = Row::new(id, name, names.get(id).unwrap_or_default(), note);
+            let mut internal = names.get(id).unwrap_or_default();
+            if kind == Kind::Effect {
+                (name, internal) = self.effect_names(&m);
+            }
+            let mut row = Row::new(id, name, internal, note);
+            row.score = num(&m, "runescore").filter(|_| kind == Kind::Achievement);
             row.tags = self.tags(kind, &m, &row, &enums);
             rows.push(row);
         }
@@ -684,6 +697,15 @@ impl Cache {
         Ok(rows)
     }
 
+    /// The game has no names for effects, but their models and animations have some.
+    /// Gives a name made of the model's, and the animation's as it is.
+    fn effect_names(&self, m: &Map<String, Value>) -> (String, String) {
+        let of = |k: &str, target| num(m, k).and_then(|i| self.internal(target, i)).unwrap_or_default();
+        let (model, animation) = (of("model", "model"), of("animation", "animation"));
+        let words = |s: &str| nice(&s.split('_').filter(|w| *w != "SPOTANIM").collect::<Vec<_>>().join(" "));
+        let name = [&model, &animation].into_iter().map(|s| words(s)).find(|s| !s.is_empty());
+        (name.unwrap_or_default(), animation)
+    }
     /// Display name of anything a config can point at.
     pub fn name_of(&self, target: &str, id: i64) -> Option<String> {
         if id < 0 {
@@ -703,6 +725,9 @@ impl Cache {
             if let Ok(m) = self.config(k, id) {
                 if !text(&m, "name").is_empty() {
                     return Some(text(&m, "name").to_string());
+                }
+                if k == Kind::Effect {
+                    return Some(self.effect_names(&m).0).filter(|n| !n.is_empty());
                 }
             }
         }
@@ -1051,11 +1076,14 @@ impl Cache {
         let mut seen = HashSet::new();
         let mut out = vec![];
         let have = self.src.present(idx::MUSIC)?;
+        let t = self.table(idx::MUSIC)?;
         let mut add = |id: u32, name: String| {
             if seen.insert(id) {
                 let here = have.as_ref().is_none_or(|h| h.contains(&id));
                 let note = if here { "" } else { "not downloaded" };
-                out.push(Row::new(id, name, self.internal("music", id).unwrap_or_default(), note.into()));
+                let mut r = Row::new(id, name, self.internal("music", id).unwrap_or_default(), note.into());
+                r.date = t.files.get(&id).and_then(FileInfo::date);
+                out.push(r);
             }
         };
         for (k, v) in &files {
@@ -1126,12 +1154,13 @@ impl Cache {
         let names = name_file(target).map(|f| self.names(f)).unwrap_or_default();
         let have = self.src.present(index)?;
         let t = self.table(index)?;
-        let row = |id: &u32| {
+        let row = |(id, f): (&u32, &FileInfo)| {
             let here = have.as_ref().is_none_or(|h| h.contains(id));
             let mut r = Row::new(*id, String::new(), names.get(*id).unwrap_or_default(), if here { "" } else { "not downloaded" }.into());
             r.tags.extend(first_word(&r.internal));
+            r.date = f.date();
             r
         };
-        Ok(t.files.keys().map(row).collect())
+        Ok(t.files.iter().map(row).collect())
     }
 }
