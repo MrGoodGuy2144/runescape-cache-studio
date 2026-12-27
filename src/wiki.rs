@@ -58,17 +58,8 @@ pub fn link(page: Page, id: u32, name: &str) -> Option<String> {
 
 /// Without colours, and without what the game adds to copies of an item that share a page.
 fn plain(name: &str) -> String {
-    let mut out = String::new();
-    let mut rest = name;
-    while let Some((a, b)) = rest.split_once('<') {
-        out += a;
-        match b.split_once('>') {
-            Some((_, b)) => rest = b,
-            None => rest = b,
-        }
-    }
-    out += rest;
-    let mut s = out.trim();
+    let out = crate::cache::plain(name);
+    let mut s = out.as_str();
     while let Some(x) = [" (noted)", " (lent)", " (bound)"].iter().find_map(|e| s.strip_suffix(e)) {
         s = x.trim_end();
     }

@@ -6,6 +6,7 @@ use crate::raster::Camera;
 use anyhow::Result;
 use eframe::egui;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 /// Something being computed on another thread.
@@ -41,19 +42,24 @@ pub fn to_texture(ctx: &egui::Context, name: &str, i: &Img) -> egui::TextureHand
     ctx.load_texture(name, c, egui::TextureOptions::LINEAR)
 }
 
-type Key = (Page, u32);
-struct Queue {
-    jobs: Vec<Key>,
+pub type Key = (Page, u32);
+struct Queue<K> {
+    jobs: Vec<K>,
     open: bool,
 }
-/// Loads small pictures on a few threads, the most recently wanted ones first.
-pub struct Thumbs {
-    shared: Arc<(Mutex<Queue>, Condvar)>,
-    rx: mpsc::Receiver<(Key, Option<Img>)>,
-    done: HashMap<Key, (u64, Option<egui::TextureHandle>)>,
-    waiting: HashMap<Key, u64>,
+/// Makes pictures on a few threads, the most recently wanted ones first.
+pub struct Loader<K> {
+    name: &'static str,
+    shared: Arc<(Mutex<Queue<K>>, Condvar)>,
+    rx: mpsc::Receiver<(K, Option<Img>)>,
+    done: HashMap<K, (u64, Option<egui::TextureHandle>)>,
+    waiting: HashMap<K, u64>,
     frame: u64,
 }
+/// Small pictures of things.
+pub type Thumbs = Loader<Key>;
+/// Pixels of finished pictures that are kept although nothing shows them.
+const ROOM: usize = 40_000_000;
 
 pub const THUMB: usize = 96;
 
@@ -68,6 +74,7 @@ fn draw(c: &Cache, (page, id): Key) -> Result<Img> {
             let all = c.sprite(id)?;
             return Ok(all.into_iter().find(|i| i.w > 0 && i.h > 0).unwrap_or(Img::new(1, 1)).shrink_to(THUMB * 2));
         }
+        Page::Interfaces => return Ok(crate::interface::Interface::new(c, id)?.draw(c, false).img.shrink_to(THUMB * 2)),
         Page::Textures => return Ok(c.texture(id, THUMB * 2)?.shrink_to(THUMB * 2)),
         Page::Transmogs => {
             let t = crate::transmog::one(c, id).ok_or_else(|| anyhow::anyhow!("not on the list"))?;
@@ -85,12 +92,17 @@ pub fn camera_for(c: &Cache, page: Page, id: u32) -> Camera {
     a.map_or(Camera::default(), |[pitch, yaw, roll]| Camera { pitch, yaw, roll, ..Default::default() })
 }
 
-impl Thumbs {
-    pub fn new(ctx: &egui::Context, cache: Arc<Cache>) -> Self {
+pub fn thumbs(ctx: &egui::Context, cache: Arc<Cache>) -> Thumbs {
+    Loader::new(ctx, "thumb", 3, move |k| draw(&cache, k).ok())
+}
+
+impl<K: Copy + Eq + Hash + Send + 'static> Loader<K> {
+    pub fn new(ctx: &egui::Context, name: &'static str, threads: usize, draw: impl Fn(K) -> Option<Img> + Send + Sync + 'static) -> Self {
+        let draw = Arc::new(draw);
         let shared = Arc::new((Mutex::new(Queue { jobs: vec![], open: true }), Condvar::new()));
         let (tx, rx) = mpsc::channel();
-        for _ in 0..3 {
-            let (shared, tx, ctx, cache) = (shared.clone(), tx.clone(), ctx.clone(), cache.clone());
+        for _ in 0..threads {
+            let (shared, tx, ctx, draw) = (shared.clone(), tx.clone(), ctx.clone(), draw.clone());
             std::thread::spawn(move || {
                 loop {
                     let mut q = shared.0.lock().unwrap();
@@ -105,7 +117,7 @@ impl Thumbs {
                     };
                     drop(q);
                     // A damaged file must not take the loader down with it.
-                    let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&cache, key).ok())).ok().flatten();
+                    let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(key))).ok().flatten();
                     if tx.send((key, img)).is_err() {
                         return;
                     }
@@ -113,21 +125,22 @@ impl Thumbs {
                 }
             });
         }
-        Self { shared, rx, done: HashMap::new(), waiting: HashMap::new(), frame: 0 }
+        Self { name, shared, rx, done: HashMap::new(), waiting: HashMap::new(), frame: 0 }
     }
     /// Call once per frame.
     pub fn update(&mut self, ctx: &egui::Context) {
         self.frame += 1;
         for (k, img) in self.rx.try_iter() {
             self.waiting.remove(&k);
-            self.done.insert(k, (self.frame, img.map(|i| to_texture(ctx, "thumb", &i))));
+            self.done.insert(k, (self.frame, img.map(|i| to_texture(ctx, self.name, &i))));
         }
         let now = self.frame;
-        if self.done.len() > 1500 {
+        let pixels = |t: &Option<egui::TextureHandle>| t.as_ref().map_or(64, |t| t.resolution()[0] * t.resolution()[1]);
+        if self.done.values().map(|d| pixels(&d.1)).sum::<usize>() > ROOM {
             self.done.retain(|_, v| v.0 + 60 > now);
         }
         // Forget requests for rows that have scrolled away.
-        let old: Vec<Key> = self.waiting.iter().filter(|w| *w.1 + 2 < now).map(|w| *w.0).collect();
+        let old: Vec<K> = self.waiting.iter().filter(|w| *w.1 + 2 < now).map(|w| *w.0).collect();
         if !old.is_empty() {
             let mut q = self.shared.0.lock().unwrap();
             q.jobs.retain(|j| {
@@ -140,8 +153,7 @@ impl Thumbs {
         }
     }
     /// The picture; None while loading. The inner None means there is no picture.
-    pub fn get(&mut self, page: Page, id: u32) -> Option<Option<egui::TextureHandle>> {
-        let k = (page, id);
+    pub fn get(&mut self, k: K) -> Option<Option<egui::TextureHandle>> {
         if let Some(d) = self.done.get_mut(&k) {
             d.0 = self.frame;
             return Some(d.1.clone());
@@ -152,11 +164,17 @@ impl Thumbs {
         }
         None
     }
+    /// Only when it is there already.
+    pub fn peek(&mut self, k: K) -> Option<Option<egui::TextureHandle>> {
+        let d = self.done.get_mut(&k)?;
+        d.0 = self.frame;
+        Some(d.1.clone())
+    }
     pub fn busy(&self) -> bool {
         !self.waiting.is_empty()
     }
 }
-impl Drop for Thumbs {
+impl<K> Drop for Loader<K> {
     fn drop(&mut self) {
         self.shared.0.lock().unwrap().open = false;
         self.shared.1.notify_all();

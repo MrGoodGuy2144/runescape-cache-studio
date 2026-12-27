@@ -53,9 +53,26 @@ pub enum Command {
     },
     /// Print one thing as JSON
     Show { kind: String, id: u32 },
+    /// List what uses something: items, npcs, objects, models, sprites, sounds, music and so on
+    Used { kind: String, id: u32 },
+    /// Save a picture of the world map
+    Map {
+        out: PathBuf,
+        /// Tile in the middle, to the east and to the north
+        #[arg(long, default_value = "3222,3240", value_delimiter = ',')]
+        at: Vec<u32>,
+        /// Tiles from side to side, and from top to bottom
+        #[arg(long, default_value = "256,192", value_delimiter = ',')]
+        tiles: Vec<u32>,
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..4))]
+        floor: u8,
+        /// Pixels for each tile, 1 to 8
+        #[arg(long, default_value_t = 4)]
+        scale: usize,
+    },
     /// Print the link to the RuneScape Wiki: items, npcs, objects, quests, achievements, transmogs or music
     Wiki { kind: String, id: u32 },
-    /// Export: all, one of the list kinds, or sprites, textures, models, sounds, music, raw:INDEX
+    /// Export: all, one of the list kinds, or sprites, textures, interfaces, models, sounds, music, raw:INDEX
     Export {
         what: String,
         /// Only these numbers, for example 1-50,99
@@ -175,6 +192,22 @@ pub fn run(a: Args) -> Result<()> {
             let k = kind(&k)?;
             println!("{}", serde_json::to_string_pretty(&c.readable(k, c.config(k, id)?))?);
         }
+        Command::Used { kind: k, id } => {
+            let p = crate::gui::Page::parse(&k).ok_or_else(|| anyhow!("unknown kind {k:?}"))?;
+            let u = crate::used::Used::new(&c)?;
+            for x in u.of(p, id) {
+                let l = x.page.rows(&c)?;
+                let name = l.binary_search_by_key(&x.id, |r| r.id).map_or("", |i| l[i].title());
+                println!("{}\t{}\t{name}\t{}", x.page.key(), x.id, u.field(x));
+            }
+        }
+        Command::Map { out, at, tiles, floor, scale } => {
+            let two = |v: Vec<u32>| <[u32; 2]>::try_from(v).map_err(|_| anyhow!("two numbers are needed, such as 3222,3240"));
+            let (at, tiles) = (two(at)?, two(tiles)?);
+            let m = crate::map::Map::new(Arc::new(c))?;
+            let i = m.picture([0, 1].map(|k| at[k].saturating_sub(tiles[k] / 2)), tiles, floor, scale, &Progress::default())?;
+            write_file(&out, &i.png()?)?;
+        }
         Command::Wiki { kind: k, id } => {
             let p = crate::gui::Page::parse(&k).filter(|p| crate::wiki::has(*p)).ok_or_else(|| anyhow!("the wiki has no pages for \"{k}\""))?;
             println!("{}", crate::wiki::of(&c, p, id).ok_or_else(|| anyhow!("{k} {id} does not exist or has no name"))?);
@@ -191,7 +224,7 @@ pub fn run(a: Args) -> Result<()> {
                 if ids.is_some() || find.is_some() {
                     bail!("--ids and --find do not work for all");
                 }
-                let steps = export::everything(false, f, [true; 6]);
+                let steps = export::everything(false, f, [true; 7]);
                 let path = std::thread::scope(|s| {
                     let t = s.spawn(|| export::run_all(&c, steps, &out, &p));
                     while !t.is_finished() {
@@ -209,6 +242,7 @@ pub fn run(a: Args) -> Result<()> {
             let w = match what.as_str() {
                 "sprites" => What::Sprites,
                 "textures" => What::Textures,
+                "interfaces" => What::Interfaces,
                 "models" => What::Models,
                 "sounds" => What::Sounds(sound()?),
                 "music" => What::Music(sound()?),
@@ -227,6 +261,7 @@ pub fn run(a: Args) -> Result<()> {
                     What::Sounds(_) => c.index_rows(crate::core::idx::SOUNDS)?,
                     What::Models => c.index_rows(crate::core::idx::MODELS)?,
                     What::Sprites => c.index_rows(crate::core::idx::SPRITES)?,
+                    What::Interfaces => crate::interface::rows(&c)?,
                     _ => bail!("--find does not work for {what}"),
                 };
                 let hit: Vec<u32> = rows.iter().filter(|r| r.find.contains(&find)).map(|r| r.id).collect();
@@ -253,7 +288,7 @@ pub fn run(a: Args) -> Result<()> {
             }
         }
         Command::Snapshot { folder } => {
-            Snapshot::save(&*c.src, &folder, &c.src.label())?;
+            Snapshot::save(&*c.src, &folder, false)?;
             println!("{}", folder.display());
         }
         Command::Compare { old } => {
@@ -262,7 +297,7 @@ pub fn run(a: Args) -> Result<()> {
                 println!("{:24} {a} new, {ch} changed, {rm} removed files", crate::core::index_name(*i));
             }
             for d in &r.diffs {
-                println!("{:?}\t{}\t{}\t{}\t{}", d.change, d.kind.key(), d.id, d.title, d.fields);
+                println!("{:?}\t{}\t{}\t{}\t{}", d.change, d.page.key(), d.id, d.title, d.fields);
             }
             r.notes.iter().for_each(|n| println!("note: {n}"));
         }

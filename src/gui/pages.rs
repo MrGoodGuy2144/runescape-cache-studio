@@ -15,9 +15,9 @@ use std::sync::atomic::Ordering::Relaxed;
 
 pub struct ExportForm {
     pub choice: usize,
-    pub parts: [bool; 6],
+    pub parts: [bool; 7],
     csv: bool,
-    ids: String,
+    pub ids: String,
     raw: u8,
     pub download: bool,
     /// Folder, time asked, free bytes.
@@ -25,7 +25,7 @@ pub struct ExportForm {
 }
 impl Default for ExportForm {
     fn default() -> Self {
-        Self { choice: 0, parts: [true; 6], csv: false, ids: String::new(), raw: 2, download: false, free: None }
+        Self { choice: 0, parts: [true; 7], csv: false, ids: String::new(), raw: 2, download: false, free: None }
     }
 }
 
@@ -52,13 +52,70 @@ pub(super) fn star(ui: &mut egui::Ui, at: egui::Pos2, id: egui::Id, on: bool, sh
 }
 /// Rough size of a full export in GB, measured on the cache of December 2026.
 /// The game itself keeps only the music that was played; with downloads it is all of it.
-fn sizes(f: Sound, download: bool) -> [f32; 6] {
+fn sizes(f: Sound, download: bool) -> [f32; 7] {
     let k = match f {
         Sound::Ogg => 1.0,
         Sound::Flac => 4.5,
         Sound::Wav => 8.5,
     };
-    [0.2, if download { 9.0 } else { 0.1 } * k, 0.1 * k, 27.0, 4.3, 3.1]
+    [0.2, if download { 9.0 } else { 0.1 } * k, 0.1 * k, 27.0, 4.3, 3.1, 0.2]
+}
+
+/// The picture of an interface; its parts can be clicked.
+fn interface_view(ui: &mut egui::Ui, d: &mut Detail) {
+    let Some(Ok(data)) = &d.data else { return };
+    d.frame = d.frame.min(data.parts.len() - 1);
+    let t = &d.textures[d.frame];
+    let h = (ui.available_height() * 0.6).max(140.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    checker(ui, r);
+    let s = t.resolution_vec2();
+    let k = ((r.width() - 16.0) / s.x).min((r.height() - 16.0) / s.y).min(2.0);
+    let k = if k > 1.0 { k.floor() } else { k };
+    let at = egui::Rect::from_center_size(r.center(), s * k);
+    let p = ui.painter_at(r);
+    p.image(t.id(), at, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    let now = &data.parts[d.frame];
+    let frame = |id: u32, c: Color32| {
+        if let Some((_, a)) = now.places.iter().find(|x| x.0 == id) {
+            let on = |x: i32, y: i32| at.min + vec2(x as f32, y as f32) * k;
+            p.rect_stroke(egui::Rect::from_min_max(on(a[0], a[1]), on(a[2], a[3])), 0.0, egui::Stroke::new(1.5, c), egui::StrokeKind::Outside);
+        }
+    };
+    if let Some(id) = d.part {
+        frame(id, ACCENT);
+    }
+    if let Some(m) = resp.hover_pos() {
+        let m = (m - at.min) / k;
+        let below = now.at(m.x.floor() as i32, m.y.floor() as i32);
+        if let Some(id) = below.first() {
+            frame(*id, Color32::from_white_alpha(150));
+        }
+        if resp.clicked() {
+            // Again at the same place: what is behind it.
+            d.part = match d.part.and_then(|p| below.iter().position(|b| *b == p)) {
+                Some(i) => below.get(i + 1).copied(),
+                None => below.first().copied(),
+            };
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        if data.parts.len() > 1 {
+            let mut all = d.frame == 1;
+            if ui.checkbox(&mut all, "Hidden parts").on_hover_text("Also shows what the game only shows at certain moments").changed() {
+                d.frame = all as usize;
+            }
+        }
+        match d.part {
+            Some(p) => {
+                ui.label(format!("Part {p}"));
+                if ui.button("Show all parts").clicked() {
+                    d.part = None;
+                }
+            }
+            None => drop(ui.label(RichText::new("Click something in the picture to see what it is").weak())),
+        }
+    });
 }
 
 impl App {
@@ -75,6 +132,8 @@ impl App {
             Page::Export => self.export_page(ui, cache),
             Page::Search => self.search_page(ui, cache),
             Page::Dress => self.dress_page(ui, cache),
+            Page::Pair => self.pair_page(ui, &cache),
+            Page::Map => self.map_page(ui, &cache),
             _ => self.browse(ui, cache),
         }
     }
@@ -208,6 +267,14 @@ impl App {
             }
         });
         self.filters(ui);
+        if page == Page::Music {
+            self.playlist_bar(ui);
+            // The export page was opened.
+            if self.page != page {
+                return;
+            }
+        }
+        let chosen = if page == Page::Music { self.chosen_tracks() } else { None };
         ui.add_space(6.0);
         let l = self.lists.get_mut(&page).unwrap();
         let rows = match &l.rows {
@@ -222,18 +289,22 @@ impl App {
             }
             Some(Ok(r)) => r.clone(),
         };
-        let want = (l.find.trim().to_lowercase(), l.hide_missing, l.picked.clone(), l.only_favorites.then(|| self.settings.favorites.ids(&page.key())), l.order);
+        let want = (l.find.trim().to_lowercase(), l.hide_missing, l.picked.clone(), l.only_favorites.then(|| self.settings.favorites.ids(&page.key())), l.order, chosen);
         if l.applied.as_ref() != Some(&want) {
             let q = Query::new(&want.0);
             let number = want.0.parse::<u32>().ok();
             let hit = |r: &Row| {
                 (!want.1 || r.note != "not downloaded")
                     && want.3.as_ref().is_none_or(|f| f.binary_search(&r.id).is_ok())
+                    && want.5.as_ref().is_none_or(|t| t.contains(&r.id))
                     && want.2.iter().all(|(g, n)| r.tags.iter().any(|t| t.group == *g && t.name == *n))
                     && q.fits(r)
             };
             l.shown = rows.iter().enumerate().filter(|(_, r)| hit(r)).map(|(i, _)| i as u32).collect();
             want.4.sort(&mut l.shown, &rows);
+            if let Some(t) = &want.5 {
+                l.shown.sort_by_key(|i| t.iter().position(|t| *t == rows[*i as usize].id));
+            }
             // An exact number or name comes first.
             let exact = l.shown.iter().position(|i| number == Some(rows[*i as usize].id));
             let exact = exact.or_else(|| l.shown.iter().position(|i| !want.0.is_empty() && rows[*i as usize].name.to_lowercase() == want.0));
@@ -342,6 +413,8 @@ impl App {
                 Page::Sounds => k + 1,
                 Page::Models => k + 2,
                 Page::Sprites => k + 3,
+                Page::Textures => k + 4,
+                Page::Interfaces => k + 5,
                 _ => return,
             };
             self.export.ids = ranges(ids);
@@ -350,7 +423,7 @@ impl App {
     }
 
     pub(super) fn thumb(&mut self, ui: &egui::Ui, page: Page, id: u32, r: egui::Rect) {
-        match self.thumbs.as_mut().and_then(|t| t.get(page, id)) {
+        match self.thumbs.as_mut().and_then(|t| t.get((page, id))) {
             Some(Some(t)) => {
                 let s = t.resolution_vec2();
                 let k = (r.width() / s.x).min(r.height() / s.y).min(if page == Page::Sprites { 2.0 } else { 9.0 });
@@ -371,7 +444,7 @@ impl App {
         let l = self.lists.get_mut(&page).unwrap();
         let (n, selected) = (l.shown.len(), l.selected);
         if n == 0 {
-            ui.centered_and_justified(|ui| ui.label(RichText::new(if l.only_favorites && l.find.is_empty() { "No favorites here yet. Click the star of something to add it." } else { "Nothing matches this search" }).weak()));
+            ui.centered_and_justified(|ui| ui.label(RichText::new(if l.only_favorites && l.find.is_empty() { "No favorites here yet. Click the star of something to add it." } else if page == Page::Music && self.playlist.is_some() && l.find.is_empty() { "This playlist is empty. Choose All music above, then right-click a track to add it." } else { "Nothing matches this search" }).weak()));
             return;
         }
         let mut area = egui::ScrollArea::vertical().id_salt(page).auto_shrink([false, false]);
@@ -441,6 +514,7 @@ impl App {
             }
         });
         if let Some((id, t)) = play {
+            self.now_playlist = self.playlist.filter(|_| page == Page::Music);
             self.play(page, id, t);
         }
     }
@@ -560,7 +634,11 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if matches!(page, Page::Music | Page::Sounds) {
                 if ui.button(RichText::new("▶  Play").color(super::accent(ui)).strong()).clicked() {
+                    self.now_playlist = None;
                     self.play(page, id, data.title.clone());
+                }
+                if page == Page::Music {
+                    self.playlist_menu(ui, id);
                 }
                 for f in Sound::ALL {
                     if ui.button(format!("Save {}", f.ext().to_uppercase())).on_hover_text(f.label()).clicked() {
@@ -593,6 +671,15 @@ impl App {
                 }
                 self.wiki_menu(&r, page, id, &data.title);
             }
+            if super::pair::Pair::has(page) {
+                let tip = if matches!(self.pair.what, [Some(_), None]) { "Put it next to the one you chose before" } else { "Put it next to something else" };
+                if ui.button("Compare").on_hover_text(tip).clicked() {
+                    self.compare_with(page, id);
+                }
+            }
+            if page == Page::Data(Kind::Object) && ui.button("On the map").on_hover_text("Shows every place where it stands").clicked() {
+                self.find_on_map(data.title.clone(), vec![id]);
+            }
             if !data.json.is_empty() && ui.button("Copy JSON").clicked() {
                 ui.ctx().copy_text(data.json.clone());
                 self.say("Copied", false);
@@ -622,6 +709,20 @@ impl App {
                 ui.label(RichText::new(format!("No 3D view: {e:#}")).weak());
             }
             None => {}
+        }
+        if !data.parts.is_empty() {
+            interface_view(ui, d);
+            let data = d.data.as_ref()?.as_ref().ok()?;
+            self.users_tabs(ui, page, id, &cache);
+            if self.users.open && super::users::Users::has(page) {
+                return self.users_list(ui, page, id, &cache, &mut d.find);
+            }
+            // Only the clicked part, or everything.
+            let about = d.part.and_then(|p| data.about.get(&p)).map(|r| &data.lines[r.clone()]);
+            if about.is_none() {
+                ui.add(egui::TextEdit::singleline(&mut d.find).hint_text("Search in the parts").desired_width(f32::INFINITY));
+            }
+            return detail::lines(ui, about.unwrap_or(&data.lines), if about.is_some() { "" } else { &d.find });
         }
         if !d.textures.is_empty() {
             d.frame = d.frame.min(d.textures.len() - 1);
@@ -672,6 +773,10 @@ impl App {
             t.clear();
             return None;
         }
+        self.users_tabs(ui, page, id, &cache);
+        if self.users.open && super::users::Users::has(page) {
+            return self.users_list(ui, page, id, &cache, &mut d.find);
+        }
         if data.lines.len() > 12 {
             ui.add(egui::TextEdit::singleline(&mut d.find).hint_text("Search in these properties").desired_width(f32::INFINITY));
         }
@@ -684,6 +789,7 @@ impl App {
         ui.horizontal(|ui| self.header(ui));
         ui.add_space(8.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.news(ui);
             card(ui, |ui| {
                 ui.set_width(ui.available_width());
                 title(ui, "Game files");
@@ -763,14 +869,56 @@ impl App {
         });
     }
 
+    /// What happened since the last time: an update of the game, or of this program.
+    fn news(&mut self, ui: &mut egui::Ui) {
+        if let Some(v) = self.newer.clone() {
+            card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Version {v} of this program is out")).strong());
+                    ui.label(RichText::new(format!("you have {}", env!("CARGO_PKG_VERSION"))).weak());
+                    ui.hyperlink_to("Download page", crate::update::PAGE);
+                    if ui.button("Not now").clicked() {
+                        self.newer = None;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+        }
+        if let (Some(p), Some(c)) = (self.before.clone(), self.cache.clone()) {
+            card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                title(ui, "The game was updated");
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Show what's new").strong()).clicked() {
+                        self.old = Some(p);
+                        self.start_compare(&c);
+                        self.go(Page::Compare, None);
+                    }
+                    ui.label(RichText::new(format!("New, changed and removed since {}", name.split(' ').next().unwrap_or(""))).weak());
+                });
+            });
+            ui.add_space(10.0);
+        }
+    }
+
     // -------------------------------------------------------------- compare
+
+    fn start_compare(&mut self, cache: &Arc<Cache>) {
+        let (Some(old), new) = (self.old.clone(), cache.clone()) else { return };
+        self.report = None;
+        self.report_kind = None;
+        self.report_task = Some(Task::new(&self.ctx, move || history::compare(&Cache::new(open_dir(&old)?, None), &new)));
+    }
 
     fn compare(&mut self, ui: &mut egui::Ui, cache: Arc<Cache>) {
         ui.horizontal(|ui| self.header(ui));
         ui.add_space(8.0);
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label("Save a snapshot now and compare with it after a game update: new, changed and removed items, NPCs, quests and more.");
+            ui.label("New, changed and removed items, NPCs, quests, models, sprites, music and more between two states of the game.");
+            ui.label(RichText::new(if self.settings.remember { "The program saves a snapshot by itself after every game update and keeps the last three. Those you save here stay until you delete them." } else { "Save a snapshot now and compare with it after a game update." }).weak());
             ui.horizontal(|ui| {
                 if self.snap_task.is_some() {
                     ui.spinner();
@@ -778,8 +926,8 @@ impl App {
                 } else if ui.button("Save a snapshot now").clicked() {
                     let c = cache.clone();
                     self.snap_task = Some(Task::new(ui.ctx(), move || {
-                        let dir = data_dir().join("snapshots").join(stamp());
-                        history::Snapshot::save(&*c.src, &dir, &c.src.label())?;
+                        let dir = data_dir().join("snapshots").join(history::stamp());
+                        history::Snapshot::save(&*c.src, &dir, false)?;
                         Ok(dir)
                     }));
                 }
@@ -798,9 +946,7 @@ impl App {
                 }
                 let ready = self.old.is_some() && self.report_task.is_none();
                 if ui.add_enabled(ready, egui::Button::new(RichText::new("Compare").strong())).clicked() {
-                    let (old, new) = (self.old.clone().unwrap(), cache.clone());
-                    self.report = None;
-                    self.report_task = Some(Task::new(ui.ctx(), move || history::compare(&Cache::new(open_dir(&old)?, None), &new)));
+                    self.start_compare(&cache);
                 }
             });
         });
@@ -810,7 +956,9 @@ impl App {
             return;
         }
         let mut go = None;
-        match &self.report {
+        // Taken out while drawing, because pictures need the rest of the program.
+        let report = self.report.take();
+        match &report {
             None => {}
             Some(Err(e)) => {
                 ui.colored_label(ui.visuals().error_fg_color, format!("{e:#}"));
@@ -829,20 +977,36 @@ impl App {
                 for x in &r.notes {
                     ui.colored_label(ui.visuals().warn_fg_color, x);
                 }
+                let mut kinds: Vec<(Page, usize)> = vec![];
+                for d in &r.diffs {
+                    match kinds.iter_mut().find(|k| k.0 == d.page) {
+                        Some(k) => k.1 += 1,
+                        None => kinds.push((d.page, 1)),
+                    }
+                }
+                if kinds.len() > 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.report_kind, None, "All");
+                        for (p, n) in kinds {
+                            ui.selectable_value(&mut self.report_kind, Some(p), format!("{} {n}", p.title()));
+                        }
+                    });
+                }
                 let f = self.report_find.to_lowercase();
                 let words: Vec<&str> = f.split_whitespace().collect();
-                let hit: Vec<_> = r
+                let kind = self.report_kind;
+                let hit: Vec<&history::Diff> = r
                     .diffs
                     .iter()
                     .filter(|d| {
-                        let t = if words.is_empty() { String::new() } else { format!("{} {:?} {} {} {}", d.kind.key(), d.change, d.title, d.fields, d.id).to_lowercase() };
-                        words.iter().all(|w| t.contains(w))
+                        let t = if words.is_empty() { String::new() } else { format!("{} {:?} {} {} {}", d.page.key(), d.change, d.title, d.fields, d.id).to_lowercase() };
+                        kind.is_none_or(|k| k == d.page) && words.iter().all(|w| t.contains(w))
                     })
                     .collect();
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 26.0, hit.len(), |ui, range| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 38.0, hit.len(), |ui, range| {
                     for d in &hit[range] {
-                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-                        let v = ui.visuals();
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+                        let v = ui.visuals().clone();
                         if resp.hovered() {
                             ui.painter().rect_filled(rect, 4.0, v.faint_bg_color);
                         }
@@ -853,18 +1017,23 @@ impl App {
                         };
                         let f = egui::FontId::proportional(13.5);
                         let at = |x: f32| egui::pos2(rect.left() + x, rect.center().y);
+                        // What is gone cannot be drawn.
+                        if d.page.has_thumbs() && d.change != Change::Removed {
+                            self.thumb(ui, d.page, d.id, egui::Rect::from_center_size(at(258.0), vec2(34.0, 34.0)));
+                        }
                         let p = ui.painter_at(rect);
                         p.text(at(8.0), egui::Align2::LEFT_CENTER, word, f.clone(), col);
-                        p.text(at(74.0), egui::Align2::LEFT_CENTER, format!("{}  {}", d.kind.plural(), d.id), f.clone(), v.weak_text_color());
-                        let t = p.text(at(230.0), egui::Align2::LEFT_CENTER, &d.title, f.clone(), v.text_color());
+                        p.text(at(74.0), egui::Align2::LEFT_CENTER, format!("{}  {}", d.page.title(), d.id), f.clone(), v.weak_text_color());
+                        let t = p.text(at(284.0), egui::Align2::LEFT_CENTER, &d.title, f.clone(), v.text_color());
                         p.text(egui::pos2(t.right() + 14.0, rect.center().y), egui::Align2::LEFT_CENTER, &d.fields, egui::FontId::proportional(12.0), v.weak_text_color());
                         if resp.clicked() && d.change != Change::Removed {
-                            go = Some((Page::Data(d.kind), d.id));
+                            go = Some((d.page, d.id));
                         }
                     }
                 });
             }
         }
+        self.report = report;
         if let Some((p, id)) = go {
             self.go(p, Some(id));
         }
@@ -887,6 +1056,7 @@ impl App {
                 Page::Models => What::Models,
                 Page::Sprites => What::Sprites,
                 Page::Textures => What::Textures,
+                Page::Interfaces => What::Interfaces,
                 Page::Files(i) => What::Raw(i),
                 _ => continue,
             };
@@ -911,6 +1081,10 @@ impl App {
             return;
         }
         r.context_menu(|ui| {
+            if page == Page::Music {
+                self.playlist_menu(ui, id);
+                ui.separator();
+            }
             let Some(url) = crate::wiki::link(page, id, name) else {
                 ui.label(RichText::new("Without a name there is no wiki page").weak());
                 return;
@@ -962,7 +1136,7 @@ impl App {
         ui.horizontal(|ui| {
             self.header(ui);
             if !self.settings.favorites.is_empty() && ui.button("Export these...").clicked() {
-                self.export.choice = Kind::ALL.len() + 7;
+                self.export.choice = Kind::ALL.len() + 8;
                 self.go(Page::Export, None);
             }
         });
@@ -1017,31 +1191,31 @@ impl App {
         ui.add_space(8.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut names: Vec<String> = Kind::ALL.iter().map(|k| k.plural().to_string()).collect();
-            names.extend(["Music", "Sound effects", "3D models", "Sprites", "Textures", "Raw files", "Everything", "Favorites"].map(String::from));
+            names.extend(["Music", "Sound effects", "3D models", "Sprites", "Textures", "Interfaces", "Raw files", "Everything", "Favorites"].map(String::from));
             let k = Kind::ALL.len();
             card(ui, |ui| {
                 ui.set_width(ui.available_width());
                 title(ui, "What");
                 ui.horizontal_wrapped(|ui| {
-                    for i in [k + 6, k + 7] {
+                    for i in [k + 7, k + 8] {
                         ui.selectable_value(&mut self.export.choice, i, RichText::new(&names[i]).strong());
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    for (i, n) in names.iter().enumerate().take(k + 6) {
+                    for (i, n) in names.iter().enumerate().take(k + 7) {
                         ui.selectable_value(&mut self.export.choice, i, n);
                     }
                 });
                 ui.add_space(6.0);
                 let c = self.export.choice;
                 title(ui, "How");
-                let all = c == k + 6;
+                let all = c == k + 7;
                 if all {
                     let gb = sizes(self.settings.sound(), self.export.download);
                     for (i, n) in export::PARTS.iter().enumerate() {
                         ui.checkbox(&mut self.export.parts[i], format!("{n}  (about {:.1} GB)", gb[i]));
                     }
-                    let sum: f32 = (0..6).filter(|i| self.export.parts[*i]).map(|i| gb[i]).sum();
+                    let sum: f32 = (0..7).filter(|i| self.export.parts[*i]).map(|i| gb[i]).sum();
                     // Asked now and then, not for every picture.
                     let now = ui.input(|i| i.time);
                     if self.export.free.as_ref().is_none_or(|f| f.0 != self.settings.out || now - f.1 > 3.0) {
@@ -1058,18 +1232,18 @@ impl App {
                     }
                     ui.add_space(4.0);
                 }
-                if c == k + 7 {
+                if c == k + 8 {
                     let n: usize = self.favorite_steps().iter().map(|s| s.2.as_ref().map_or(0, Vec::len)).sum();
                     ui.label(match n {
                         0 => "There is nothing to export among your favorites yet.".to_string(),
                         _ => format!("{n} favorites, into a folder called Favorites. Items, NPCs and the like become data; their 3D models are saved from the viewer."),
                     });
                 }
-                if c < k || (all && self.export.parts[0]) || c == k + 7 {
+                if c < k || (all && self.export.parts[0]) || c == k + 8 {
                     ui.radio_value(&mut self.export.csv, false, "Data as JSON with everything");
                     ui.radio_value(&mut self.export.csv, true, "Data as CSV table for Excel and other spreadsheets (simple fields only)");
                 }
-                if c == k || c == k + 1 || (all && (self.export.parts[1] || self.export.parts[2])) || c == k + 7 {
+                if c == k || c == k + 1 || (all && (self.export.parts[1] || self.export.parts[2])) || c == k + 8 {
                     ui.add_space(4.0);
                     for f in Sound::ALL {
                         let mut on = self.settings.sound();
@@ -1081,10 +1255,10 @@ impl App {
                 if c == k + 2 {
                     ui.label("GLB files with textures, for Blender and other 3D programs");
                 }
-                if c == k + 3 || c == k + 4 {
+                if (k + 3..=k + 5).contains(&c) {
                     ui.label("PNG files with transparency");
                 }
-                if c == k + 5 {
+                if c == k + 6 {
                     ui.label("Unpacked files exactly as the game stores them");
                     egui::ComboBox::from_id_salt("raw").width(240.0).height(500.0).selected_text(format!("{}  {}", self.export.raw, index_name(self.export.raw))).show_ui(ui, |ui| {
                         if let Some(Ok(info)) = &self.info {
@@ -1095,7 +1269,7 @@ impl App {
                     });
                 }
                 ui.add_space(6.0);
-                if c < k + 6 {
+                if c < k + 7 {
                     title(ui, "Which");
                     ui.horizontal(|ui| {
                         ui.label("Numbers");
@@ -1119,12 +1293,12 @@ impl App {
             if ui.add_enabled_ui(!running, |ui| ui.add_sized(vec2(150.0, 34.0), egui::Button::new(RichText::new("Start export").strong().size(15.0)))).inner.clicked() {
                 let c = self.export.choice;
                 let out = self.settings.out.clone();
-                if c == k + 6 || c == k + 7 {
-                    let steps = if c == k + 6 { export::everything(self.export.csv, self.settings.sound(), self.export.parts) } else { self.favorite_steps() };
+                if c == k + 7 || c == k + 8 {
+                    let steps = if c == k + 7 { export::everything(self.export.csv, self.settings.sound(), self.export.parts) } else { self.favorite_steps() };
                     if steps.is_empty() {
                         return self.say("There is nothing chosen to export", true);
                     }
-                    let dir = if c == k + 6 { out } else { out.join("Favorites") };
+                    let dir = if c == k + 7 { out } else { out.join("Favorites") };
                     return self.start_job(names[c].clone(), steps, dir);
                 }
                 let what = match c {
@@ -1135,6 +1309,7 @@ impl App {
                     c if c == k + 2 => What::Models,
                     c if c == k + 3 => What::Sprites,
                     c if c == k + 4 => What::Textures,
+                    c if c == k + 5 => What::Interfaces,
                     _ => What::Raw(self.export.raw),
                 };
                 let ids = self.export.ids.trim();
@@ -1202,13 +1377,14 @@ impl App {
         ui.add_space(10.0);
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            title(ui, "Missing files");
+            title(ui, "Downloads and snapshots");
             if ui.checkbox(&mut self.settings.download, "Download files from Jagex when you open something the game has not downloaded yet").changed() {
                 if let Some(c) = &self.cache {
                     c.download.store(self.settings.download, Relaxed);
                 }
             }
             ui.label(RichText::new("Most music needs this. Downloads go to this program's own folder, never into the game's.").weak());
+            ui.checkbox(&mut self.settings.remember, "Save a snapshot after every game update, to show what is new").on_hover_text("About 30 MB each. The last three are kept.");
             if ui.button("Open that folder").clicked() {
                 let _ = std::fs::create_dir_all(data_dir());
                 work::open_folder(&data_dir());
@@ -1219,6 +1395,7 @@ impl App {
             ui.set_width(ui.available_width());
             title(ui, "About");
             ui.label(format!("RuneScape Cache Studio {}", env!("CARGO_PKG_VERSION")));
+            ui.checkbox(&mut self.settings.look_for_new, "Tell me when there is a new version").on_hover_text("Asks GitHub for the newest version number when the program starts. Nothing about you or your game is sent.");
             ui.label("Successor to Viller's RuneScape Cache Tools. File layouts were checked against the work of the rsmv project.");
             ui.label(RichText::new("Not made or supported by Jagex. The game's content belongs to Jagex Ltd.").weak());
         });
@@ -1338,7 +1515,7 @@ fn detail_table(ui: &mut egui::Ui, l: &[detail::Line]) {
 }
 
 /// Numbers as text for the export page: 1-3, 7
-fn ranges(mut ids: Vec<u32>) -> String {
+pub(super) fn ranges(mut ids: Vec<u32>) -> String {
     ids.sort_unstable();
     ids.dedup();
     let parts = ids.chunk_by(|a, b| a + 1 == *b).map(|c| if c.len() == 1 { c[0].to_string() } else { format!("{}-{}", c[0], c[c.len() - 1]) });
@@ -1346,7 +1523,7 @@ fn ranges(mut ids: Vec<u32>) -> String {
 }
 
 /// Checkerboard, so that transparent parts are visible.
-fn checker(ui: &egui::Ui, r: egui::Rect) {
+pub(super) fn checker(ui: &egui::Ui, r: egui::Rect) {
     let v = ui.visuals();
     let p = ui.painter_at(r);
     p.rect_filled(r, 6.0, v.extreme_bg_color);
@@ -1358,23 +1535,6 @@ fn checker(ui: &egui::Ui, r: egui::Rect) {
         }
     }
 }
-
-/// Current date and time in UTC for folder names, such as 2026-12-25 14.30.05.
-fn stamp() -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let (days, s) = ((t / 86400) as i64, t % 86400);
-    // Civil date from day count.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    let y = yoe + era * 400 + (m <= 2) as i64;
-    format!("{y:04}-{m:02}-{d:02} {:02}.{:02}.{:02}", s / 3600, s / 60 % 60, s % 60)
-}
-
 
 #[cfg(test)]
 mod tests {

@@ -93,6 +93,18 @@ pub fn shoot(o: &Shot) -> Result<Img> {
             app.large = o.large;
             if page == Page::Dress {
                 app.dress.next = Some(super::dress::Next::Outfit(o.find.clone()));
+            } else if page == Page::Pair {
+                // Two things of one kind, as items:4151,995.
+                let (k, ids) = o.find.split_once(':').unwrap_or(("items", &o.find));
+                for (i, id) in ids.split(',').filter_map(|i| i.parse().ok()).take(2).enumerate() {
+                    app.pair.set(i, Page::parse(k).map(|p| (p, id)));
+                }
+            } else if page == Page::Map && !o.find.is_empty() {
+                // Tile, floor and pixels for each tile.
+                let v: Vec<f32> = o.find.split(',').filter_map(|v| v.parse().ok()).collect();
+                if let [x, y, level, zoom] = v[..] {
+                    (app.map.mid, app.map.level, app.map.zoom) = ([x, y], level as u8, zoom);
+                }
             } else if page == Page::Search {
                 app.search.find = o.find.clone();
                 app.search.inside = o.large;
@@ -456,7 +468,7 @@ mod tests {
             assert_ne!(h.app.selected(), Some(first), "arrow key on {p:?}");
             assert!(h.app.detail.as_ref().unwrap().data.is_some());
         }
-        assert_eq!(seen.len(), 23, "{seen:?}");
+        assert_eq!(seen.len(), 26, "{seen:?}");
         // Search, open a result, follow history back and forward.
         h.app.go(Page::parse("items").unwrap(), None);
         h.settle();
@@ -802,6 +814,327 @@ mod tests {
 
     #[test]
     #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn whats_new() {
+        let ctx = egui::Context::default();
+        let dir: std::path::PathBuf = std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into();
+        let root = std::env::temp_dir().join(format!("rsct-news-{}", std::process::id()));
+        crate::history::remember(&crate::history::tests::Older(crate::source::open_dir(&dir).unwrap()), &root).unwrap();
+        let s = Settings { cache: Some(dir), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        assert!(h.app.before.is_none(), "tests leave the real snapshots alone");
+        let c = h.app.cache.clone().unwrap();
+        h.app.remember(&c, root.clone());
+        h.settle();
+        assert!(h.app.before.is_some());
+        h.app.newer = Some("9.9.9".into());
+        h.settle();
+        // The button on the first card below the note about the new version.
+        for y in (90..190).step_by(8) {
+            if h.app.page == Page::Home {
+                h.click(250.0, y as f32);
+            }
+        }
+        h.settle();
+        assert_eq!(h.app.page, Page::Compare);
+        let n = h.app.report.as_ref().unwrap().as_ref().unwrap().diffs.len();
+        assert!(n > 2);
+        // The first one opens.
+        h.app.report_kind = Some(Page::Sprites);
+        h.settle();
+        for y in (190..300).step_by(10) {
+            if h.app.page == Page::Compare {
+                h.click(600.0, y as f32);
+            }
+        }
+        h.settle();
+        assert_eq!((h.app.page, h.app.selected()), (Page::Sprites, Some(37695)));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn used_by() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        // The model of the abyssal whip leads back to it.
+        h.app.go(Page::Models, Some(5412));
+        h.settle();
+        for y in (380..620).step_by(6) {
+            for x in [930.0, 960.0, 1000.0] {
+                if !h.app.users.open && h.app.page == Page::Models {
+                    h.click(x, y as f32);
+                }
+            }
+        }
+        h.settle();
+        assert!(h.app.users.open, "the button can be clicked");
+        let items = Page::parse("items").unwrap();
+        for y in (460..700).step_by(8) {
+            if h.app.page == Page::Models {
+                h.click(1000.0, y as f32);
+            }
+        }
+        h.settle();
+        assert_eq!(h.app.page, items);
+        // Every kind of page can show it, also when nothing uses the thing.
+        for (p, id) in [(items, 995), (Page::Sprites, 0), (Page::Sounds, 7186), (Page::Music, 86460), (Page::Textures, 46197), (Page::parse("enums").unwrap(), 1345), (Page::parse("params").unwrap(), 2821)] {
+            h.app.go(p, Some(id));
+            h.settle();
+            assert_eq!((h.app.page, h.app.selected()), (p, Some(id)));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn playlists() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        h.app.go(Page::Music, None);
+        h.settle();
+        let shown = |h: &Hand| {
+            let l = &h.app.lists[&Page::Music];
+            let rows = l.rows.as_ref().unwrap().as_ref().unwrap();
+            l.shown.iter().map(|i| rows[*i as usize].id).collect::<Vec<_>>()
+        };
+        let all = shown(&h);
+        // The button for a new one is next to the menu.
+        for x in (400..560).step_by(10) {
+            for y in [58.0, 90.0] {
+                if h.app.settings.playlists.is_empty() {
+                    h.click(x as f32, y);
+                }
+            }
+        }
+        assert_eq!((h.app.settings.playlists.len(), h.app.playlist), (1, Some(0)));
+        h.settle();
+        assert!(shown(&h).is_empty());
+        // Its order is kept, and playing goes on in it although the page shows something else.
+        let tracks = vec![all[9], all[2], all[5]];
+        h.app.settings.playlists[0].tracks = tracks.clone();
+        h.settle();
+        assert_eq!(shown(&h), tracks);
+        h.app.playlist = None;
+        h.app.now_playlist = Some(0);
+        h.settle();
+        assert_eq!(shown(&h), all);
+        h.app.now = Some((Page::Music, tracks[1], String::new()));
+        for want in [tracks[2], tracks[0], tracks[1]] {
+            h.app.skip(1);
+            assert_eq!(h.app.now.as_ref().unwrap().1, want);
+        }
+        // The right mouse button on a track.
+        h.press(egui::pos2(300.0, 200.0), PointerButton::Secondary);
+        h.settle();
+        // Kept in the settings file.
+        let text = serde_json::to_string(&h.app.settings).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap().playlists, h.app.settings.playlists);
+        // Opening a track that is not in the chosen list shows all music again.
+        h.app.playlist = Some(0);
+        h.settle();
+        h.app.go(Page::Music, Some(all[20]));
+        h.settle();
+        assert_eq!((h.app.playlist, shown(&h)), (None, all));
+    }
+
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn side_by_side() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        let items = Page::parse("items").unwrap();
+        h.app.go(items, Some(4151));
+        h.settle();
+        // The button above the details; it stands in the line below the number.
+        for x in (1015..1070).step_by(12) {
+            if h.app.page == items {
+                h.click(x as f32, 161.0);
+            }
+        }
+        h.settle();
+        assert_eq!((h.app.page, h.app.pair.what), (Page::Pair, [Some((items, 4151)), None]));
+        h.app.go(items, Some(1127));
+        h.settle();
+        h.app.compare_with(items, 1127);
+        h.settle();
+        assert_eq!(h.app.pair.what, [Some((items, 4151)), Some((items, 1127))]);
+        // Both can be seen, and turning one turns the other.
+        let yaw = |h: &Hand| [0, 1].map(|i| h.app.pair.details[i].as_ref().unwrap().view.cam.yaw);
+        assert!(h.app.pair.details.iter().flatten().all(|d| d.viewer.shown.is_some()));
+        let was = yaw(&h);
+        h.frame(vec![Event::PointerMoved(pos2(400.0, 230.0))]);
+        h.frame(vec![Event::PointerButton { pos: pos2(400.0, 230.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        h.frame(vec![Event::PointerMoved(pos2(460.0, 230.0))]);
+        h.frame(vec![Event::PointerMoved(pos2(480.0, 230.0))]);
+        h.frame(vec![Event::PointerButton { pos: pos2(480.0, 230.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.settle();
+        let now = yaw(&h);
+        assert!((now[0] - was[0]).abs() > 0.1 && ((now[1] - was[1]) - (now[0] - was[0])).abs() < 1e-3, "{was:?} {now:?}");
+        // Things without a model, and of two kinds.
+        for (p, a, b) in [("quests", 531, 533), ("sprites", 0, 1), ("models", 5409, 5412), ("enums", 1345, 1351)] {
+            let p = Page::parse(p).unwrap();
+            h.app.pair.set(0, Some((p, a)));
+            h.app.pair.set(1, Some((p, b)));
+            h.settle();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn world_map() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        h.app.go(Page::Map, None);
+        h.settle();
+        assert!(h.app.map.map().is_some());
+        // Dragging moves it, the wheel zooms to where the mouse is.
+        let mid = h.app.map.mid;
+        h.frame(vec![Event::PointerMoved(pos2(500.0, 400.0))]);
+        h.frame(vec![Event::PointerButton { pos: pos2(500.0, 400.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        h.frame(vec![Event::PointerMoved(pos2(560.0, 400.0))]);
+        h.frame(vec![Event::PointerMoved(pos2(590.0, 430.0))]);
+        h.frame(vec![Event::PointerButton { pos: pos2(590.0, 430.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.settle();
+        let now = h.app.map.mid;
+        assert!((mid[0] - now[0] - 30.0).abs() < 1.0 && (now[1] - mid[1] - 10.0).abs() < 1.0, "{mid:?} {now:?}");
+        assert!(h.app.map.picked.is_none(), "dragging is not clicking");
+        // Every object of a kind, one after the other, and what stands there.
+        let objects = Page::parse("objects").unwrap();
+        h.app.find_on_map("Bank booth".into(), vec![782]);
+        h.settle();
+        assert!(h.app.map.pins.len() > 10);
+        let (x, y, here) = h.app.map.picked.clone().unwrap();
+        assert!(here.iter().any(|l| l.id == 782));
+        // The arrows next to them.
+        let first = (x, y);
+        h.click(1032.0, 98.0);
+        h.settle();
+        let (x, y, here) = h.app.map.picked.clone().unwrap();
+        assert!((x, y) != first && here.iter().any(|l| l.id == 782), "{x} {y} {first:?}");
+        // A double click opens what stands there, and Back returns.
+        std::thread::sleep(Duration::from_millis(350)); // else it is the third click
+        for pressed in [true, false, true, false] {
+            let pos = pos2(584.0, 419.0);
+            h.frame(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        h.settle();
+        assert_eq!((h.app.page, h.app.selected()), (objects, Some(782)));
+        h.key(Key::ArrowLeft, Modifiers::ALT);
+        assert_eq!(h.app.page, Page::Map);
+        // The search, and places as numbers.
+        for (text, x, y) in [("3222, 3240", 3222, 3240), ("varrock", 3212, 3428)] {
+            h.app.focus_find = true;
+            h.settle();
+            h.key(Key::A, Modifiers::COMMAND);
+            h.frame(vec![Event::Text(text.into())]);
+            h.settle();
+            h.click(1100.0, 142.0);
+            h.settle();
+            let m = h.app.map.mid;
+            assert!((m[0] - x as f32).abs() < 200.0 && (m[1] - y as f32).abs() < 200.0, "{text}: {m:?}");
+        }
+        // Links to a place, all floors and all distances.
+        h.app.go(Page::Map, Some(crate::gui::map::pack(3200, 3200, 1)));
+        h.settle();
+        assert_eq!((h.app.map.mid, h.app.map.level), ([3200.5, 3200.5], 1));
+        for (level, zoom) in [(0, 0.3), (1, 1.0), (2, 8.0), (3, 48.0)] {
+            (h.app.map.level, h.app.map.zoom) = (level, zoom);
+            h.settle();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn interfaces() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        // Found by a text somewhere in it.
+        h.app.go(Page::Interfaces, None);
+        h.settle();
+        h.app.lists.get_mut(&Page::Interfaces).unwrap().find = "mystery cracker".into();
+        h.settle();
+        let l = &h.app.lists[&Page::Interfaces];
+        let Some(Ok(rows)) = &l.rows else { panic!("no list") };
+        assert!(l.shown.iter().any(|i| rows[*i as usize].id == 329));
+        h.app.go(Page::Interfaces, Some(329));
+        h.settle();
+        let part = |h: &Hand| h.app.detail.as_ref().unwrap().part;
+        assert_eq!(part(&h), None);
+        // Clicking the picture picks a part, again what is behind it.
+        h.click(1010.0, 250.0);
+        let first = part(&h).expect("a part");
+        h.click(1010.0, 250.0);
+        assert_ne!(part(&h), Some(first));
+        let all = h.the("Show all parts");
+        h.press(all, PointerButton::Primary);
+        assert_eq!(part(&h), None);
+        // Others, some with hidden parts, some that fill the window.
+        for id in [14, 21, 762, 1253, 1477, 744] {
+            h.app.go(Page::Interfaces, Some(id));
+            h.settle();
+            let d = h.app.detail.as_mut().unwrap();
+            let n = match &d.data { Some(Ok(d)) => d.parts.len(), _ => panic!("{id}") };
+            d.frame = n - 1;
+            h.click(1010.0, 250.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn all_animations() {
+        use super::super::viewer::Save;
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        let npcs = Page::parse("npcs").unwrap();
+        for id in [2745, 1] {
+            h.app.go(npcs, Some(id));
+            h.settle();
+            let c = h.app.cache.clone().unwrap();
+            let own = c.own_animations(crate::cache::Kind::Npc, id);
+            assert!(own.len() > 1, "{own:?}");
+            let make = |what| {
+                let d = h.app.detail.as_ref().unwrap();
+                let (_, make) = d.viewer.save(&c, npcs, id, &d.view, [0; 3], h.app.stage.backdrop.clone(), &h.app.settings, what).unwrap();
+                let f = make(&Default::default()).unwrap();
+                let n = u32::from_le_bytes(f[12..16].try_into().unwrap()) as usize;
+                if let Some(dir) = std::env::var_os("RSCT_KEEP") {
+                    std::fs::write(std::path::Path::new(&dir).join(format!("{id}-{}.glb", what == Save::GlbAll)), &f).unwrap();
+                }
+                serde_json::from_slice::<serde_json::Value>(&f[20..20 + n]).unwrap()
+            };
+            let (one, all) = (make(Save::Glb(true)), make(Save::GlbAll));
+            assert_eq!(one["animations"].as_array().unwrap().len(), 1);
+            let list = all["animations"].as_array().unwrap();
+            println!("{id}: {:?}", list.iter().map(|a| a["name"].as_str().unwrap()).collect::<Vec<_>>());
+            assert_eq!(list.len(), own.len());
+            // Each moves the same bones, so that none is left as another one put it.
+            let n = list[0]["channels"].as_array().unwrap().len();
+            assert!(n >= one["animations"][0]["channels"].as_array().unwrap().len() && list.iter().all(|a| a["channels"].as_array().unwrap().len() == n));
+            assert_eq!(one["nodes"].as_array().unwrap().len(), all["nodes"].as_array().unwrap().len());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
     fn favorites_and_export() {
         let ctx = egui::Context::default();
         let out = std::env::temp_dir().join(format!("rsct-test-{}", std::process::id()));
@@ -870,26 +1203,26 @@ mod tests {
         let steps = h.app.favorite_steps();
         assert!(steps.iter().filter(|s| matches!(s.1, crate::export::What::Json(_))).count() == 1, "items and transmogs share a file");
         let p = crate::export::Progress::default();
-        let few: Vec<_> = crate::export::everything(false, crate::export::Sound::Ogg, [true; 6]).into_iter().map(|(n, w, _)| {
+        let few: Vec<_> = crate::export::everything(false, crate::export::Sound::Ogg, [true; 7]).into_iter().map(|(n, w, _)| {
             let textures = c.table(crate::core::idx::TEXTURES_DDS).unwrap().files.keys().copied().take(20).collect();
             (n, w, Some(if w == crate::export::What::Textures { textures } else { (0..40).collect() }))
         }).collect();
-        assert_eq!(few.len(), crate::cache::Kind::ALL.len() + 5);
+        assert_eq!(few.len(), crate::cache::Kind::ALL.len() + 6);
         crate::export::run_all(&c, steps, &out.join("Favorites"), &p).unwrap();
         crate::export::run_all(&c, few, &out, &p).unwrap();
         let read = |f: &str| std::fs::read_to_string(out.join(f)).unwrap();
         assert!(read("Favorites/items.json").contains("Abyssal whip") && read("Favorites/items.json").contains("Ring of stone"));
         let before = read("npcs.json");
-        for d in ["models", "sprites", "textures"] {
+        for d in ["models", "sprites", "textures", "interfaces"] {
             assert!(out.join(d).read_dir().unwrap().count() > 5, "{d}");
         }
         // A disk that is nearly full: it stops and leaves finished files alone.
         p.reserve.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
-        let e = crate::export::run_all(&c, crate::export::everything(false, crate::export::Sound::Ogg, [true; 6]), &out, &p).unwrap_err();
+        let e = crate::export::run_all(&c, crate::export::everything(false, crate::export::Sound::Ogg, [true; 7]), &out, &p).unwrap_err();
         assert!(e.to_string().contains("free on this disk"), "{e:#}");
         assert_eq!(read("npcs.json"), before);
         // The export page in both new forms.
-        for choice in [6, 7] {
+        for choice in [7, 8] {
             h.app.go(Page::Export, None);
             h.app.export.choice = crate::cache::Kind::ALL.len() + choice;
             h.settle();

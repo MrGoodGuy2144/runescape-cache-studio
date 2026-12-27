@@ -268,17 +268,7 @@ pub fn thing_name(c: &Cache, t: Thing) -> String {
         }
     }
     let name = c.config(kind, id).ok().and_then(|m| Some(m.get("name")?.as_str()?.to_string())).unwrap_or_default();
-    // Names can hold colour codes such as <col=B8D1D1>.
-    let mut plain = String::new();
-    let mut inside = false;
-    for ch in name.chars() {
-        match ch {
-            '<' => inside = true,
-            '>' => inside = false,
-            _ if !inside => plain.push(ch),
-            _ => {}
-        }
-    }
+    let plain = crate::cache::plain(&name);
     if !plain.is_empty() {
         return plain;
     }

@@ -30,6 +30,14 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 - **Search everything** at once by name or number: all game data, music, sounds, models, sprites and
   textures. It can also look inside descriptions, options and quest requirements,
   and "Newest" shows what was added to the game last.
+- **World map:** every surface, cave and floor drawn from the game's map files, with the names and icons of the game.
+  Move and zoom it, find places and objects by name, step through every place where an object stands, and click a
+  tile to see and open what is on it. Any part can be saved as a picture. People and monsters are not on it, because
+  the game's server decides where they are.
+- **Interfaces:** the game's windows, menus and bars put together from their parts, in the game's own fonts. Search for any
+  text in them, and click a part to see its sprite, model or text. Things the game fills in while it runs are missing.
+- **Used by:** what uses an item, model, sprite, sound and so on, from quests to interfaces.
+- **Side by side:** two things next to each other, turning together, with the differences between them.
 - **Wiki links:** items, NPCs, objects, quests, achievements, transmogrifications and music open their page
   on the [RuneScape Wiki](https://runescape.wiki), with the Wiki button or a right-click in any list.
 - **History:** go back and forward as in a browser; right-click the arrows to jump to any item, track or other thing you opened before.
@@ -49,17 +57,19 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   changing into each of its forms. The game's own animation is used where the files have one; for the
   rest a puff of smoke is added. The files do not say which item belongs to which form, so that list
   is part of the program; guesses are marked.
-- **Save models** as GLB (Blender, also with bones and animation), STL (3D printing), a
+- **Save models** as GLB (Blender, also with bones and one or all of its animations), STL (3D printing), a
   picture or a looping GIF. The gear next to the save menu, or the settings, have the file type (PNG, WebP or JPG), shape, size up to 5000 pixels and background of
   pictures, and the frames per second, size, quality, speed, turning (the camera or the model) and transparent background of GIFs. Sparks, smoke and glows of models are shown too, and can be switched off.
   The quality of the view can be set from fast to best. The graphics card draws it (OpenGL 3.3 or
   OpenGL ES 3); without a suitable one the processor draws the same pictures, only slower.
-- **Music:** all titled tracks with a player. Save as OGG, FLAC or WAV with tags.
+- **Music:** all titled tracks with a player and your own playlists. Save as OGG, FLAC or WAV with tags.
 - **Sound effects, sprites, textures** and every raw file. Many sprites are pieces of a larger picture, such as
   login screens, maps and buttons; one click puts them together.
-- **What changed:** save a snapshot, compare after an update, or compare two cache folders.
+- **What changed:** after an update of the game the program tells you and shows what is new. It keeps small
+  snapshots by itself for that (can be switched off); you can also save your own, or compare two cache folders.
 - **Favorites:** star anything, also floors and skies, and find it again on one page.
 - **Export** everything at once, your favorites, or one kind in bulk: JSON, CSV, PNG, GLB, OGG/FLAC/WAV or raw files.
+- **New versions** of the program are announced on the first page. For that it asks GitHub at the start; a setting turns it off.
 - **Missing files** are downloaded from Jagex's content server on request, or use the program
   without the game installed ("Live from Jagex").
 
@@ -80,6 +90,8 @@ Drag to turn a model, right-drag to move it, scroll to zoom.
     runescape-cache-studio search "abyssal whip"      (--inside also looks at descriptions)
     runescape-cache-studio search --newest            (the newest things of every kind)
     runescape-cache-studio show item 4151
+    runescape-cache-studio used sprites 541           (what uses it)
+    runescape-cache-studio map varrock.png --at 3212,3428 --tiles 200,150
     runescape-cache-studio --download export music --format flac --out Music
     runescape-cache-studio snapshot before-update
     runescape-cache-studio compare before-update

@@ -226,7 +226,7 @@ impl Names {
 }
 
 /// One line of a list.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     pub id: u32,
     pub name: String,
@@ -351,6 +351,7 @@ pub struct Cache {
     param_ids: Mutex<Option<HashMap<String, u32>>>,
     by_skeleton: Mutex<Option<HashMap<u32, Vec<u32>>>>,
     lists: Mutex<HashMap<Kind, Arc<Vec<Row>>>>,
+    fonts: Mutex<crate::interface::Fonts>,
     pub errors: Mutex<BTreeMap<Kind, Vec<String>>>,
 }
 
@@ -358,6 +359,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A name without the game's colour codes, such as <col=ffff00>.
+pub fn plain(name: &str) -> String {
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some((a, b)) = rest.split_once('<') {
+        out += a;
+        rest = b.split_once('>').map_or(b, |x| x.1);
+    }
+    out += rest;
+    out.trim().to_string()
+}
 pub fn text<'a>(m: &'a Map<String, Value>, k: &str) -> &'a str {
     m.get(k).and_then(Value::as_str).unwrap_or("")
 }
@@ -381,6 +393,7 @@ impl Cache {
             tables: Default::default(),
             recent: Default::default(),
             names: Default::default(),
+            fonts: Default::default(),
             param_ids: Default::default(),
             by_skeleton: Default::default(),
             lists: Default::default(),
@@ -430,6 +443,23 @@ impl Cache {
     }
     pub fn file(&self, index: u8, id: u32) -> Result<Vec<u8>> {
         unpack(&self.fetch(index, id)?.0).with_context(|| format!("file {index}/{id}"))
+    }
+    pub fn entries_once(&self, index: u8, id: u32) -> Result<Vec<(u32, Vec<u8>)>> {
+        let (raw, ids, nxt) = self.fetch(index, id)?;
+        split(unpack(&raw)?, &ids, nxt).with_context(|| format!("file {index}/{id}"))
+    }
+    /// A font of the game, made once. None when it cannot be read.
+    pub fn font(&self, id: u32) -> Option<Arc<crate::interface::Font>> {
+        if let Some(f) = lock(&self.fonts).get(&id) {
+            return f.clone();
+        }
+        let f = crate::interface::Font::new(self, id).ok().map(Arc::new);
+        lock(&self.fonts).insert(id, f.clone());
+        f
+    }
+    /// One entry of a file, without keeping the file for later.
+    pub fn entry_once(&self, index: u8, id: u32, entry: u32) -> Result<Vec<u8>> {
+        self.entries_once(index, id)?.into_iter().find(|e| e.0 == entry).map(|e| e.1).ok_or_else(|| anyhow!("file {index}/{id} has no entry {entry}"))
     }
     pub fn entries(&self, index: u8, id: u32) -> Result<Entries> {
         {
@@ -612,12 +642,12 @@ impl Cache {
         let names = self.names(kind.names());
         let mut errors = vec![];
         let decoded: Vec<_> = raw.par_iter().map(|(id, d)| (*id, kind.schema().decode(d))).collect();
-        let mut plain: HashMap<u32, String> = HashMap::new();
+        let mut names_plain: HashMap<u32, String> = HashMap::new();
         if kind == Kind::Item {
             for (id, m) in &decoded {
                 if let Ok(m) = m {
                     if !text(m, "name").is_empty() {
-                        plain.insert(*id, text(m, "name").into());
+                        names_plain.insert(*id, plain(text(m, "name")));
                     }
                 }
             }
@@ -639,13 +669,13 @@ impl Cache {
                 errors.push(format!("{id}: {e:#}"));
                 Map::new()
             });
-            let mut name = text(&m, "name").to_string();
+            let mut name = plain(text(&m, "name"));
             let mut note = String::new();
             match kind {
                 Kind::Item => {
                     for (k, what) in [("note_of", "noted"), ("lent_of", "lent"), ("bound_of", "bound"), ("shard_of", "shard")] {
                         let from = num(&m, k).or_else(|| num(&m, &format!("{k}_old")));
-                        if let (Some(n), true) = (from.and_then(|f| plain.get(&f)), name.is_empty()) {
+                        if let (Some(n), true) = (from.and_then(|f| names_plain.get(&f)), name.is_empty()) {
                             name = format!("{n} ({what})");
                         }
                     }
@@ -723,8 +753,8 @@ impl Cache {
                 return Some(l[i].title().to_string());
             }
             if let Ok(m) = self.config(k, id) {
-                if !text(&m, "name").is_empty() {
-                    return Some(text(&m, "name").to_string());
+                if !plain(text(&m, "name")).is_empty() {
+                    return Some(plain(text(&m, "name")));
                 }
                 if k == Kind::Effect {
                     return Some(self.effect_names(&m).0).filter(|n| !n.is_empty());
@@ -1162,5 +1192,15 @@ impl Cache {
             r
         };
         Ok(t.files.iter().map(row).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_without_colours() {
+        for (a, b) in [("<col=ffff00>Guard</col>", "Guard"), ("Leslie <col=CCCF3A>th<col=777856>e B", "Leslie the B"), ("Rope", "Rope"), ("a <col=1", "a col=1"), ("<col=0>", "")] {
+            assert_eq!(super::plain(a), b);
+        }
     }
 }

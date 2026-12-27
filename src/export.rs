@@ -49,6 +49,7 @@ pub enum What {
     Csv(Kind),
     Sprites,
     Textures,
+    Interfaces,
     Models,
     Sounds(Sound),
     Music(Sound),
@@ -135,11 +136,11 @@ pub fn run_all(c: &Cache, steps: Vec<Step>, dir: &Path, p: &Progress) -> Result<
 }
 
 /// Names of the parts of `everything`.
-pub const PARTS: [&str; 6] = ["Game data", "Music", "Sound effects", "3D models", "Sprites", "Textures"];
+pub const PARTS: [&str; 7] = ["Game data", "Music", "Sound effects", "3D models", "Sprites", "Textures", "Interfaces"];
 /// Everything that can be looked at in the program, or some of its parts.
-pub fn everything(csv: bool, f: Sound, parts: [bool; 6]) -> Vec<Step> {
+pub fn everything(csv: bool, f: Sound, parts: [bool; 7]) -> Vec<Step> {
     let data = Kind::ALL.into_iter().map(|k| (0, k.plural(), if csv { What::Csv(k) } else { What::Json(k) }));
-    let rest = [(1, What::Music(f)), (2, What::Sounds(f)), (3, What::Models), (4, What::Sprites), (5, What::Textures)];
+    let rest = [(1, What::Music(f)), (2, What::Sounds(f)), (3, What::Models), (4, What::Sprites), (5, What::Textures), (6, What::Interfaces)];
     data.chain(rest.map(|(i, w)| (i, PARTS[i], w))).filter(|x| parts[x.0]).map(|(_, n, w)| (n.to_string(), w, None)).collect()
 }
 
@@ -273,6 +274,13 @@ pub fn run(c: &Cache, what: What, ids: Option<Vec<u32>>, dir: &Path, p: &Progres
             })?;
             d
         }
+        What::Interfaces => {
+            let d = dir.join("interfaces");
+            each(listed(idx::INTERFACES)?, threads, &|id, _| {
+                write_file(&d.join(format!("{id}.png")), &crate::interface::Interface::new(c, id)?.draw(c, false).img.png()?)
+            })?;
+            d
+        }
         What::Models => {
             let d = dir.join("models");
             each(listed(idx::MODELS)?, threads, &|id, name| {
@@ -326,10 +334,11 @@ pub fn run(c: &Cache, what: What, ids: Option<Vec<u32>>, dir: &Path, p: &Progres
 
 /// One self-contained glTF binary, opens in Blender, Windows 3D Viewer and most engines.
 pub fn glb(s: &Scene) -> Result<Vec<u8>> {
-    glb_moving(s, None)
+    glb_moving(s, &[])
 }
-/// The same with an animation and its name. Every bone of the game becomes one joint.
-pub fn glb_moving(s: &Scene, anim: Option<(&Animation, &str)>) -> Result<Vec<u8>> {
+/// The same with animations and their names. Every bone of the game becomes one joint.
+/// Animations of another kind than the first are left out, they move other bones.
+pub fn glb_moving(s: &Scene, anims: &[(&Animation, &str)]) -> Result<Vec<u8>> {
     let m = &s.model;
     if m.parts.is_empty() {
         bail!("this model has nothing to draw");
@@ -374,7 +383,7 @@ pub fn glb_moving(s: &Scene, anim: Option<(&Animation, &str)>) -> Result<Vec<u8>
     access.push(json!({"bufferView": v, "componentType": 5126, "count": n, "type": "VEC4"}));
 
     let mut rig = None;
-    if let Some((a, name)) = anim {
+    if let Some((a, _)) = anims.first() {
         let rest = Rest::new(m);
         // Joints in use, and the middle of what each one moves.
         let of = |v: &Vertex| if a.is_skeletal() { if v.skin[0].1 == 0 { [(u16::MAX, 255), (0, 0), (0, 0), (0, 0)] } else { v.skin } } else { [(v.bone, 255), (0, 0), (0, 0), (0, 0)] };
@@ -402,48 +411,64 @@ pub fn glb_moving(s: &Scene, anim: Option<(&Animation, &str)>) -> Result<Vec<u8>
         access.push(json!({"bufferView": v, "componentType": 5126, "count": list.len(), "type": "MAT4"}));
         let bind = access.len() - 1;
 
-        let steps = ((a.length * 25.0).ceil() as usize).clamp(1, 5000);
-        let times: Vec<f32> = (0..=steps).map(|i| a.length * i as f32 / steps as f32).collect();
-        let v = add(&mut bin, floats(&mut times.iter().copied()), None);
-        access.push(json!({"bufferView": v, "componentType": 5126, "count": times.len(), "type": "SCALAR", "min": [0.0], "max": [a.length]}));
-        let clock = access.len() - 1;
-        let poses: Vec<Vec<Mat>> = times.par_iter().map(|t| a.bones(&rest, t.min(a.length - 1e-4))).collect();
-        let (mut nodes, mut channels, mut samplers) = (vec![], vec![], vec![]);
+        let (mut clocks, mut poses, mut names): (Vec<usize>, Vec<Vec<Vec<Mat>>>, Vec<String>) = Default::default();
+        for (a, name) in anims.iter().filter(|x| x.0.is_skeletal() == a.is_skeletal()) {
+            let steps = ((a.length * 25.0).ceil() as usize).clamp(1, 5000);
+            let times: Vec<f32> = (0..=steps).map(|i| a.length * i as f32 / steps as f32).collect();
+            let v = add(&mut bin, floats(&mut times.iter().copied()), None);
+            access.push(json!({"bufferView": v, "componentType": 5126, "count": times.len(), "type": "SCALAR", "min": [0.0], "max": [a.length]}));
+            clocks.push(access.len() - 1);
+            poses.push(times.par_iter().map(|t| a.bones(&rest, t.min(a.length - 1e-4))).collect());
+            // Programs tell them apart by name.
+            let name = if name.is_empty() { format!("animation {}", a.id) } else { name.to_string() };
+            names.push(if names.contains(&name) { format!("{name} {}", a.id) } else { name });
+        }
+        let mut nodes = vec![];
+        let mut done: Vec<(Vec<_>, Vec<_>)> = vec![(vec![], vec![]); clocks.len()];
         for (i, (b, c)) in list.iter().enumerate() {
-            let mut last = [0.0, 0.0, 0.0, 1.0];
-            let moves: Vec<_> = poses
+            let moves: Vec<Vec<_>> = poses
                 .iter()
-                .map(|p| {
-                    let mut m = mul(p.get(*b as usize).unwrap_or(&IDENTITY), &shift(*c));
-                    // Mirrored like the model itself.
-                    for (r, k) in [(0, 2), (1, 2), (2, 0), (2, 1), (2, 3)] {
-                        m[r][k] = -m[r][k];
-                    }
-                    let (t, mut q, s) = split(&m);
-                    if (0..4).map(|i| q[i] * last[i]).sum::<f32>() < 0.0 {
-                        q = q.map(|x| -x);
-                    }
-                    last = q;
-                    (t.map(|x| x * SCALE), q, s)
+                .map(|poses| {
+                    let mut last = [0.0, 0.0, 0.0, 1.0];
+                    poses
+                        .iter()
+                        .map(|p| {
+                            let mut m = mul(p.get(*b as usize).unwrap_or(&IDENTITY), &shift(*c));
+                            // Mirrored like the model itself.
+                            for (r, k) in [(0, 2), (1, 2), (2, 0), (2, 1), (2, 3)] {
+                                m[r][k] = -m[r][k];
+                            }
+                            let (t, mut q, s) = split(&m);
+                            if (0..4).map(|i| q[i] * last[i]).sum::<f32>() < 0.0 {
+                                q = q.map(|x| -x);
+                            }
+                            last = q;
+                            (t.map(|x| x * SCALE), q, s)
+                        })
+                        .collect()
                 })
                 .collect();
             let name = if *b == u16::MAX || (*b == 0 && !a.is_skeletal()) { "still".into() } else { format!("bone {b}") };
-            nodes.push(json!({"name": name, "translation": moves[0].0, "rotation": moves[0].1, "scale": moves[0].2}));
-            let mut channel = |path: &str, ty: &str, data: Vec<Vec<f32>>| {
-                if data.iter().all(|d| d.iter().zip(&data[0]).all(|(a, b)| (a - b).abs() < 1e-6)) {
+            let start = moves[0][0];
+            nodes.push(json!({"name": name, "translation": start.0, "rotation": start.1, "scale": start.2}));
+            let mut channel = |path: &str, ty: &str, all: Vec<Vec<Vec<f32>>>| {
+                // What one animation moves the others must put back.
+                if all.iter().flatten().all(|d| d.iter().zip(&all[0][0]).all(|(a, b)| (a - b).abs() < 1e-6)) {
                     return;
                 }
-                let v = add(&mut bin, floats(&mut data.iter().flatten().copied()), None);
-                access.push(json!({"bufferView": v, "componentType": 5126, "count": data.len(), "type": ty}));
-                samplers.push(json!({"input": clock, "output": access.len() - 1, "interpolation": "LINEAR"}));
-                channels.push(json!({"sampler": samplers.len() - 1, "target": {"node": i + 2, "path": path}}));
+                for ((data, clock), (channels, samplers)) in all.iter().zip(&clocks).zip(&mut done) {
+                    let v = add(&mut bin, floats(&mut data.iter().flatten().copied()), None);
+                    access.push(json!({"bufferView": v, "componentType": 5126, "count": data.len(), "type": ty}));
+                    samplers.push(json!({"input": clock, "output": access.len() - 1, "interpolation": "LINEAR"}));
+                    channels.push(json!({"sampler": samplers.len() - 1, "target": {"node": i + 2, "path": path}}));
+                }
             };
-            channel("translation", "VEC3", moves.iter().map(|m| m.0.to_vec()).collect());
-            channel("rotation", "VEC4", moves.iter().map(|m| m.1.to_vec()).collect());
-            channel("scale", "VEC3", moves.iter().map(|m| m.2.to_vec()).collect());
+            channel("translation", "VEC3", moves.iter().map(|m| m.iter().map(|m| m.0.to_vec()).collect()).collect());
+            channel("rotation", "VEC4", moves.iter().map(|m| m.iter().map(|m| m.1.to_vec()).collect()).collect());
+            channel("scale", "VEC3", moves.iter().map(|m| m.iter().map(|m| m.2.to_vec()).collect()).collect());
         }
-        let name = if name.is_empty() { format!("animation {}", a.id) } else { name.to_string() };
-        rig = Some((nodes, bind, (!channels.is_empty()).then(|| json!([{"name": name, "channels": channels, "samplers": samplers}]))));
+        let moves: Vec<_> = names.iter().zip(done).filter(|(_, d)| !d.0.is_empty()).map(|(n, (channels, samplers))| json!({"name": n, "channels": channels, "samplers": samplers})).collect();
+        rig = Some((nodes, bind, (!moves.is_empty()).then(|| json!(moves))));
     }
 
     let (mut prims, mut mats, mut texs, mut images) = (vec![], vec![], vec![], vec![]);

@@ -9,11 +9,13 @@ use crate::cache::{Cache, Kind, var_type};
 use crate::core::{guess_ext, idx};
 use crate::gpu::{Frame, Gpu};
 use crate::image2d::Img;
+use crate::interface::Interface;
 use crate::model::hsl_to_rgb;
 use crate::particles::Cloud;
 use crate::raster::{Camera, Scene};
 use crate::schema::Ty;
 use crate::transmog;
+use crate::used::page_of;
 use anyhow::Result;
 use eframe::egui::{self, Color32, RichText, Sense, vec2};
 use serde_json::Value;
@@ -42,6 +44,9 @@ pub struct Data {
     /// The picture a sprite is a piece of.
     pub whole: Option<Whole>,
     pub files: Vec<(u32, Vec<u8>)>,
+    /// Where the parts of an interface are, without and with the hidden ones, and which lines tell about each.
+    pub parts: Vec<crate::interface::Drawn>,
+    pub about: std::collections::HashMap<u32, std::ops::Range<usize>>,
     /// Can be put on.
     pub looks_worn: bool,
     pub wiki: Option<String>,
@@ -62,6 +67,8 @@ pub struct Detail {
     pub whole_texture: Option<egui::TextureHandle>,
     pub entry: usize,
     pub find: String,
+    /// The part of an interface that was clicked.
+    pub part: Option<u32>,
 }
 
 /// A 3D view that can be turned with the mouse.
@@ -181,16 +188,6 @@ type Key = (Camera, [usize; 2], Option<u32>, u32, bool, usize, u32);
 
 const MAX_LINES: usize = 4000;
 
-pub fn page_of(target: &str) -> Option<Page> {
-    Some(match target {
-        "model" => Page::Models,
-        "sprite" => Page::Sprites,
-        "sound" => Page::Sounds,
-        "music" => Page::Music,
-        t => Page::Data(Kind::from_target(t)?),
-    })
-}
-
 fn one(c: &Cache, depth: usize, key: String, v: &Value, target: &str, out: &mut Vec<Line>) {
     let mut l = Line { depth, key, value: String::new(), link: None, colour: None };
     match v {
@@ -212,7 +209,7 @@ fn one(c: &Cache, depth: usize, key: String, v: &Value, target: &str, out: &mut 
                         l.value = "none".into();
                     }
                     if !none {
-                        l.link = page_of(t).map(|p| (p, n as u32));
+                        l.link = if t == "position" && n > 0 { Some(Page::Map) } else { page_of(t) }.map(|p| (p, n as u32));
                     }
                 }
                 _ => {}
@@ -282,6 +279,8 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
         images: vec![],
         whole: None,
         files: vec![],
+        parts: vec![],
+        about: Default::default(),
     };
     let info = |d: &mut Data, k: &str, v: String| d.lines.push(Line { depth: 0, key: k.into(), value: v, link: None, colour: None });
     match page {
@@ -421,6 +420,46 @@ fn load(c: &Cache, page: Page, id: u32) -> Result<Data> {
                 info(&mut d, "size", s);
             }
         }
+        Page::Interfaces => {
+            let i = Interface::new(c, id)?;
+            d.title = i.name(&crate::interface::titles(c)?);
+            let shown = i.draw(c, false);
+            info(&mut d, "size", format!("{} x {} pixels", shown.img.w, shown.img.h));
+            info(&mut d, "parts", i.parts.len().to_string());
+            if i.bad > 0 {
+                info(&mut d, "parts that cannot be read", i.bad.to_string());
+            }
+            let mut all = vec![shown];
+            if i.parts.iter().any(|p| p.hidden) {
+                all.push(i.draw(c, true));
+            }
+            let places: std::collections::HashMap<u32, crate::interface::Area> = all.iter().rev().flat_map(|a| a.places.iter().copied()).collect();
+            for p in &i.parts {
+                let from = d.lines.len();
+                let at = places.get(&p.id).map_or("cannot be seen".into(), |a| format!("{} x {} at {}, {}", a[2] - a[0], a[3] - a[1], a[0], a[1]));
+                d.lines.push(Line { depth: 0, key: format!("part {}", p.id), value: format!("{}, {at}{}", p.what.name(), if p.hidden { ", hidden" } else { "" }), link: None, colour: None });
+                let mut add = |key: &str, value: String, link, colour| d.lines.push(Line { depth: 1, key: key.into(), value, link, colour });
+                if let Some(p) = p.parent {
+                    add("inside", format!("part {p}"), None, None);
+                }
+                if let Some(t) = p.what.text().filter(|t| !t.text.is_empty()) {
+                    let rgb = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+                    add("text", t.text.clone(), None, None);
+                    add("text colour", format!("#{:06x}", t.colour), None, Some(rgb(t.colour)));
+                }
+                if let Some(s) = p.what.sprite() {
+                    add("sprite", c.name_of("sprite", s as i64).filter(|n| !n.is_empty()).map_or(s.to_string(), |n| format!("{n}  ({s})")), Some((Page::Sprites, s)), None);
+                }
+                if let Some(m) = p.what.model() {
+                    add("model", c.name_of("model", m as i64).filter(|n| !n.is_empty()).map_or(m.to_string(), |n| format!("{n}  ({m})")), Some((Page::Models, m)), None);
+                }
+                d.about.insert(p.id, from..d.lines.len());
+            }
+            for a in all {
+                d.images.push(a.img.clone());
+                d.parts.push(a);
+            }
+        }
         Page::Textures => {
             let i = c.texture(id, 2048)?;
             info(&mut d, "size", format!("{} x {} pixels", i.w, i.h));
@@ -474,6 +513,7 @@ impl Detail {
             whole_texture: None,
             entry: 0,
             find: String::new(),
+            part: None,
         }
     }
     pub fn busy(&self) -> bool {

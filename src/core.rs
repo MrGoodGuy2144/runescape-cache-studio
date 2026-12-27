@@ -159,9 +159,8 @@ impl FileInfo {
         Some(self.version).filter(|v| *v > 1_000_000_000)
     }
 }
-/// A moment in seconds since 1970 as a day, such as 9 Dec 2026.
-pub fn day(seconds: u32) -> String {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/// Year, month and day of a moment in seconds since 1970.
+pub fn civil(seconds: u32) -> [u32; 3] {
     let leap = |y: u32| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
     let (mut d, mut y, mut m) = (seconds / 86400, 1970, 0);
     while d >= 365 + leap(y) as u32 {
@@ -171,11 +170,17 @@ pub fn day(seconds: u32) -> String {
     loop {
         let n = [31, 28 + leap(y) as u32, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m];
         if d < n {
-            return format!("{} {} {y}", d + 1, MONTHS[m]);
+            return [y, m as u32 + 1, d + 1];
         }
         d -= n;
         m += 1;
     }
+}
+/// The same to read, such as 9 Dec 2026.
+pub fn day(seconds: u32) -> String {
+    let [y, m, d] = civil(seconds);
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{d} {} {y}", months[m as usize - 1])
 }
 
 /// Lists every file of one index.
@@ -301,6 +306,7 @@ pub mod idx {
     pub const SKELETONS: u8 = 1;
     pub const CONFIG: u8 = 2;
     pub const INTERFACES: u8 = 3;
+    pub const MAPS: u8 = 5;
     pub const SPRITES: u8 = 8;
     pub const SOUNDS: u8 = 14;
     pub const OBJECTS: u8 = 16;
@@ -315,12 +321,16 @@ pub mod idx {
     /// The newer kind.
     pub const VFX: u8 = 61;
     pub const MUSIC: u8 = 40;
+    pub const WORLD_MAP: u8 = 23;
+    pub const MAP_LABELS: u8 = 41;
     pub const MODELS: u8 = 47;
     pub const FRAMES: u8 = 48;
     pub const TEXTURES_DDS: u8 = 52;
     pub const SKELETAL: u8 = 56;
     pub const TEXTURES_RAW: u8 = 54;
     pub const ACHIEVEMENTS: u8 = 57;
+    pub const FONTS: u8 = 58;
+    pub const VECTOR_FONTS: u8 = 59;
     pub const NAMES: u8 = 67;
 }
 

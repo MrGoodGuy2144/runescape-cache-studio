@@ -2,6 +2,10 @@
 mod detail;
 mod dress;
 mod find;
+mod map;
+mod pair;
+mod playlists;
+mod users;
 mod viewer;
 mod pages;
 pub mod shot;
@@ -31,18 +35,21 @@ fn accent(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode { ACCENT } else { Color32::from_rgb(150, 92, 0) }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Page {
     Home,
     Search,
     Favorites,
     /// The model viewer with a character to dress.
     Dress,
+    Pair,
+    Map,
     Data(Kind),
     Transmogs,
     Models,
     Sprites,
     Textures,
+    Interfaces,
     Music,
     Sounds,
     Files(u8),
@@ -57,11 +64,14 @@ impl Page {
             Page::Search => "Search everything",
             Page::Favorites => "Favorites",
             Page::Dress => "Model viewer",
+            Page::Pair => "Side by side",
+            Page::Map => "World map",
             Page::Data(k) => k.plural(),
             Page::Transmogs => "Transmogrifications",
             Page::Models => "3D models",
             Page::Sprites => "Sprites",
             Page::Textures => "Textures",
+            Page::Interfaces => "Interfaces",
             Page::Music => "Music",
             Page::Sounds => "Sound effects",
             Page::Files(_) => "All files",
@@ -85,6 +95,7 @@ impl Page {
             Page::Models => "Model",
             Page::Sprites => "Sprite",
             Page::Textures => "Texture",
+            Page::Interfaces => "Interface",
             Page::Music => "Track",
             Page::Sounds => "Sound",
             _ => "File",
@@ -92,14 +103,18 @@ impl Page {
     }
     /// Shown for things that have no name at all.
     pub(crate) fn nameless(self, id: u32) -> String {
+        if self == Page::Map {
+            let (x, y, level) = map::unpack(id);
+            return if level == 0 { format!("{x}, {y}") } else { format!("{x}, {y}, floor {level}") };
+        }
         format!("{} {id}", self.single())
     }
     fn is_list(self) -> bool {
-        !matches!(self, Page::Home | Page::Search | Page::Favorites | Page::Dress | Page::Compare | Page::Export | Page::Settings)
+        !matches!(self, Page::Home | Page::Search | Page::Favorites | Page::Dress | Page::Pair | Page::Map | Page::Compare | Page::Export | Page::Settings)
     }
     /// Every list the search looks through. Raw files have no names.
     pub(crate) fn lists() -> Vec<Page> {
-        let media = [Page::Transmogs, Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures];
+        let media = [Page::Transmogs, Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures, Page::Interfaces];
         Kind::ALL.into_iter().map(Page::Data).chain(media).collect()
     }
     /// What the list of this page shows.
@@ -109,6 +124,7 @@ impl Page {
             Page::Data(k) => c.list(k)?,
             Page::Transmogs => Arc::new(crate::transmog::rows(c)?),
             Page::Music => Arc::new(c.tracks()?),
+            Page::Interfaces => Arc::new(crate::interface::rows(c)?),
             p => Arc::new(c.index_rows(p.index())?),
         })
     }
@@ -117,14 +133,15 @@ impl Page {
     }
     fn has_thumbs(self) -> bool {
         use Kind::*;
-        self.is_grid() || self == Page::Transmogs || matches!(self, Page::Data(Item | Npc | Object | Effect | Quest | Achievement))
+        self.is_grid() || matches!(self, Page::Transmogs | Page::Interfaces) || matches!(self, Page::Data(Item | Npc | Object | Effect | Quest | Achievement))
     }
-    fn index(self) -> u8 {
+    pub(crate) fn index(self) -> u8 {
         match self {
             Page::Data(k) => k.index(),
             Page::Models => idx::MODELS,
             Page::Sprites => idx::SPRITES,
             Page::Textures => idx::TEXTURES_DDS,
+            Page::Interfaces => idx::INTERFACES,
             Page::Music => idx::MUSIC,
             Page::Sounds => idx::SOUNDS,
             Page::Files(i) => i,
@@ -141,7 +158,7 @@ impl Page {
     }
     /// Page by the name used on the command line.
     pub fn parse(s: &str) -> Option<Page> {
-        let all = [Page::Home, Page::Search, Page::Favorites, Page::Dress, Page::Transmogs, Page::Models, Page::Sprites, Page::Textures, Page::Music, Page::Sounds, Page::Compare, Page::Export, Page::Settings];
+        let all = [Page::Home, Page::Search, Page::Favorites, Page::Dress, Page::Transmogs, Page::Models, Page::Sprites, Page::Textures, Page::Interfaces, Page::Music, Page::Sounds, Page::Pair, Page::Map, Page::Compare, Page::Export, Page::Settings];
         let short = |p: &Page| format!("{p:?}").to_lowercase();
         if let Some(i) = s.strip_prefix("files:") {
             return Some(Page::Files(i.parse().ok()?));
@@ -168,6 +185,7 @@ pub struct Settings {
     /// Floor and sky of the 3D view.
     pub around: stage::Around,
     pub favorites: Favorites,
+    pub playlists: Vec<playlists::Playlist>,
     /// The character of the model viewer, and outfits with a name.
     pub look: crate::outfit::Look,
     pub outfits: Vec<(String, Vec<u32>)>,
@@ -181,6 +199,10 @@ pub struct Settings {
     pub picture: crate::export::PictureLook,
     /// Saved moving pictures.
     pub gif: crate::export::GifLook,
+    /// Save a snapshot after every update of the game.
+    pub remember: bool,
+    /// Look for new versions of this program.
+    pub look_for_new: bool,
     /// Running on the spot or over the ground.
     pub travel: crate::travel::Travel,
     pub pace: crate::travel::Pace,
@@ -212,7 +234,7 @@ impl Favorites {
 impl Default for Settings {
     fn default() -> Self {
         let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
-        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, picture: Default::default(), gif: Default::default(), travel: Default::default(), pace: Default::default() }
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), playlists: vec![], look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, picture: Default::default(), gif: Default::default(), remember: true, look_for_new: true, travel: Default::default(), pace: Default::default() }
     }
 }
 impl Settings {
@@ -258,7 +280,7 @@ struct List {
     rows: Option<Result<Arc<Vec<Row>>>>,
     find: String,
     /// Filter the visible rows were made for, and their positions.
-    applied: Option<(String, bool, BTreeMap<&'static str, String>, Option<Vec<u32>>, Order)>,
+    applied: Option<(String, bool, BTreeMap<&'static str, String>, Option<Vec<u32>>, Order, Option<Vec<u32>>)>,
     only_favorites: bool,
     order: Order,
     /// Scroll back to the start.
@@ -345,6 +367,20 @@ pub struct App {
     report: Option<Result<Report>>,
     report_task: Option<Task<Result<Report>>>,
     report_find: String,
+    /// The only kind shown.
+    report_kind: Option<Page>,
+    /// The newest snapshot from before the last update of the game.
+    before: Option<PathBuf>,
+    before_task: Option<Task<Result<Option<PathBuf>>>>,
+    users: users::Users,
+    pair: pair::Pair,
+    map: map::MapView,
+    /// The chosen list of music, and the one that is playing.
+    playlist: Option<usize>,
+    now_playlist: Option<usize>,
+    /// A newer version of this program.
+    newer: Option<String>,
+    newer_task: Option<Task<Result<Option<String>>>>,
     export: pages::ExportForm,
     stage: stage::Stage,
     search: find::Search,
@@ -438,6 +474,16 @@ impl App {
             report: None,
             report_task: None,
             report_find: String::new(),
+            report_kind: None,
+            before: None,
+            before_task: None,
+            users: Default::default(),
+            pair: Default::default(),
+            map: Default::default(),
+            playlist: None,
+            now_playlist: None,
+            newer: None,
+            newer_task: None,
             export: Default::default(),
             stage: Default::default(),
             search: Default::default(),
@@ -446,6 +492,9 @@ impl App {
         };
         a.player.set_volume(a.settings.volume);
         a.open_cache();
+        if a.persist && a.settings.look_for_new {
+            a.newer_task = Some(Task::new(&a.ctx, crate::update::newer));
+        }
         a
     }
 
@@ -458,10 +507,15 @@ impl App {
         self.count_task = None;
         self.lists.clear();
         self.search.reset();
+        self.users.reset();
+        self.pair = Default::default();
+        self.map = Default::default();
         self.dress = Default::default();
         self.detail = None;
         self.thumbs = None;
         self.report = None;
+        self.before = None;
+        self.before_task = None;
         self.back.clear();
         self.forward.clear();
         let (live, use_live) = (self.live.clone(), self.settings.live);
@@ -478,6 +532,14 @@ impl App {
         }));
     }
 
+    /// Saves a snapshot if the game was updated, in the background.
+    fn remember(&mut self, c: &Arc<Cache>, root: PathBuf) {
+        let src = c.src.clone();
+        // A snapshot that is looked at needs no snapshot.
+        if self.settings.cache.as_ref().is_none_or(|d| !crate::history::Snapshot::is_one(d)) {
+            self.before_task = Some(Task::new(&self.ctx, move || crate::history::remember(&*src, &root)));
+        }
+    }
     fn say(&mut self, text: impl Into<String>, error: bool) {
         self.message = Some((text.into(), error, self.ctx.input(|i| i.time)));
     }
@@ -507,6 +569,9 @@ impl App {
                     l.hide_missing = false;
                     l.picked.clear();
                     l.only_favorites = false;
+                    if page == Page::Music {
+                        self.playlist = None;
+                    }
                 }
             }
         }
@@ -539,9 +604,13 @@ impl App {
             || self.info_task.is_some()
             || self.count_task.is_some()
             || self.report_task.is_some()
+            || self.before_task.is_some()
             || self.lists.values().any(|l| l.task.is_some())
             || self.stage.busy()
             || self.search.busy()
+            || self.users.busy()
+            || self.pair.busy()
+            || self.map.busy()
             || self.dress.busy()
             || self.detail.as_ref().is_some_and(|d| d.busy())
             || self.thumbs.as_ref().is_some_and(|t| t.busy())
@@ -554,9 +623,12 @@ impl App {
                 Ok(c) => {
                     c.download.store(self.settings.download, Relaxed);
                     let c = Arc::new(c);
-                    self.thumbs = Some(Thumbs::new(&ctx, c.clone()));
+                    self.thumbs = Some(work::thumbs(&ctx, c.clone()));
                     self.stage = Default::default();
                     self.cache = Some(c.clone());
+                    if self.persist && self.settings.remember && !self.settings.live {
+                        self.remember(&c, data_dir().join("snapshots"));
+                    }
                     self.info_task = Some(Task::new(&ctx, move || {
                         let mut v = vec![];
                         for i in c.src.indexes()? {
@@ -677,6 +749,17 @@ impl App {
         if let Some(r) = take(&mut self.report_task) {
             self.report = Some(r);
         }
+        if let Some(r) = take(&mut self.before_task) {
+            self.snaps = crate::history::snapshots(&data_dir().join("snapshots"));
+            match r {
+                Ok(p) => self.before = p,
+                Err(e) => self.say(format!("The state of the game could not be saved: {e:#}"), true),
+            }
+        }
+        // Without a connection there is simply nothing to tell.
+        if let Some(Ok(v)) = take(&mut self.newer_task) {
+            self.newer = v;
+        }
         if self.persist && self.settings != self.saved && !ctx.input(|i| i.pointer.any_down()) {
             self.saved = self.settings.clone();
             if let Err(e) = serde_json::to_vec_pretty(&self.settings).map_err(anyhow::Error::from).and_then(|d| write_file(&Settings::path(), &d)) {
@@ -697,6 +780,12 @@ impl App {
     fn skip(&mut self, by: i64) {
         let Some((page, id, _)) = self.now.clone() else { return };
         let Some(List { rows: Some(Ok(rows)), shown, .. }) = self.lists.get(&page) else { return };
+        // A playlist goes on, whatever the page shows meanwhile.
+        let own: Option<Vec<u32>> = self.now_playlist.and_then(|p| self.settings.playlists.get(p)).map(|p| {
+            let at: HashMap<u32, u32> = rows.iter().enumerate().map(|(i, r)| (r.id, i as u32)).collect();
+            p.tracks.iter().filter_map(|t| at.get(t).copied()).collect()
+        });
+        let shown = own.as_ref().unwrap_or(shown);
         if shown.is_empty() {
             return;
         }
@@ -790,22 +879,22 @@ impl App {
             ui.label(RichText::new("Cache Studio").size(13.0).weak());
             ui.add_space(8.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = 1.0;
                 let files = Page::Files(match self.page { Page::Files(i) => i, _ => 2 });
                 let groups: [(&str, Vec<Page>); 4] = [
-                    ("", vec![Page::Home, Page::Search, Page::Favorites, Page::Dress]),
+                    ("", vec![Page::Home, Page::Search, Page::Favorites, Page::Dress, Page::Pair, Page::Map]),
                     ("GAME DATA", Kind::ALL.map(Page::Data).to_vec()),
-                    ("MEDIA", vec![Page::Transmogs, Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures]),
+                    ("MEDIA", vec![Page::Transmogs, Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures, Page::Interfaces]),
                     ("TOOLS", vec![files, Page::Compare, Page::Export, Page::Settings]),
                 ];
                 for (name, list) in groups {
                     if !name.is_empty() {
-                        ui.add_space(10.0);
+                        ui.add_space(7.0);
                         ui.label(RichText::new(name).size(10.5).weak());
                     }
                     for p in list {
                         let on = p == self.page;
-                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), egui::Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::click());
                         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, p.title()));
                         let v = ui.visuals();
                         if on {

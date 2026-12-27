@@ -91,6 +91,8 @@ impl Act {
 
 #[derive(Default)]
 pub struct Viewer {
+    /// Next to another one, which has the button for the settings.
+    pub second: bool,
     /// Height the controls took the last time.
     below: f32,
     pub act: Option<Act>,
@@ -133,8 +135,11 @@ pub struct Viewer {
     error: Option<String>,
 }
 /// What the save menu asks for.
+#[derive(Clone, Copy, PartialEq)]
 pub enum Save {
     Glb(bool),
+    /// With everything it can do.
+    GlbAll,
     Stl,
     Gif,
     Picture,
@@ -421,6 +426,9 @@ impl Viewer {
                 };
                 item(ui, true, if act { "3D model of what it turns into (GLB)" } else { "3D model (GLB)" }, "For Blender and other 3D programs", Save::Glb(false));
                 item(ui, moving && !act, "3D model with this animation (GLB)", "With bones, for Blender and other 3D programs", Save::Glb(true));
+                if !act && self.own.len() > 1 {
+                    item(ui, true, &format!("3D model with all {} animations (GLB)", self.own.len()), "Standing, walking and so on in one file, each with its name", Save::GlbAll);
+                }
                 item(ui, true, "3D print (STL)", if act { "The shape of what it turns into, without colours" } else { "The shape as shown now, without colours" }, Save::Stl);
                 let p = settings.picture;
                 let ([w, h], cut) = (p.sides(), if p.cut { ", without the empty space around it" } else { "" });
@@ -437,13 +445,14 @@ impl Viewer {
             // Kept outside of this viewer, because every new thing gets its own.
             let key = egui::Id::unique("export settings");
             let (mut open, mut gif) = ui.data(|d| d.get_temp::<(bool, bool)>(key)).unwrap_or_default();
-            if ui.button("⚙").on_hover_text("How pictures and GIFs are saved").clicked() {
+            if !self.second && ui.button("⚙").on_hover_text("How pictures and GIFs are saved").clicked() {
                 open = !open;
             }
             // Beside the model, as far as there is room.
+            let mut shown = open && !self.second;
             egui::Window::new("Export settings")
                 .id(key)
-                .open(&mut open)
+                .open(&mut shown)
                 .collapsible(false)
                 .resizable(false)
                 .pivot(egui::Align2::RIGHT_BOTTOM)
@@ -457,7 +466,9 @@ impl Viewer {
                     ui.separator();
                     if gif { super::pages::gif_options(ui, &mut settings.gif) } else { super::pages::picture_options(ui, &mut settings.picture) }
                 });
-            ui.data_mut(|d| d.insert_temp(key, (open, gif)));
+            if !self.second {
+                ui.data_mut(|d| d.insert_temp(key, (shown, gif)));
+            }
         });
         if let Some(a) = pose {
             ui.horizontal(|ui| {
@@ -615,12 +626,29 @@ impl Viewer {
         Some(match what {
             Save::Glb(_) if act.is_some() => ("glb", Box::new(move |_| act.map(|(c, t, f)| export::glb(&c.scene(transmog::thing_model(&c, &t, f)?, 2048))).unwrap())),
             Save::Stl if act.is_some() => ("stl", Box::new(move |_| act.map(|(c, t, f)| export::stl(&transmog::thing_model(&c, &t, f)?, None)).unwrap())),
-            Save::Glb(moving) => {
+            Save::Glb(_) | Save::GlbAll => {
+                let (moving, all) = (what != Save::Glb(false), if what == Save::GlbAll { self.own.clone() } else { vec![] });
                 let look = (self.look > 0).then(|| self.looks[self.look - 1].1.clone());
                 let (c, anim, name) = (c.clone(), anim.filter(|_| moving), self.anim_name.clone());
                 // A dressed character exists only here.
                 let own = (page == Page::Dress).then(|| s.scene.model.clone());
-                ("glb", Box::new(move |_| export::glb_moving(&c.scene(own.map_or_else(|| model(&c, page, id, look.as_deref()), Ok)?, 2048), anim.as_deref().map(|a| (a, name.as_str())))))
+                ("glb", Box::new(move |p| {
+                    let s = c.scene(own.map_or_else(|| model(&c, page, id, look.as_deref()), Ok)?, 2048);
+                    if all.is_empty() {
+                        return export::glb_moving(&s, &anim.as_deref().map(|a| (a, name.as_str())).into_iter().collect::<Vec<_>>());
+                    }
+                    p.total.store(all.len(), Relaxed);
+                    let mut list = vec![];
+                    for (name, a) in &all {
+                        anyhow::ensure!(!p.cancel.load(Relaxed), "stopped");
+                        // One that is damaged or not here does not spoil the others.
+                        if let Ok(a) = c.animation(*a) {
+                            list.push((a, name.as_str()));
+                        }
+                        p.done.fetch_add(1, Relaxed);
+                    }
+                    export::glb_moving(&s, &list.iter().map(|(a, n)| (a, *n)).collect::<Vec<_>>())
+                }))
             }
             Save::Stl => ("stl", Box::new(move |_| export::stl(&s.scene.model, pose(&s).as_deref()))),
             Save::Picture => (

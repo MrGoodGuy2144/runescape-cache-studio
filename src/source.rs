@@ -21,6 +21,10 @@ pub trait Source: Send + Sync {
     fn file(&self, index: u8, id: u32, info: Option<&FileInfo>) -> Result<Option<Vec<u8>>>;
     /// Ids that are really present, or None when everything listed can be fetched.
     fn present(&self, index: u8) -> Result<Option<BTreeSet<u32>>>;
+    /// True when every file of the index is here in the version its list asks for.
+    fn complete(&self, index: u8, t: &RefTable) -> Result<bool> {
+        Ok(self.present(index)?.is_none_or(|p| t.files.keys().all(|k| p.contains(k))))
+    }
 }
 
 // ---------------------------------------------------------------- NXT client
@@ -84,6 +88,13 @@ impl Source for NxtSource {
         let mut q = db.prepare_cached("SELECT KEY FROM cache")?;
         let ids = q.query_map([], |r| r.get::<_, i64>(0))?;
         Ok(Some(ids.map(|x| x.map(|v| v as u32)).collect::<Result<_, _>>()?))
+    }
+    fn complete(&self, index: u8, t: &RefTable) -> Result<bool> {
+        // While the game updates, files of the version before are still there.
+        let db = self.db(index)?;
+        let mut q = db.prepare_cached("SELECT KEY, VERSION FROM cache")?;
+        let have = q.query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u32)))?.collect::<Result<HashMap<_, _>, _>>()?;
+        Ok(t.files.iter().all(|(k, f)| have.get(k) == Some(&f.version)))
     }
 }
 

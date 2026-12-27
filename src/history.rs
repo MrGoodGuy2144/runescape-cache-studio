@@ -1,6 +1,7 @@
 //! Snapshots of the game data and the differences between two caches.
 use crate::cache::{Cache, Kind};
 use crate::core::*;
+use crate::gui::Page;
 use crate::source::{Source, write_file};
 use anyhow::{Context, Result, anyhow};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -12,6 +13,10 @@ const FULL: [u8; 10] = [2, 16, 17, 18, 19, 21, 22, 26, 57, 67];
 pub struct Snapshot {
     dir: PathBuf,
     nxt: bool,
+    /// Where it was taken from.
+    pub from: String,
+    /// Made by the program itself after an update.
+    pub auto: bool,
 }
 impl Snapshot {
     pub fn is_one(dir: &Path) -> bool {
@@ -20,11 +25,11 @@ impl Snapshot {
     pub fn open(dir: &Path) -> Result<Self> {
         let d = std::fs::read(dir.join("snapshot.json")).context("not a snapshot folder")?;
         let v: serde_json::Value = serde_json::from_slice(&d)?;
-        Ok(Self { dir: dir.into(), nxt: v["nxt_layout"].as_bool().ok_or_else(|| anyhow!("damaged snapshot"))? })
+        Ok(Self { dir: dir.into(), nxt: v["nxt_layout"].as_bool().ok_or_else(|| anyhow!("damaged snapshot"))?, from: v["label"].as_str().unwrap_or("").into(), auto: v["auto"] == true })
     }
     /// Saves the state of `src` to `dir`. The description file is written last, so an
     /// interrupted snapshot is never mistaken for a complete one.
-    pub fn save(src: &dyn Source, dir: &Path, label: &str) -> Result<()> {
+    pub fn save(src: &dyn Source, dir: &Path, auto: bool) -> Result<()> {
         for i in src.indexes()? {
             let raw = src.table(i)?;
             write_file(&dir.join("255").join(format!("{i}.bin")), &raw)?;
@@ -36,7 +41,7 @@ impl Snapshot {
                 }
             }
         }
-        let info = serde_json::json!({"label": label, "nxt_layout": src.nxt_layout()});
+        let info = serde_json::json!({"label": src.label(), "nxt_layout": src.nxt_layout(), "auto": auto});
         write_file(&dir.join("snapshot.json"), &serde_json::to_vec_pretty(&info)?)
     }
     fn ids(&self, index: u8) -> BTreeSet<u32> {
@@ -77,6 +82,46 @@ pub fn snapshots(root: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Snapshots the program made itself that are kept.
+const KEEP: usize = 3;
+/// Saves a snapshot when the game was updated since the last one. Gives the newest snapshot of
+/// an older state, to compare with. Nothing happens while the game is still downloading an update.
+pub fn remember(src: &dyn Source, root: &Path) -> Result<Option<PathBuf>> {
+    let state = |s: &dyn Source| FULL.iter().map(|i| s.table(*i).ok()).collect::<Vec<_>>();
+    let now = state(src);
+    let mine: Vec<(PathBuf, Snapshot)> = snapshots(root).into_iter().filter_map(|p| Snapshot::open(&p).ok().map(|s| (p, s))).filter(|x| x.1.from == src.label()).collect();
+    let (same, older): (Vec<_>, Vec<_>) = mine.into_iter().partition(|x| state(&x.1) == now);
+    let before = older.first().map(|x| x.0.clone());
+    if !same.is_empty() {
+        return Ok(before);
+    }
+    for (i, t) in FULL.iter().zip(&now) {
+        if let Some(t) = t {
+            if !src.complete(*i, &RefTable::parse(&unpack(t)?)?)? {
+                return Ok(before);
+            }
+        }
+    }
+    // Under another name until it is complete.
+    let part = root.join(format!("unfinished-{}", std::process::id()));
+    let done = Snapshot::save(src, &part, true).and_then(|_| Ok(std::fs::rename(&part, root.join(stamp()))?));
+    if done.is_err() {
+        let _ = std::fs::remove_dir_all(&part);
+    }
+    done?;
+    // Only its own ones are ever deleted, never those the user saved.
+    for (p, _) in older.iter().filter(|x| x.1.auto).skip(KEEP - 1) {
+        std::fs::remove_dir_all(p).ok();
+    }
+    Ok(before)
+}
+/// The time now as a name for a folder that sorts by time.
+pub fn stamp() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let ([y, m, d], s) = (civil(t as u32), t % 86400);
+    format!("{y:04}-{m:02}-{d:02} {:02}.{:02}.{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum Change {
     Added,
@@ -85,7 +130,7 @@ pub enum Change {
 }
 #[derive(Clone, Debug)]
 pub struct Diff {
-    pub kind: Kind,
+    pub page: Page,
     pub change: Change,
     pub id: u32,
     pub title: String,
@@ -157,7 +202,127 @@ pub fn compare(old: &Cache, new: &Cache) -> Result<Report> {
         for id in x.keys().filter(|k| !y.contains_key(k)) {
             found.insert((Change::Removed, *id), (title(&lx, *id), String::new()));
         }
-        rep.diffs.extend(found.into_iter().map(|((change, id), (title, fields))| Diff { kind, change, id, title, fields }));
+        rep.diffs.extend(found.into_iter().map(|((change, id), (title, fields))| Diff { page: Page::Data(kind), change, id, title, fields }));
+    }
+    for page in [Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures, Page::Interfaces].into_iter().filter(|p| touched.contains(&p.index())) {
+        let (x, y) = (old.table(page.index())?, new.table(page.index())?);
+        let names = |c: &Cache| page.rows(c).map(|r| r.iter().map(|r| (r.id, if r.title() == "(no name)" { String::new() } else { r.title().to_string() })).collect::<HashMap<_, _>>());
+        let (nx, ny) = (names(old).unwrap_or_default(), names(new).unwrap_or_default());
+        let ids: BTreeSet<u32> = x.files.keys().chain(y.files.keys()).copied().collect();
+        let mut found = vec![];
+        for id in ids {
+            let change = match (x.files.get(&id), y.files.get(&id)) {
+                (None, _) => Change::Added,
+                (_, None) => Change::Removed,
+                (Some(a), Some(b)) if (a.crc, a.version) != (b.crc, b.version) => Change::Changed,
+                _ => continue,
+            };
+            // Music is stored in many pieces; only the ones that are a track count.
+            let Some(title) = ny.get(&id).or_else(|| nx.get(&id)) else { continue };
+            found.push(Diff { page, change, id, title: title.clone(), fields: String::new() });
+        }
+        found.sort_by_key(|d| (d.change, d.id));
+        rep.diffs.extend(found);
     }
     Ok(rep)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// The cache as it could have been before an update: the last files of some lists are missing.
+    pub struct Older(pub Arc<dyn Source>);
+    impl Source for Older {
+        fn label(&self) -> String {
+            self.0.label()
+        }
+        fn nxt_layout(&self) -> bool {
+            self.0.nxt_layout()
+        }
+        fn indexes(&self) -> Result<Vec<u8>> {
+            self.0.indexes()
+        }
+        fn table(&self, index: u8) -> Result<Vec<u8>> {
+            let raw = self.0.table(index)?;
+            if ![idx::ITEMS, idx::MODELS, idx::SPRITES].contains(&index) {
+                return Ok(raw);
+            }
+            let mut t = RefTable::parse(&unpack(&raw)?)?;
+            t.files.pop_last();
+            let var = |v: u32| if v < 0x8000 { (v as u16).to_be_bytes().to_vec() } else { (v | 1 << 31).to_be_bytes().to_vec() };
+            let mut d = vec![7];
+            d.extend(t.version.to_be_bytes());
+            d.push(0);
+            d.extend(var(t.files.len() as u32));
+            let deltas = |v: &mut dyn Iterator<Item = u32>| v.scan(0, |a, x| Some(var(x - std::mem::replace(a, x)))).flatten().collect::<Vec<u8>>();
+            d.extend(deltas(&mut t.files.keys().copied()));
+            t.files.values().for_each(|f| d.extend(f.crc.to_be_bytes()));
+            t.files.values().for_each(|f| d.extend(f.version.to_be_bytes()));
+            t.files.values().for_each(|f| d.extend(var(f.entries.len() as u32)));
+            t.files.values().for_each(|f| d.extend(deltas(&mut f.entries.iter().copied())));
+            let mut out = vec![0];
+            out.extend((d.len() as u32).to_be_bytes());
+            out.extend(d);
+            Ok(out)
+        }
+        fn file(&self, index: u8, id: u32, info: Option<&FileInfo>) -> Result<Option<Vec<u8>>> {
+            self.0.file(index, id, info)
+        }
+        fn present(&self, index: u8) -> Result<Option<BTreeSet<u32>>> {
+            self.0.present(index)
+        }
+        fn complete(&self, index: u8, t: &RefTable) -> Result<bool> {
+            self.0.complete(index, t)
+        }
+    }
+    /// The same while the game is still downloading.
+    struct Halfway(Older);
+    impl Source for Halfway {
+        fn label(&self) -> String {
+            self.0.label()
+        }
+        fn nxt_layout(&self) -> bool {
+            true
+        }
+        fn indexes(&self) -> Result<Vec<u8>> {
+            self.0.indexes()
+        }
+        fn table(&self, index: u8) -> Result<Vec<u8>> {
+            self.0.table(index)
+        }
+        fn file(&self, index: u8, id: u32, info: Option<&FileInfo>) -> Result<Option<Vec<u8>>> {
+            self.0.file(index, id, info)
+        }
+        fn present(&self, _: u8) -> Result<Option<BTreeSet<u32>>> {
+            Ok(Some(BTreeSet::new()))
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn remembers_updates() {
+        let now = crate::source::open_dir(Path::new(&std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE"))).unwrap();
+        let root = std::env::temp_dir().join(format!("rsct-remember-{}", std::process::id()));
+        assert_eq!(remember(&Halfway(Older(now.clone())), &root).unwrap(), None);
+        assert!(snapshots(&root).is_empty(), "nothing is saved in the middle of an update");
+        let old = Older(now.clone());
+        assert_eq!(remember(&old, &root).unwrap(), None);
+        let first = snapshots(&root);
+        assert!(first.len() == 1 && Snapshot::open(&first[0]).unwrap().auto);
+        assert_eq!((remember(&old, &root).unwrap(), snapshots(&root).len()), (None, 1), "nothing new");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(remember(&*now, &root).unwrap(), Some(first[0].clone()));
+        assert_eq!(remember(&*now, &root).unwrap(), Some(first[0].clone()));
+        assert_eq!(snapshots(&root).len(), 2);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2, "no unfinished ones");
+        let r = compare(&Cache::new(crate::source::open_dir(&first[0]).unwrap(), None), &Cache::new(now, None)).unwrap();
+        for p in [Page::Data(Kind::Item), Page::Models, Page::Sprites] {
+            let v: Vec<_> = r.diffs.iter().filter(|d| d.page == p).collect();
+            assert!(!v.is_empty() && v.iter().all(|d| d.change == Change::Added && !d.title.is_empty()), "{p:?} {}", v.len());
+        }
+        assert!(r.diffs.iter().all(|d| [Page::Data(Kind::Item), Page::Models, Page::Sprites].contains(&d.page)));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
