@@ -447,7 +447,7 @@ struct Tri<'a> {
     inv: f32,
     rows: [usize; 2],
     tex: Option<&'a Img>,
-    tinted: bool,
+    tint: f32,
     see_through: bool,
     /// Cut-out texture: solid from here on.
     cutoff: Option<f32>,
@@ -480,7 +480,7 @@ impl<'a> Tri<'a> {
             inv: 1.0 / area,
             rows: [top, end],
             tex,
-            tinted: mat.is_some_and(|m| m.tinted),
+            tint: mat.map_or(0.0, |m| m.tint),
             see_through: mat.is_some_and(|m| m.alpha == 2),
             cutoff,
             holes: cutoff.is_some() || !blend && v.iter().any(|v| v.c[3] < 0.004),
@@ -576,7 +576,7 @@ impl<'a> Tri<'a> {
             let uv = self.uv(k);
             let p = sample(t, uv[0], uv[1]);
             for i in 0..3 {
-                col[i] = if self.tinted { col[i] * p[i] } else { p[i] };
+                col[i] = (1.0 + (col[i] - 1.0) * self.tint) * p[i];
             }
             if self.see_through {
                 col[3] *= p[3];

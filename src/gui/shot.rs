@@ -435,6 +435,15 @@ mod tests {
     #[ignore]
     #[cfg(target_os = "linux")]
     fn street_view() {
+        in_street(false);
+    }
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn street_locks_and_full_screen() {
+        in_street(true);
+    }
+    fn in_street(locks: bool) {
         use eframe::{egui_glow, glow::{self, HasContext}};
         let size = [1280u32, 800];
         let (gl, _keep) = crate::gpu::offscreen::context(size.map(|v| v as i32)).expect("a graphics card");
@@ -480,8 +489,167 @@ mod tests {
                 std::fs::write(std::path::Path::new(&to).with_file_name(name), shot.png().unwrap()).unwrap();
             }
         };
+        use crate::gui::pad::Now;
+        use gilrs::Button;
+        let push = |app: &mut App, frame: Frame, b: Button| {
+            app.pad.feed(Now { pressed: vec![b], sony: true, ..Default::default() });
+            frame(app, vec![]);
+        };
+        let hold = |app: &mut App, frame: Frame, now: Now| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(1) {
+                app.pad.feed(Now { sony: true, ..now.clone() });
+                frame(app, vec![]);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.pad.feed(Now { sony: true, ..Default::default() });
+            frame(app, vec![]);
+        };
         app.go(Page::Map, Some(crate::gui::map::pack(3222, 3218, 0)));
         settle(&mut app, &mut frame);
+        if locks {
+            app.map.stand(3213, 3424);
+            settle(&mut app, &mut frame);
+            // Locked on to somebody, with the keyboard and the mouse.
+            use crate::world::What;
+            let tap = |app: &mut App, frame: Frame, key: Key| {
+                for pressed in [true, false] {
+                    frame(app, vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+                }
+            };
+            let stay = |app: &mut App, frame: Frame, key: Option<Key>| {
+                let press = |pressed| key.map(|key| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }).into_iter().collect::<Vec<_>>();
+                frame(app, press(true));
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_millis(1500) {
+                    frame(app, vec![]);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                frame(app, press(false));
+            };
+            app.map.look_for_test((3213, 3424, 0));
+            settle(&mut app, &mut frame);
+            let c = pos2(570.0, 420.0);
+            frame(&mut app, vec![Event::PointerMoved(c)]);
+            // Turned until somebody is close to the middle.
+            for i in 0..90 {
+                let s = app.map.street.as_mut().unwrap();
+                (s.yaw, s.pitch) = (i as f32 * 0.07, -0.05);
+                tap(&mut app, &mut frame, Key::T);
+                let s = app.map.street.as_mut().unwrap();
+                if matches!(s.lock, Some(crate::gui::street::Lock { what: What::Person(_), .. })) {
+                    break;
+                }
+                s.lock = None;
+            }
+            let lock = app.map.street.as_ref().unwrap().lock.clone().expect("somebody to look at");
+            assert!(matches!(lock.what, What::Person(_)) && !lock.name.is_empty());
+            println!("locked on to {lock:?}");
+            // How far the eyes are from looking at it, and how far away it is.
+            let off = |app: &App, lock: &crate::gui::street::Lock| {
+                let s = app.map.street.as_ref().unwrap();
+                let v: [f32; 3] = std::array::from_fn(|i| lock.at()[i] - s.eye()[i]);
+                let ahead = crate::gpu::street::Look::axes(s.yaw, s.pitch)[0];
+                let l = v.iter().map(|v| v * v).sum::<f32>().sqrt();
+                ((0..3).map(|i| v[i] * ahead[i]).sum::<f32>() / l, v[0].hypot(v[2]))
+            };
+            stay(&mut app, &mut frame, None);
+            shot("lock-1.png");
+            let (near, far) = off(&app, &lock);
+            assert!(near > 0.9999, "{near}");
+            // Around it at the same distance, then up to it but not through it.
+            let from = app.map.street.as_ref().unwrap().feet;
+            stay(&mut app, &mut frame, Some(Key::D));
+            let (near, now) = off(&app, &lock);
+            let to = app.map.street.as_ref().unwrap().feet;
+            assert!((from[0] - to[0]).hypot(from[2] - to[2]) > 500.0 && (now - far).abs() < 40.0 && near > 0.99, "{near} {far} {now}");
+            for _ in 0..12 {
+                stay(&mut app, &mut frame, Some(Key::W));
+                if off(&app, &lock).1 < 520.0 {
+                    break;
+                }
+            }
+            stay(&mut app, &mut frame, Some(Key::W));
+            let (_, now) = off(&app, &lock);
+            assert!(now > 300.0 && now < 520.0, "{now}");
+            stay(&mut app, &mut frame, Some(Key::S));
+            // Dragging goes around as well.
+            let yaw = app.map.street.as_ref().unwrap().yaw;
+            frame(&mut app, vec![button(c.x, c.y, PointerButton::Primary, true)]);
+            for i in 0..20 {
+                frame(&mut app, vec![Event::PointerMoved(pos2(c.x + i as f32 * 10.0, c.y))]);
+            }
+            frame(&mut app, vec![button(c.x + 190.0, c.y, PointerButton::Primary, false)]);
+            stay(&mut app, &mut frame, None);
+            assert!(off(&app, &lock).0 > 0.9999 && (app.map.street.as_ref().unwrap().yaw - yaw).abs() > 0.2);
+            shot("lock-2.png");
+            // The same in the air, then without the HUD on the whole screen.
+            app.settings.street.fly = true;
+            let up = app.map.street.as_ref().unwrap().feet[1];
+            stay(&mut app, &mut frame, Some(Key::E));
+            stay(&mut app, &mut frame, None);
+            assert!(app.map.street.as_ref().unwrap().feet[1] > up + 1500.0 && off(&app, &lock).0 > 0.9999);
+            shot("lock-3.png");
+            app.settings.street.fly = false;
+            tap(&mut app, &mut frame, Key::F11);
+            stay(&mut app, &mut frame, None);
+            assert!(app.full.is_some() && app.map.size == vec2(1280.0, 800.0), "{:?}", app.map.size);
+            shot("full-1.png");
+            tap(&mut app, &mut frame, Key::H);
+            assert!(!app.settings.street.hud);
+            app.message = None;
+            stay(&mut app, &mut frame, None);
+            shot("full-2.png");
+            tap(&mut app, &mut frame, Key::H);
+            // Leaves the full screen first, and then what it is locked on to.
+            tap(&mut app, &mut frame, Key::Escape);
+            assert!(app.full.is_none() && app.map.street.as_ref().unwrap().lock.is_some());
+            frame(&mut app, vec![]);
+            assert!(app.map.size.x < 1000.0);
+            tap(&mut app, &mut frame, Key::Escape);
+            assert!(app.map.street.as_ref().unwrap().lock.is_none());
+            // With a controller: on, around, off.
+            let s = app.map.street.as_mut().unwrap();
+            s.lock = Some(lock.clone());
+            hold(&mut app, &mut frame, Now { left: [1.0, 0.0], ..Default::default() });
+            assert!(off(&app, &lock).0 > 0.99);
+            settle(&mut app, &mut frame);
+            shot("lock-pad.png");
+            push(&mut app, &mut frame, Button::RightThumb);
+            assert!(app.map.street.as_ref().unwrap().lock.is_none());
+            push(&mut app, &mut frame, Button::RightThumb);
+            assert!(app.map.street.as_ref().unwrap().lock.is_some());
+            push(&mut app, &mut frame, Button::Start);
+            push(&mut app, &mut frame, Button::Select);
+            assert!(app.full.is_some() && !app.settings.street.hud);
+            push(&mut app, &mut frame, Button::Select);
+            // The map on the whole screen, with what stands on a clicked tile.
+            push(&mut app, &mut frame, Button::North);
+            settle(&mut app, &mut frame);
+            shot("full-map.png");
+            assert!(app.map.size == vec2(1280.0, 800.0));
+            std::thread::sleep(Duration::from_millis(600));
+            push(&mut app, &mut frame, Button::South);
+            settle(&mut app, &mut frame);
+            assert!(app.map.picked.is_some() && app.map.size.x < 1100.0);
+            shot("full-tile.png");
+            // Another page brings everything back.
+            app.go(Page::Settings, None);
+            frame(&mut app, vec![]);
+            assert!(app.page != Page::Map && app.full.is_none());
+            app.go(Page::Map, None);
+            settle(&mut app, &mut frame);
+            // The menu with what is shown.
+            shot("map-bar.png");
+            app.map.stand(3213, 3424);
+            settle(&mut app, &mut frame);
+            shot("street-bar.png");
+            // The last two buttons.
+            click(&mut app, &mut frame, 1110.0, 27.0, PointerButton::Primary);
+            (0..20).for_each(|_| frame(&mut app, vec![]));
+            shot("view-menu.png");
+            return;
+        }
         // The next click on the map is where to stand.
         app.map.drop = true;
         frame(&mut app, vec![Event::PointerMoved(pos2(600.0, 400.0))]);
@@ -587,22 +755,6 @@ mod tests {
         println!("from 3090, 3560 to {}, {}", f[0] / 512.0, f[2] / 512.0);
         assert!((f[0] / 512.0 - 3090.5).abs() <= 6.0 && (f[2] / 512.0 - 3560.5).abs() <= 6.0 && (f[0], f[2]) != (3090.5 * 512.0, 3560.5 * 512.0));
         // All of it once more with a controller, beginning in the world.
-        use crate::gui::pad::Now;
-        use gilrs::Button;
-        let push = |app: &mut App, frame: Frame, b: Button| {
-            app.pad.feed(Now { pressed: vec![b], sony: true, ..Default::default() });
-            frame(app, vec![]);
-        };
-        let hold = |app: &mut App, frame: Frame, now: Now| {
-            let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(1) {
-                app.pad.feed(Now { sony: true, ..now.clone() });
-                frame(app, vec![]);
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            app.pad.feed(Now { sony: true, ..Default::default() });
-            frame(app, vec![]);
-        };
         app.map.look_for_test((3213, 3424, 0));
         settle(&mut app, &mut frame);
         app.map.street.as_mut().unwrap().yaw = 0.0;

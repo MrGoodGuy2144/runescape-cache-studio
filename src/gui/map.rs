@@ -95,6 +95,8 @@ pub struct MapView {
     pub street: Option<Street>,
     /// The next click chooses where to stand.
     pub drop: bool,
+    /// Was alone on the screen the last time.
+    full: bool,
 }
 /// The places an icon leads to, to choose from.
 pub struct Menu {
@@ -132,6 +134,7 @@ impl Default for MapView {
             menu: None,
             street: None,
             drop: false,
+            full: false,
         }
     }
 }
@@ -358,7 +361,12 @@ impl App {
         }
         self.map_pad(&mut m);
         let mut save = false;
-        ui.horizontal_wrapped(|ui| {
+        let full = self.full.is_some();
+        if full && !std::mem::replace(&mut m.full, full) {
+            m.picked = None;
+        }
+        m.full = full;
+        let mut bar = |ui: &mut egui::Ui| {
             self.header(ui);
             ui.add_space(4.0);
             let on = m.street.is_some();
@@ -414,16 +422,17 @@ impl App {
                     m.zoom = (m.zoom * by).clamp(NEAR[0], NEAR[1]);
                 }
             }
-            if !on {
-                ui.checkbox(&mut m.names, "Names").on_hover_text("Names and icons of places");
-            }
             if ui.button("Dungeons").on_hover_text("A list of all dungeons, caves and other maps of their own").clicked() {
                 m.find.clear();
                 m.picked = None;
             }
             save = ui.add_enabled(m.map().is_some(), egui::Button::new("Save")).on_hover_text("Saves what you see. The map gets four pixels or more for each tile").clicked();
-        });
-        ui.add_space(6.0);
+            self.view_options(ui, (!on).then_some(&mut m.names));
+        };
+        if !full {
+            ui.horizontal_wrapped(|ui| bar(ui));
+            ui.add_space(6.0);
+        }
         let mut open = None;
         match &m.loaded {
             None => {
@@ -434,7 +443,11 @@ impl App {
             }
             Some(Err(e)) => drop(ui.colored_label(ui.visuals().error_fg_color, format!("The map cannot be read: {e:#}"))),
             Some(Ok(_)) => {
-                egui::Panel::right("map side").exact_size(290.0).resizable(false).frame(egui::Frame::new().inner_margin(egui::Margin { left: 10, ..Default::default() })).show(ui, |ui| self.map_side(ui, &mut m, cache, &mut open));
+                // On the whole screen only when a tile was clicked.
+                if !full || m.picked.is_some() {
+                    let edge = if full { egui::Margin::same(10) } else { egui::Margin { left: 10, ..Default::default() } };
+                    egui::Panel::right("map side").exact_size(290.0).resizable(false).frame(egui::Frame::new().inner_margin(edge)).show(ui, |ui| self.map_side(ui, &mut m, cache, &mut open));
+                }
                 let size = if m.street.is_some() {
                     self.street_view(ui, &mut m, cache, save, &mut open);
                     save = false;
@@ -845,8 +858,11 @@ impl App {
                 resp.clone().on_hover_text_at_pointer(text);
             }
         };
-        if let Some(c) = aim {
+        let look = self.settings.street;
+        if let Some(c) = aim.filter(|_| look.hud && look.cross) {
             super::street::cross(&paint, c);
+        }
+        if aim.is_some() && look.hud {
             let b = |b| pad.name(b);
             let text = format!("Left stick to move, {} to zoom, {} chooses, {} stands here, {} goes below", pad.both(), b(Button::South), b(Button::North), b(Button::West));
             let g = paint.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
@@ -868,10 +884,12 @@ impl App {
                 paint.rect_stroke(tile(x, y), 0.0, egui::Stroke::new(1.0, Color32::from_white_alpha(120)), egui::StrokeKind::Inside);
             }
             let name = map.area(x, y).map(|a| format!("{x}, {y}  {}", a.name)).unwrap_or_else(|| format!("{x}, {y}"));
-            let text = paint.layout_no_wrap(name.clone(), FontId::monospace(12.0), Color32::WHITE);
-            let at = Rect::from_min_size(r.left_bottom() + vec2(6.0, -24.0), text.size() + vec2(10.0, 4.0));
-            paint.rect_filled(at, 4.0, Color32::from_black_alpha(170));
-            paint.text(at.center(), Align2::CENTER_CENTER, name, FontId::monospace(12.0), Color32::WHITE);
+            if look.hud {
+                let text = paint.layout_no_wrap(name.clone(), FontId::monospace(12.0), Color32::WHITE);
+                let at = Rect::from_min_size(r.left_bottom() + vec2(6.0, -24.0), text.size() + vec2(10.0, 4.0));
+                paint.rect_filled(at, 4.0, Color32::from_black_alpha(170));
+                paint.text(at.center(), Align2::CENTER_CENTER, name, FontId::monospace(12.0), Color32::WHITE);
+            }
             let name = |r: &Route| if r.name.is_empty() { map.area(r.to.0, r.to.1).map_or("this way", |a| a.name.as_str()) } else { r.name };
             let tip = match &ways[..] {
                 [] => None,

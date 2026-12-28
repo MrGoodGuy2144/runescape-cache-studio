@@ -832,7 +832,10 @@ impl Cache {
         let surfaces = used
             .into_par_iter()
             .filter_map(|m| {
-                let material = self.material(m as u32).ok()?;
+                let mut material = self.material(m as u32).ok()?;
+                if model.scenery {
+                    material.tint = material.still;
+                }
                 // Particles need the shape of the texture in any case.
                 let solid = material.alpha == 0 && !of_sparks.contains(&m);
                 let texture = material.texture.and_then(|t| self.texture(t, max_texture).ok()).map(|i| MipMap::new(if solid { i.opaque() } else { i }));
@@ -886,6 +889,7 @@ impl Cache {
             whole.merge(self.model(i)?);
         }
         whole.recolour(&pairs(&m, "recolour"), &pairs(&m, "retexture"));
+        whole.scenery = kind == Kind::Object;
         Ok(whole)
     }
 

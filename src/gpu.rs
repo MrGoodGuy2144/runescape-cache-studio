@@ -454,7 +454,7 @@ impl State {
                 let m = surface.as_ref().map(|s| s.material);
                 let cut = m.filter(|m| m.alpha == 1 && map.is_some());
                 gl.uniform_1_i32(p.at("textured"), map.is_some() as i32);
-                gl.uniform_1_i32(p.at("tinted"), m.is_some_and(|m| m.tinted) as i32);
+                gl.uniform_1_f32(p.at("tinted"), m.map_or(0.0, |m| m.tint));
                 gl.uniform_1_i32(p.at("see_through"), m.is_some_and(|m| m.alpha == 2) as i32);
                 gl.uniform_1_f32(p.at("cutoff"), cut.map_or(-1.0, |m| m.cutoff as f32 / 255.0));
                 let smooth = cut.is_some() && samples > 1 && !glass;
@@ -639,13 +639,13 @@ void main() {
 }";
 const MODEL: &str = "
 in vec2 at; in vec4 tint; in float shade;
-uniform sampler2D tex; uniform int textured, tinted, see_through, glass, cover; uniform float cutoff;
+uniform sampler2D tex; uniform float tinted; uniform int textured, see_through, glass, cover; uniform float cutoff;
 out vec4 result;
 void main() {
     vec4 c = tint;
     if (textured == 1) {
         vec4 t = texture(tex, at);
-        c.rgb = tinted == 1 ? c.rgb * t.rgb : t.rgb;
+        c.rgb = mix(vec3(1.0), c.rgb, tinted) * t.rgb;
         if (cutoff >= 0.0) {
             if (cover == 1) {
                 float k = clamp((t.a - cutoff) / max(fwidth(t.a), 0.001) + 0.5, 0.0, 1.0);
@@ -794,7 +794,7 @@ mod tests {
             let (x, y) = ((i % 64) as f32 - 31.5, (i / 64) as f32 - 31.5);
             *p = [250, 200, 90, ((24.0 - x.hypot(y)) * 40.0 + 128.0).clamp(0.0, 255.0) as u8];
         }
-        let surface = Surface { material: Material { alpha: 1, cutoff: 128, tinted: true, ..Default::default() }, texture: Some(MipMap::new(dots)) };
+        let surface = Surface { material: Material { alpha: 1, cutoff: 128, tint: 1.0, ..Default::default() }, texture: Some(MipMap::new(dots)) };
         let model = Model { verts, parts: vec![part(-1, 0), part(-1, 4), part(5, 8)], ..Default::default() };
         let s = Arc::new(Scene::new(model, HashMap::from([(5, Arc::new(surface))])));
         let dot = |x: f32, z: f32, glow| Sprite { pos: [x, 30.0, z], size: [50.0, 50.0], angle: 0.4, colour: [0.2, 0.5, 1.0, 0.7], material: -1, face: Face::Camera, glow, sort: [x, 30.0, z], tile: [0.0, 0.0, 1.0, 1.0] };

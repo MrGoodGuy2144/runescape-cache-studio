@@ -355,6 +355,8 @@ pub struct App {
     large: bool,
     thumbs: Option<Thumbs>,
     focus_find: bool,
+    /// Only the map on the whole screen, and whether the window has got there.
+    full: Option<bool>,
     message: Option<(String, bool, f64)>,
     // music
     player: Player,
@@ -466,6 +468,7 @@ impl App {
             large: false,
             thumbs: None,
             focus_find: false,
+            full: None,
             message: None,
             player: Player::default(),
             now: None,
@@ -551,6 +554,49 @@ impl App {
             self.before_task = Some(Task::new(&self.ctx, move || crate::history::remember(&*src, &root)));
         }
     }
+    /// The map or street view alone on the whole screen, or back to normal.
+    fn fill_screen(&mut self, on: bool) {
+        if on == self.full.is_some() {
+            return;
+        }
+        self.full = on.then_some(false);
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        if on {
+            self.say("Esc or F11 leaves full screen, H hides or shows the HUD", false);
+        }
+    }
+    /// Keys and buttons of the map that also work without its bar.
+    fn map_keys(&mut self, ctx: &egui::Context, typing: bool) {
+        if self.page != Page::Map {
+            self.fill_screen(false);
+            return;
+        }
+        // The window can also be made small by other means.
+        match (self.full, ctx.input(|i| i.viewport().fullscreen)) {
+            (Some(false), Some(true)) => self.full = Some(true),
+            (Some(true), Some(false)) => self.full = None,
+            _ => {}
+        }
+        let (mut full, mut hud, mut leave) = (self.pad.now.hit(gilrs::Button::Start), self.pad.now.hit(gilrs::Button::Select), false);
+        let used = self.map.drop || self.map.menu.is_some();
+        ctx.input_mut(|i| {
+            full |= i.consume_key(Modifiers::NONE, Key::F11);
+            hud |= !typing && i.consume_key(Modifiers::NONE, Key::H);
+            leave = self.full.is_some() && !used && !typing && i.consume_key(Modifiers::NONE, Key::Escape);
+        });
+        if full || leave {
+            self.fill_screen(self.full.is_none() && !leave);
+        }
+        if hud {
+            self.settings.street.hud ^= true;
+            self.message = None;
+            if !self.settings.street.hud {
+                let by = if self.pad.on { self.pad.now.name(gilrs::Button::Select) } else { "H" };
+                self.say(format!("The HUD is hidden. {by} shows it again"), false);
+            }
+        }
+    }
+
     fn say(&mut self, text: impl Into<String>, error: bool) {
         self.message = Some((text.into(), error, self.ctx.input(|i| i.time)));
     }
@@ -885,10 +931,14 @@ impl App {
             let on = !self.player.playing();
             let _ = self.player.set_playing(on);
         }
-        self.nav(ui);
-        self.bottom(ui);
+        self.map_keys(&ctx, typing);
+        if self.full.is_none() {
+            self.nav(ui);
+            self.bottom(ui);
+        }
         let fill = ui.visuals().panel_fill;
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(fill).inner_margin(14.0)).show(ui, |ui| self.content(ui));
+        let margin = if self.full.is_some() { 0.0 } else { 14.0 };
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(fill).inner_margin(margin)).show(ui, |ui| self.content(ui));
         self.toast(&ctx);
     }
 

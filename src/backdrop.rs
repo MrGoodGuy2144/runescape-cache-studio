@@ -115,7 +115,7 @@ impl Floor {
     pub fn ground(c: &Cache, g: &Ground) -> Result<Self> {
         let m = c.material(g.material)?;
         let t = m.texture.ok_or_else(|| anyhow!("this ground has no texture"))?;
-        let tint = m.tinted.then(|| g.colour.map(|c| c as f32 / 255.0));
+        let tint = (m.tint >= 0.5).then(|| g.colour.map(|c| c as f32 / 255.0));
         // Tint, light from above and the same lift as for models, worked out once.
         let table: [Vec<f32>; 3] = std::array::from_fn(|i| (0..256).map(|v| (v as f32 / 255.0 * tint.map_or(1.0, |t| t[i]) * 1.1).min(1.0).powf(0.8) * 255.0).collect());
         let map = MipMap::new(c.texture(t, 512)?.opaque());
@@ -161,7 +161,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 impl Sky {
     /// Looks at a dome from its middle in six directions.
     pub fn dome(c: &Cache, model: u32, size: usize) -> Result<Self> {
-        let whole = c.scene(c.model(model)?, 1024);
+        let whole = c.scene(Model { scenery: true, ..c.model(model)? }, 1024);
         let m = &whole.model;
         let near = 1.0;
         let mut faces = FACES.map(|f| {

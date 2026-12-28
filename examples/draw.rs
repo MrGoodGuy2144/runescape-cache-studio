@@ -15,7 +15,7 @@ fn main() -> anyhow::Result<()> {
         let t1 = t.elapsed();
         let t = std::time::Instant::now();
         let im = sc.render(s, s, &cam, 2);
-        println!("{x}: {} triangles, load {t1:.1?}, draw {:.1?}, bounds {:?}, mats {:?}", sc.model.triangles(), t.elapsed(), sc.model.bounds(), sc.surfaces.iter().map(|(m, s)| (*m, s.material.tinted, s.material.alpha, s.texture.as_ref().map(|t| t.0[0].w))).collect::<Vec<_>>());
+        println!("{x}: {} triangles, load {t1:.1?}, draw {:.1?}, bounds {:?}, mats {:?}", sc.model.triangles(), t.elapsed(), sc.model.bounds(), sc.surfaces.iter().map(|(m, s)| (*m, s.material.tint, s.material.alpha, s.texture.as_ref().map(|t| t.0[0].w))).collect::<Vec<_>>());
         for y in 0..s { for xx in 0..s {
             let p = &im.px[(y * s + xx) * 4..][..4];
             let o = ((y + i / cols * s) * cols * s + xx + i % cols * s) * 4;

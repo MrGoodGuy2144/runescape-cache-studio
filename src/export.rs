@@ -476,6 +476,7 @@ pub fn glb_moving(s: &Scene, anims: &[(&Animation, &str)]) -> Result<Vec<u8>> {
         let index: Vec<u8> = p.index.as_chunks::<3>().0.iter().flat_map(|t| [t[0], t[2], t[1]]).flat_map(|i| i.to_le_bytes()).collect();
         let v = add(&mut bin, index, Some(34963));
         access.push(json!({"bufferView": v, "componentType": 5125, "count": p.index.len(), "type": "SCALAR"}));
+        let indices = access.len() - 1;
         let mut mat = json!({"name": format!("material {}", p.material), "doubleSided": true, "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.9}});
         let surface = s.surfaces.get(&p.material);
         if let Some(sf) = surface {
@@ -502,10 +503,20 @@ pub fn glb_moving(s: &Scene, anims: &[(&Animation, &str)]) -> Result<Vec<u8>> {
             attr["WEIGHTS_0"] = json!(5);
         }
         // Vertex colours would wrongly tint materials that ignore them.
-        if surface.is_none_or(|s| s.material.tinted) {
+        let tint = surface.map_or(1.0, |s| s.material.tint);
+        if tint >= 1.0 {
             attr["COLOR_0"] = json!(3);
+        } else if tint > 0.0 {
+            // Some count only partly: those get weaker colours of their own.
+            let weaker = m.verts.iter().flat_map(|v| {
+                let c = hsl_to_rgb(v.hsl).map(|c| linear(1.0 + (c - 1.0) * tint));
+                [c[0], c[1], c[2], v.alpha as f32 / 255.0]
+            });
+            let v = add(&mut bin, floats(&mut { weaker }), Some(34962));
+            access.push(json!({"bufferView": v, "componentType": 5126, "count": n, "type": "VEC4"}));
+            attr["COLOR_0"] = json!(access.len() - 1);
         }
-        prims.push(json!({"attributes": attr, "indices": access.len() - 1, "material": mats.len() - 1}));
+        prims.push(json!({"attributes": attr, "indices": indices, "material": mats.len() - 1}));
     }
     while bin.len() % 4 != 0 {
         bin.push(0);

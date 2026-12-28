@@ -40,11 +40,16 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 - **Street view:** click it above the world map and then any place, and you stand there, with the buildings, plants, water,
   light, fog and sky of that part of the game around you. Drag to look, click the ground or use W A S D to walk, climb
   stairs or fly. Right-click a thing or a person to open its page. People and monsters stand at their known places, most
-  of them from the RuneScape Wiki. A small map shows where you are, what you see can be saved as a picture, and the draw distance can be changed. It needs a graphics card.
+  of them from the RuneScape Wiki. A small map shows where you are, what you see can be saved as a picture, and the draw distance can be changed. T locks on to
+  the person or thing you point at: the view stays on it while you walk, and going sideways or dragging circles around it.
+  It needs a graphics card.
+- **Full screen:** F11 or the last button above the map shows only the map or the world, and H hides the HUD: names, hints,
+  the small map and the crosshair.
 - **Controller:** the world map and street view work with a game controller. On the map the left stick moves, the triggers
   zoom, A (Cross) chooses what is in the middle, Y (Triangle) stands there, X (Square) goes below ground, and the
   directional buttons change the floor or go through the places found. In street view the sticks walk and look, a shoulder
-  button is faster, A opens what you look at, X flies and Y goes back to the map. B (Circle) goes back.
+  button is faster, A opens what you look at, pressing the right stick locks on to it, X flies and Y goes back to the map. Menu (Options)
+  is full screen and View (Create) hides the HUD. B (Circle) goes back.
 - **On the map:** items, NPCs, objects and quests have a list of every known place where they are, and each is a link to
   the map. Objects and quests come from the game's files. The game stores only few places of NPCs, so most of those, and
   the items on the ground, are from the [RuneScape Wiki](https://runescape.wiki) (`src/places.txt`, CC BY-NC-SA 3.0).

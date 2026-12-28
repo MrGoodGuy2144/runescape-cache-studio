@@ -179,6 +179,8 @@ pub struct Mesh {
     pub corners: Vec<Corner>,
     pub index: Vec<u32>,
     pub patches: Vec<Patch>,
+    /// A person or monster.
+    pub alive: bool,
     /// Only small things, which cannot be seen from far away.
     pub small: bool,
     pub low: [f32; 3],
@@ -683,7 +685,9 @@ impl World {
         for v in &mut model.verts {
             v.pos = [v.pos[0] * wide, v.pos[1] * high, v.pos[2] * wide];
         }
-        self.mesh(&model)
+        let mut form = self.mesh(&model)?;
+        form.mesh.alive = true;
+        Some(form)
     }
     /// The nearest tile with ground on this floor.
     pub fn near(&self, (x, y, level): Place) -> Option<Place> {
@@ -865,7 +869,7 @@ impl World {
         (all > 0.01).then(|| sum.map(|v| (v / all * 255.0) as u8))
     }
     fn is_grass(&self, material: i32) -> bool {
-        material >= 0 && self.surface(material).is_some_and(|s| !s.material.tinted && s.material.alpha == 1) && self.c.internal("material", material as u32).is_some_and(|n| n.to_uppercase().contains("GRASS"))
+        material >= 0 && self.surface(material).is_some_and(|s| s.material.tint < 0.5 && s.material.alpha == 1) && self.c.internal("material", material as u32).is_some_and(|n| n.to_uppercase().contains("GRASS"))
     }
     fn is_water(&self, material: i32) -> bool {
         material >= 0 && self.c.internal("material", material as u32).is_some_and(|n| n.to_uppercase().contains("WATER"))
@@ -884,6 +888,9 @@ pub struct Hit {
     /// Square to the surface.
     pub normal: [f32; 3],
     pub what: What,
+    /// Middle and size of the whole thing.
+    pub centre: [f32; 3],
+    pub radius: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum What {
@@ -910,8 +917,9 @@ pub fn hit<'a>(blocks: impl Iterator<Item = &'a Arc<Block>>, eye: [f32; 3], way:
             if let Some((t, n, ground)) = meet(m, eye, way, far(&best), firm) {
                 let p: [f32; 3] = std::array::from_fn(|i| eye[i] + way[i] * t);
                 let off = |n: &Named| (0..3).map(|i| (n.centre[i] - p[i]).powi(2)).sum::<f32>().sqrt() / n.radius.max(1.0);
-                let what = b.named.iter().filter(|_| !ground).min_by(|a, b| off(a).total_cmp(&off(b))).map_or(What::Ground, |n| What::Object(n.id));
-                best = Some(Hit { far: t, normal: n, what });
+                let of = b.named.iter().filter(|_| !ground).min_by(|a, b| off(a).total_cmp(&off(b)));
+                let (what, centre, radius) = of.map_or((What::Ground, p, 0.0), |n| (What::Object(n.id), n.centre, n.radius));
+                best = Some(Hit { far: t, normal: n, what, centre, radius });
             }
         }
         let all = b.spots.iter().map(|s| (s, false)).chain(b.people.iter().filter(|_| people && !firm).map(|s| (s, true)));
@@ -930,7 +938,7 @@ pub fn hit<'a>(blocks: impl Iterator<Item = &'a Arc<Block>>, eye: [f32; 3], way:
             if let Some((t, n, _)) = meet(&s.form.mesh, point(&back, eye), to(way), far(&best), false) {
                 let n: [f32; 3] = std::array::from_fn(|i| (0..3).map(|k| back[k][i] * n[k]).sum::<f32>());
                 let l = n.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
-                best = Some(Hit { far: t, normal: n.map(|v| v / l), what: if person { What::Person(s.id) } else { What::Object(s.id) } });
+                best = Some(Hit { far: t, normal: n.map(|v| v / l), what: if person { What::Person(s.id) } else { What::Object(s.id) }, centre: s.centre, radius: s.radius });
             }
         }
     }

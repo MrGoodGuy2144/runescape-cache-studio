@@ -492,18 +492,18 @@ impl State {
             let all: Vec<(f32, &Mesh, Option<usize>, usize)> = meshes.iter().map(|m| (m.0, m.1, None, 1)).chain(many.iter().zip(&firsts).map(|(m, f)| (m.near, &m.form.mesh, Some(*f), m.mats.len()))).collect();
             let run = |list: &[&(f32, &Mesh, Option<usize>, usize)], hows: &[How]| {
                 let p = &self.model;
-                for (_, m, first, n) in list.iter().copied() {
-                    if !m.patches.iter().any(|q| hows.contains(&q.how)) || !self.take(gl, m, *first) {
+                for (_, mesh, first, n) in list.iter().copied() {
+                    if !mesh.patches.iter().any(|q| hows.contains(&q.how)) || !self.take(gl, mesh, *first) {
                         continue;
                     }
-                    for q in m.patches.iter().filter(|q| hows.contains(&q.how)) {
+                    for q in mesh.patches.iter().filter(|q| hows.contains(&q.how)) {
                         let s = self.surfaces.get(&q.material).and_then(|s| s.as_ref());
                         let t = s.and_then(|s| self.textures.get(&Arc::as_ptr(s)));
                         let m = s.map(|s| s.material);
                         let cut = m.filter(|m| m.alpha == 1 && t.is_some() && q.how == How::Solid);
                         gl.bind_texture(glow::TEXTURE_2D, Some(t.copied().unwrap_or(self.white)));
                         gl.uniform_1_i32(p.at("textured"), t.is_some() as i32);
-                        gl.uniform_1_i32(p.at("tinted"), m.is_some_and(|m| m.tinted) as i32);
+                        gl.uniform_1_f32(p.at("tinted"), s.map_or(0.0, |s| if mesh.alive { s.material.tint } else { s.material.still }));
                         gl.uniform_1_i32(p.at("see_through"), m.is_some_and(|m| m.alpha == 2) as i32);
                         gl.uniform_1_f32(p.at("cutoff"), cut.map_or(-1.0, |m| m.cutoff as f32 / 255.0));
                         gl.uniform_1_i32(p.at("kind"), match q.how { How::Solid => 0, How::Fading => 1, How::Glass => 2, How::Water => 3 });
@@ -597,13 +597,13 @@ void main() {
 const MODEL: &str = "
 in vec2 at; in vec4 tint; in vec3 side; in vec3 place; in vec3 shadow; in float ground;
 uniform sampler2D tex; uniform highp sampler2DShadow dark;
-uniform int textured, tinted, see_through, cover, kind, shaded; uniform float cutoff, seconds;
+uniform float tinted; uniform int textured, see_through, cover, kind, shaded; uniform float cutoff, seconds;
 uniform vec3 sun, around, way, fog; uniform vec2 reach;
 out vec4 result;
 float lit() {
     if (shaded == 0) return 1.0;
     float edge = max(abs(shadow.x), abs(shadow.y));
-    if (edge > 0.98) return 1.0;
+    if (edge > 0.98 || abs(shadow.z) > 0.999) return 1.0;
     vec3 p = shadow * 0.5 + 0.5;
     float s = 0.0;
     for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) s += texture(dark, vec3(p.xy + vec2(x, y) * 0.0003, p.z - 0.0004));
@@ -612,6 +612,8 @@ float lit() {
 void main() {
     vec4 c = tint;
     vec2 q = at;
+    // Before anything is left out, after which the neighbours are not known.
+    vec3 flat_n = cross(dFdx(place), dFdy(place));
     if (kind == 3) q += vec2(sin(seconds * 0.6 + at.y * 5.0), cos(seconds * 0.5 + at.x * 5.0)) * 0.03 + seconds * 0.01;
     if (textured == 1) {
         vec4 t = texture(tex, q);
@@ -622,7 +624,7 @@ void main() {
             vec3 own = c.rgb * clamp(t.rgb / mean, 0.0, 2.5);
             c.rgb = mix(own, t.rgb * dot(c.rgb, eye) / dot(mean, eye), 0.5);
         }
-        else c.rgb = tinted == 1 ? c.rgb * t.rgb : t.rgb;
+        else c.rgb = mix(vec3(1.0), c.rgb, tinted) * t.rgb;
         if (cutoff >= 0.0) {
             if (cover == 1) {
                 float k = clamp((t.a - cutoff) / max(fwidth(t.a), 0.001) + 0.5, 0.0, 1.0);
@@ -635,7 +637,11 @@ void main() {
     if (kind == 0 && cover == 0) c.a = 1.0;
     if (c.a < 0.004) discard;
     vec3 n = normalize(side + vec3(0.0, 1e-5, 0.0));
-    if (dot(n, place) > 0.0 && kind != 3) n = -n;
+    // Turned over only when the back of the triangle is seen: the smooth normal alone also points away
+    // along the edge of round things, which gave trunks and branches a dark line.
+    if (dot(flat_n, place) > 0.0) flat_n = -flat_n;
+    bool grass = ground > 0.25 && ground < 0.75;
+    if (dot(n, flat_n) < 0.0 && kind != 3 && !grass) n = -n;
     float d = max(dot(n, -way), 0.0);
     // Leaves let part of it through and shade each other.
     if (cutoff >= 0.0) d = 0.12 + d * 0.5;
@@ -644,6 +650,11 @@ void main() {
     vec3 col = pow(clamp(c.rgb, 0.0, 1.0), vec3(2.2)) * light;
     col = col * (1.0 + col / 6.0) / (1.0 + col * 0.8);
     col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
+    // The game shows walls, wood and the like in richer and slightly deeper colours than their textures have.
+    if (ground < 0.25 && cutoff < 0.0 && kind == 0) {
+        col = clamp(mix(vec3(dot(col, vec3(0.3, 0.59, 0.11))), col, 1.3), 0.0, 1.0);
+        col = pow(col, vec3(1.0, 1.08, 1.16));
+    }
     float far = length(place);
     if (kind == 3) {
         // Shows more of the sky the flatter one looks at it.

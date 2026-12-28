@@ -36,6 +36,12 @@ impl Now {
             (Button::East, _) => "B",
             (Button::West, _) => "X",
             (Button::North, _) => "Y",
+            (Button::Start, true) => "Options",
+            (Button::Start, _) => "Menu",
+            (Button::Select, true) => "Create",
+            (Button::Select, _) => "View",
+            (Button::RightThumb, true) => "R3",
+            (Button::RightThumb, _) => "RS",
             _ => "",
         }
     }

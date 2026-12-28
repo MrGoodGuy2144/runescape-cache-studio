@@ -31,14 +31,32 @@ pub struct StreetLook {
     pub people: bool,
     pub shadows: bool,
     pub fly: bool,
+    /// The mark in the middle for controllers.
+    pub cross: bool,
+    /// Names, hints and the small map above the picture.
+    pub hud: bool,
 }
 impl Default for StreetLook {
     fn default() -> Self {
-        Self { distance: 64, people: true, shadows: true, fly: false }
+        Self { distance: 64, people: true, shadows: true, fly: false, cross: true, hud: true }
     }
 }
 
 type At = (u8, u8);
+/// What the eyes stay on.
+#[derive(Clone, Debug)]
+pub struct Lock {
+    pub what: What,
+    pub name: String,
+    at: [f32; 3],
+    radius: f32,
+}
+#[cfg(test)]
+impl Lock {
+    pub fn at(&self) -> [f32; 3] {
+        self.at
+    }
+}
 #[derive(Default)]
 pub struct Street {
     world: Option<Result<Arc<World>>>,
@@ -68,6 +86,7 @@ pub struct Street {
     moving: bool,
     /// What the mouse points at.
     under: Option<(egui::Pos2, What)>,
+    pub lock: Option<Lock>,
 }
 impl Street {
     pub fn busy(&self) -> bool {
@@ -162,6 +181,43 @@ impl Street {
     }
 }
 
+/// The person or thing meant by pointing there: what is hit, or something with a name close to it.
+fn target(c: &Cache, s: &Street, eye: [f32; 3], way: [f32; 3], most: f32, people: bool) -> Option<Lock> {
+    let named = |what: What| match what {
+        What::Person(id) => c.name_of("npc", id as i64),
+        What::Object(id) => c.name_of("object", id as i64),
+        What::Ground => None,
+    }.filter(|n| !n.is_empty());
+    let straight = hit(s.list(), eye, way, most, people, false).filter(|h| h.what != What::Ground).map(|h| Lock { what: h.what, name: named(h.what).unwrap_or_default(), at: h.centre, radius: h.radius });
+    if straight.as_ref().is_some_and(|l| !l.name.is_empty()) {
+        return straight;
+    }
+    let mut close: Vec<(f32, Lock)> = vec![];
+    for b in s.list() {
+        let spots = b.spots.iter().map(|p| (What::Object(p.id), p.centre, p.radius)).chain(b.named.iter().map(|n| (What::Object(n.id), n.centre, n.radius)));
+        for (what, at, radius) in spots.chain(b.people.iter().filter(|_| people).map(|p| (What::Person(p.id), p.centre, p.radius))) {
+            let v: [f32; 3] = std::array::from_fn(|i| at[i] - eye[i]);
+            let far = v.iter().map(|v| v * v).sum::<f32>().sqrt().max(1.0);
+            let off = ((0..3).map(|i| v[i] * way[i]).sum::<f32>() / far).clamp(-1.0, 1.0).acos();
+            // Large things only when their middle is meant.
+            if far < most && off < 0.05 + (radius / far * 0.5).min(0.1) {
+                close.push((off, Lock { what, name: String::new(), at, radius }));
+            }
+        }
+    }
+    close.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, mut l) in close.into_iter().filter_map(|(o, l)| Some((o, Lock { name: named(l.what)?, ..l }))).take(8) {
+        let v: [f32; 3] = std::array::from_fn(|i| l.at[i] - eye[i]);
+        let far = v.iter().map(|v| v * v).sum::<f32>().sqrt().max(1.0);
+        // Not through walls.
+        if hit(s.list(), eye, v.map(|v| v / far), far, people, false).is_none_or(|h| h.what == l.what || h.far > far - l.radius) {
+            l.name.shrink_to_fit();
+            return Some(l);
+        }
+    }
+    straight.map(|l| Lock { name: match l.what { What::Person(id) => format!("Person {id}"), What::Object(id) => format!("Object {id}"), What::Ground => String::new() }, ..l })
+}
+
 /// The middle, for those without a mouse.
 pub fn cross(paint: &egui::Painter, c: egui::Pos2) {
     for (w, colour) in [(4.0, Color32::from_black_alpha(160)), (2.0, Color32::WHITE)] {
@@ -212,9 +268,34 @@ impl App {
             });
             ui.label(egui::RichText::new("The game shows about as much as Normal. Farther loads longer and is less smooth. Farthest needs about 3 GB of memory and 1.6 GB on the graphics card.").weak());
         });
-        ui.checkbox(&mut s.people, "People").on_hover_text("People and monsters at their known places, most of them from the RuneScape Wiki. They stand still");
-        ui.checkbox(&mut s.shadows, "Shadows");
         ui.checkbox(&mut s.fly, "Fly").on_hover_text("Move freely, also up and down with E and Q");
+    }
+
+    /// What is shown, on the map and in street view.
+    pub(super) fn view_options(&mut self, ui: &mut egui::Ui, names: Option<&mut bool>) {
+        let street = names.is_none();
+        let s = &mut self.settings.street;
+        ui.menu_button("View", |ui| {
+            ui.set_width(230.0);
+            if let Some(n) = names {
+                ui.checkbox(n, "Names").on_hover_text("Names and icons of places");
+                ui.separator();
+            }
+            if street {
+                ui.checkbox(&mut s.people, "People").on_hover_text("People and monsters at their known places, most of them from the RuneScape Wiki. They stand still");
+                ui.checkbox(&mut s.shadows, "Shadows");
+                ui.separator();
+            }
+            ui.checkbox(&mut s.hud, "HUD (H)").on_hover_text("Names, hints and the small map. H hides and shows all of it, the crosshair as well");
+            ui.add_enabled(s.hud, egui::Checkbox::new(&mut s.cross, "Crosshair")).on_hover_text("The mark in the middle when a controller is used");
+            if street {
+                ui.separator();
+                ui.label(egui::RichText::new("T locks on to the person or thing you point at. T again lets go.").weak());
+            }
+        });
+        if ui.button("⛶").on_hover_text("Full screen: only the map or the world on the whole screen. F11 does the same, and Esc leaves it").clicked() {
+            self.fill_screen(true);
+        }
     }
 
     pub(super) fn street_view(&mut self, ui: &mut egui::Ui, m: &mut MapView, cache: &Arc<Cache>, save: bool, open: &mut Option<(Page, u32)>) {
@@ -268,6 +349,7 @@ impl App {
                     s.settle(&world, Some(l));
                     s.high = s.feet[1];
                     s.walk = None;
+                    s.lock = None;
                     s.fresh = true;
                     m.level = l;
                     if (old[0] - s.feet[0]).abs().max((old[2] - s.feet[2]).abs()) > 64.0 * TILE {
@@ -282,12 +364,17 @@ impl App {
             }
         }
 
-        // The way one looks.
+        // The way one looks. Locked on to something it is the way around that.
+        let (mut orbit, mut lift) = (0.0f32, 0.0f32);
         if resp.dragged() {
             let k = 2.0 * s.wide / r.height();
             let d = resp.drag_delta() * k;
-            s.yaw = (s.yaw - d.x).rem_euclid(std::f32::consts::TAU);
-            s.pitch = (s.pitch + d.y).clamp(-1.5, 1.5);
+            if s.lock.is_some() {
+                (orbit, lift) = (-d.x * 1.5, d.y * 1.5);
+            } else {
+                s.yaw = (s.yaw - d.x).rem_euclid(std::f32::consts::TAU);
+                s.pitch = (s.pitch + d.y).clamp(-1.5, 1.5);
+            }
         }
         if resp.hovered() {
             let (wheel, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
@@ -297,7 +384,7 @@ impl App {
         let aim = self.pad.on.then(|| r.center());
         let typing = ui.memory(|m| m.focused().is_some());
         let mut go = [0.0f32; 3];
-        let mut fast = 1.0;
+        let (mut fast, mut spin) = (1.0, 0.0);
         s.moving = false;
         if !typing {
             ui.input(|i| {
@@ -308,7 +395,7 @@ impl App {
                 go[0] = k(&[Key::W, Key::ArrowUp]) - k(&[Key::S, Key::ArrowDown]);
                 go[1] = k(&[Key::D]) - k(&[Key::A]);
                 go[2] = k(&[Key::E]) - k(&[Key::Q]);
-                s.yaw = (s.yaw + (k(&[Key::ArrowRight]) - k(&[Key::ArrowLeft])) * dt * 1.6).rem_euclid(std::f32::consts::TAU);
+                spin = (k(&[Key::ArrowRight]) - k(&[Key::ArrowLeft])) * dt * 1.6;
                 s.moving = k(&[Key::ArrowRight, Key::ArrowLeft]) > 0.0;
                 fast = if i.modifiers.shift { 3.0 } else { 1.0 };
             });
@@ -326,10 +413,16 @@ impl App {
         }
         // Slower when looking at something far away.
         let turn = dt * 2.6 * (s.wide / 0.62).min(1.0);
-        s.yaw = (s.yaw + pad.right[0] * turn).rem_euclid(std::f32::consts::TAU);
-        s.pitch = (s.pitch + pad.right[1] * turn * 0.7).clamp(-1.5, 1.5);
+        spin += pad.right[0] * turn;
+        if s.lock.is_some() {
+            orbit -= spin;
+            lift -= pad.right[1] * turn * 0.7;
+        } else {
+            s.yaw = (s.yaw + spin).rem_euclid(std::f32::consts::TAU);
+            s.pitch = (s.pitch + pad.right[1] * turn * 0.7).clamp(-1.5, 1.5);
+        }
         s.moving |= pad.right != [0.0; 2] || pad.triggers != [0.0; 2];
-        let [ahead, right, up] = card::Look::axes(s.yaw, s.pitch);
+        let [ahead, right, _] = card::Look::axes(s.yaw, s.pitch);
         let before = s.feet;
         let pace = PACE * dt * fast;
         if go != [0.0; 3] {
@@ -337,7 +430,25 @@ impl App {
         }
         // Nobody walks while the ground is still missing.
         let ready = s.blocks.contains_key(&s.square());
-        if look.fly {
+        // Around what the eyes are on, sideways in a circle and ahead not into it.
+        let round = s.lock.as_ref().map(|l| {
+            let to = [l.at[0] - s.feet[0], l.at[2] - s.feet[2]];
+            let far = to[0].hypot(to[1]);
+            let pace = pace * if look.fly { 2.0 } else { 1.0 };
+            let n = go[0].hypot(go[1]).max(1.0);
+            let angle = to[0].atan2(to[1]) - go[1] / n * pace / far.max(TILE) - orbit;
+            let least = (TILE * 0.8).min(far);
+            let new = (far - go[0] / n * pace * if look.fly { ahead[0].hypot(ahead[2]) } else { 1.0 }).max(least);
+            ([to[0] - angle.sin() * new, to[1] - angle.cos() * new], far)
+        });
+        if let (true, Some((d, far))) = (look.fly, round) {
+            if go != [0.0; 3] || orbit != 0.0 || lift != 0.0 {
+                s.feet[0] += d[0];
+                s.feet[2] += d[1];
+                s.feet[1] += (ahead[1] * go[0] + go[2]) * pace * 2.0 + lift * far.max(TILE);
+            }
+            s.walk = None;
+        } else if look.fly {
             for i in 0..3 {
                 s.feet[i] += (ahead[i] * go[0] + right[i] * go[1] + if i == 1 { go[2] } else { 0.0 }) * pace * 2.0;
             }
@@ -350,6 +461,9 @@ impl App {
                 d = d.map(|v| v / l);
             }
             let mut d = d.map(|v| v * pace);
+            if let Some((by, _)) = round {
+                d = if go != [0.0; 3] || orbit != 0.0 { by } else { [0.0; 2] };
+            }
             if let Some(to) = s.walk {
                 let left = [to[0] - s.feet[0], to[1] - s.feet[2]];
                 let l = left[0].hypot(left[1]);
@@ -379,6 +493,21 @@ impl App {
             m.level = world.floor_of(s.feet);
             m.mid = [s.feet[0] / TILE, s.feet[2] / TILE];
         }
+
+        // The eyes follow at once when near, and turn to something new without a jump.
+        if let Some(l) = &s.lock {
+            let e = s.eye();
+            let v: [f32; 3] = std::array::from_fn(|i| l.at[i] - e[i]);
+            let flat = v[0].hypot(v[2]);
+            let pi = std::f32::consts::PI;
+            let dy = if flat > 1.0 { (v[0].atan2(v[2]) - s.yaw + pi).rem_euclid(2.0 * pi) - pi } else { 0.0 };
+            let dp = v[1].atan2(flat).clamp(-1.5, 1.5) - s.pitch;
+            let k = if dy.abs().max(dp.abs()) < 0.0005 { 1.0 } else { 1.0 - (-dt * 12.0).exp() };
+            s.yaw = (s.yaw + dy * k).rem_euclid(2.0 * pi);
+            s.pitch += dp * k;
+            s.moving |= k < 1.0;
+        }
+        let [ahead, right, up] = card::Look::axes(s.yaw, s.pitch);
 
         s.load(&ctx, &world, far);
         if s.fresh && s.blocks.contains_key(&s.square()) {
@@ -429,7 +558,23 @@ impl App {
 
         // The small map lies above the picture.
         let small = Rect::from_min_size(r.left_bottom() + vec2(10.0, -190.0), vec2(180.0, 180.0));
-        let on_map = resp.hover_pos().is_some_and(|p| small.contains(p));
+        let on_map = look.hud && resp.hover_pos().is_some_and(|p| small.contains(p));
+        let key = !typing && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::T));
+        if key || pad.hit(Button::RightThumb) || resp.clicked_by(PointerButton::Middle) {
+            let p = if key || resp.clicked_by(PointerButton::Middle) { aim.or(resp.hover_pos().filter(|_| !on_map)).unwrap_or(r.center()) } else { r.center() };
+            // With the mouse from one to the next. A controller always points at the one it is locked on to.
+            let new = if s.lock.is_some() && aim.is_some() { None } else { target(cache, &s, eye, ray(p), far * TILE, look.people) };
+            let same = |a: &Lock, b: &Lock| a.what == b.what && a.at == b.at;
+            if new.is_none() && s.lock.is_none() {
+                self.say("There is nothing to lock on to. Point at a person or a thing", false);
+            }
+            s.lock = new.filter(|n| s.lock.as_ref().is_none_or(|l| !same(l, n)));
+            s.under = None;
+            ctx.request_repaint();
+        }
+        if s.lock.is_some() && self.full.is_none() && !typing && ui.input(|i| i.key_pressed(Key::Escape)) {
+            s.lock = None;
+        }
         if s.blocks.values().any(|b| b.is_some()) {
             let air = s.air.unwrap_or_default();
             let (fast, best) = (self.settings.quality == super::detail::Quality::Fast, self.settings.quality == super::detail::Quality::Best);
@@ -483,12 +628,31 @@ impl App {
             paint.rect_filled(at, 4.0, Color32::from_black_alpha(170));
             paint.galley(at.min + vec2(7.0, 4.0), g, Color32::WHITE);
         };
-        if let Some(c) = aim {
+        if let Some(c) = aim.filter(|_| look.hud && look.cross && s.lock.is_none()) {
             cross(&paint, c);
+        }
+        if let Some(l) = s.lock.as_ref().filter(|_| look.hud) {
+            let v: [f32; 3] = std::array::from_fn(|i| l.at[i] - eye[i]);
+            let on = |a: [f32; 3]| (0..3).map(|i| v[i] * a[i]).sum::<f32>();
+            let deep = on(ahead);
+            if deep > 1.0 {
+                let k = r.height() / (2.0 * s.wide * deep);
+                let c = r.center() + vec2(on(right), -on(up)) * k;
+                let half = (l.radius * k * 0.75).clamp(16.0, r.height() * 0.4);
+                for (w, colour) in [(5.0, Color32::from_black_alpha(160)), (2.5, accent(ui))] {
+                    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                        let p = c + vec2(x, y) * half;
+                        let arm = (half * 0.4).min(26.0);
+                        paint.add(egui::Shape::line(vec![p - vec2(x * arm, 0.0), p, p - vec2(0.0, y * arm)], egui::Stroke::new(w, colour)));
+                    }
+                }
+            }
+            let by = if aim.is_some() { pad.name(Button::RightThumb) } else { "T" };
+            label(r.center_top() + vec2(0.0, 10.0), Align2::CENTER_TOP, format!("Locked on to {}, {:.0} tiles away. {by} lets go", l.name, (v[0].hypot(v[2]) / TILE)));
         }
         // What the mouse points at, looked up once it rests.
         let mut hint = None;
-        if let Some(p) = aim.or(resp.hover_pos().filter(|_| !on_map)).filter(|_| still && !resp.dragged()) {
+        if let Some(p) = aim.or(resp.hover_pos().filter(|_| !on_map)).filter(|_| still && look.hud && !resp.dragged()) {
             if s.under.as_ref().is_none_or(|u| u.0 != p) && ui.input(|i| i.pointer.time_since_last_movement()) > 0.12 {
                 let h = hit(s.list(), eye, ray(p), far * TILE, look.people, false);
                 s.under = h.map(|h| (p, h.what));
@@ -503,9 +667,9 @@ impl App {
             };
         }
         if let (Some(c), Some(h)) = (aim, &hint) {
-            label(c + vec2(0.0, 26.0), Align2::CENTER_TOP, format!("{h}: {} for more", pad.name(Button::South)));
+            label(c + vec2(0.0, 26.0), Align2::CENTER_TOP, format!("{h}: {} for more, {} locks on", pad.name(Button::South), pad.name(Button::RightThumb)));
         } else if let Some(h) = hint {
-            resp.clone().on_hover_text_at_pointer(format!("{h}\nRight-click for more"));
+            resp.clone().on_hover_text_at_pointer(format!("{h}\nRight-click for more, T to lock on"));
         }
         let press = aim.filter(|_| pad.hit(Button::South));
         if let Some(p) = press.or(resp.interact_pointer_pos().filter(|_| !on_map)) {
@@ -544,6 +708,10 @@ impl App {
             }
         }
 
+        if !look.hud {
+            m.street = Some(s);
+            return;
+        }
         // The small map, north above.
         let z = 2.5;
         let clip = paint.with_clip_rect(small);
@@ -585,11 +753,15 @@ impl App {
         }
         let text = if aim.is_some() {
             let b = |b| pad.name(b);
-            format!("{} {}, {} faster, {} opens, {} {}, {} map", pad.both(), if look.fly { "down and up" } else { "zoom" }, pad.shoulder(), b(Button::South), b(Button::West), if look.fly { "walk" } else { "fly" }, b(Button::North))
-        } else if look.fly {
-            "Drag to look, W A S D to fly, E and Q up and down, Shift is faster".into()
+            format!("{} {}, {} faster, {} opens, {} {}, {} full screen, {} hides this, {} map", pad.both(), if look.fly { "down and up" } else { "zoom" }, pad.shoulder(), b(Button::South), b(Button::West), if look.fly { "walk" } else { "fly" }, b(Button::Start), b(Button::Select), b(Button::North))
         } else {
-            "Drag to look, click the ground or use W A S D to walk, Shift is faster".into()
+            let how = match (s.lock.is_some(), look.fly) {
+                (true, true) => "Drag or A and D to go around it, W and S closer and farther, E and Q up and down",
+                (true, false) => "Drag or A and D to go around it, W and S closer and farther",
+                (false, true) => "Drag to look, W A S D to fly, E and Q up and down, Shift is faster, T locks on",
+                (false, false) => "Drag to look, click the ground or use W A S D to walk, Shift is faster, T locks on",
+            };
+            format!("{how}, H hides this{}", if self.full.is_some() { ", Esc leaves full screen" } else { "" })
         };
         label(r.right_bottom() - vec2(10.0, 10.0), Align2::RIGHT_BOTTOM, text);
         m.street = Some(s);

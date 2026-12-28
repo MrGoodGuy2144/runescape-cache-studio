@@ -27,6 +27,8 @@ pub struct Model {
     pub verts: Vec<Vertex>,
     pub parts: Vec<Part>,
     pub emitters: Vec<Emitter>,
+    /// Part of the world, not a character or an item: some materials look different on those.
+    pub scenery: bool,
 }
 
 fn half(v: u16) -> f32 {
@@ -390,8 +392,10 @@ pub fn hsl_to_rgb(c: u16) -> [f32; 3] {
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Material {
     pub texture: Option<u32>,
-    /// True when the texture is multiplied with the vertex colours.
-    pub tinted: bool,
+    /// How much the colours of the model count, 0 to 1. With 0 the texture has its own.
+    pub tint: f32,
+    /// The same on scenery and skies, where the game whitens the colours of some.
+    pub still: f32,
     /// 0 solid, 1 cut-out, 2 see-through.
     pub alpha: u8,
     pub cutoff: u8,
@@ -405,7 +409,12 @@ impl Material {
     pub fn parse(d: &[u8], id: u32) -> Result<Self> {
         let mut r = Reader::new(d);
         if r.u8()? == 0 {
-            return Self::parse_old(&mut r, id);
+            let mut m = Self::parse_old(&mut r, id)?;
+            // Before the mean colour at the end: how much the colours are whitened.
+            if let [.., white, _, _] = d {
+                m.still = 1.0 - *white as f32 / 255.0;
+            }
+            return Ok(m);
         }
         let f = r.u32()?;
         let on = |b: u32| f >> b & 1 != 0;
@@ -433,7 +442,8 @@ impl Material {
         r.take(3)?;
         let alpha = r.u8()?;
         let cutoff = if alpha == 1 { r.u8()? } else { 128 };
-        Ok(Self { texture, tinted: tint >= 0.5, alpha, cutoff })
+        let tint = tint.clamp(0.0, 1.0);
+        Ok(Self { texture, tint, still: tint, alpha, cutoff })
     }
     fn parse_old(r: &mut Reader, id: u32) -> Result<Self> {
         r.take(3)?;
@@ -478,7 +488,7 @@ impl Material {
         }
         let alpha = r.u8()?;
         let cutoff = if alpha == 1 { r.u8()? } else { 128 };
-        Ok(Self { texture, tinted: true, alpha, cutoff })
+        Ok(Self { texture, tint: 1.0, still: 1.0, alpha, cutoff })
     }
 }
 
@@ -490,11 +500,17 @@ mod tests {
         let of = |flags: u32, tint: &[u8]| {
             let d = [&[1u8][..], &flags.to_be_bytes(), &[1, 0, 0, 0, 7], tint, &[9, 1, 0, 0, 255, 255, 1]].concat();
             let m = Material::parse(&d, 5).unwrap();
-            (m.texture, m.tinted)
+            (m.texture, m.tint > 0.5)
         };
         assert_eq!(of(1 << 5, &[]), (Some(7), true));
         assert_eq!(of(1 << 5 | 1 << 14, &0f32.to_be_bytes()), (Some(7), false));
         assert_eq!(of(1 << 5 | 1 << 14, &1f32.to_be_bytes()), (Some(7), true));
+        // A wooden fence, dark wood, and plain wood of the older kind.
+        let old = |s: &str| Material::parse(&(0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<_>>(), 5).unwrap();
+        assert_eq!(old("000202000000030000449300004494090020000c3f4000000001000001000000000000000000000100ff0000").still, 0.0);
+        let dark = old("00010100000001000031b0090020000c0001000001000000000000000002000100640c32");
+        assert!((dark.still - 0.608).abs() < 0.001 && dark.tint == 1.0 && dark.texture == Some(0x31b0));
+        assert_eq!(old("0001010000000100003eba090020000c0001000001000000000000000002000100000069").still, 1.0);
     }
     #[test]
     fn numbers() {
