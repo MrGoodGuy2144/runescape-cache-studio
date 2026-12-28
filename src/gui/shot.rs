@@ -430,6 +430,253 @@ mod tests {
         settle(&mut app, &mut frame);
         assert!(app.dress.view.as_ref().unwrap().moment().is_some());
     }
+    /// From the map into the world: walks, looks, and opens what is there.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn street_view() {
+        use eframe::{egui_glow, glow::{self, HasContext}};
+        let size = [1280u32, 800];
+        let (gl, _keep) = crate::gpu::offscreen::context(size.map(|v| v as i32)).expect("a graphics card");
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let mut app = App::new(&ctx, s, false);
+        app.card = crate::gpu::Gpu::new(&gl).map(std::sync::Arc::new);
+        let mut painter = egui_glow::Painter::new(gl.clone(), "", None, false).unwrap();
+        let begin = Instant::now();
+        let mut slow = Duration::ZERO;
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Default::default(), vec2(1280.0, 800.0))), time: Some(begin.elapsed().as_secs_f64()), events, ..Default::default() };
+            let one = Instant::now();
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            let shapes = ctx.tessellate(out.shapes, out.pixels_per_point);
+            painter.clear(size, [0.0, 0.0, 0.0, 1.0]);
+            painter.paint_and_update_textures(size, out.pixels_per_point, &shapes, &mut out.textures_delta);
+            unsafe { gl.finish() };
+            slow = slow.max(one.elapsed());
+        };
+        type Frame<'a> = &'a mut dyn FnMut(&mut App, Vec<Event>);
+        let settle = |app: &mut App, frame: Frame| {
+            let (t, mut calm) = (Instant::now(), 0);
+            while calm < 8 {
+                frame(app, vec![]);
+                let card = app.map.street.as_ref().is_some_and(|s| s.card.unfinished());
+                calm = if app.busy() || app.loading.is_some() || card { 0 } else { calm + 1 };
+                assert!(t.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        };
+        let button = |x: f32, y: f32, button, pressed| Event::PointerButton { pos: pos2(x, y), button, pressed, modifiers: Modifiers::NONE };
+        let click = |app: &mut App, frame: Frame, x: f32, y: f32, b| {
+            frame(app, vec![Event::PointerMoved(pos2(x, y))]);
+            frame(app, vec![button(x, y, b, true)]);
+            frame(app, vec![button(x, y, b, false)]);
+        };
+        let shot = |name: &str| {
+            let mut shot = Img::new(1280, 800);
+            unsafe { gl.read_pixels(0, 0, 1280, 800, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut shot.px))) };
+            shot.px = shot.px.chunks_exact(1280 * 4).rev().flatten().copied().collect();
+            if let Some(to) = std::env::var_os("RSCT_SHOT") {
+                std::fs::write(std::path::Path::new(&to).with_file_name(name), shot.png().unwrap()).unwrap();
+            }
+        };
+        app.go(Page::Map, Some(crate::gui::map::pack(3222, 3218, 0)));
+        settle(&mut app, &mut frame);
+        // The next click on the map is where to stand.
+        app.map.drop = true;
+        frame(&mut app, vec![Event::PointerMoved(pos2(600.0, 400.0))]);
+        frame(&mut app, vec![]);
+        shot("street-drop.png");
+        click(&mut app, &mut frame, 600.0, 400.0, PointerButton::Primary);
+        assert!(app.map.street.is_some() && !app.map.drop);
+        let t = Instant::now();
+        settle(&mut app, &mut frame);
+        println!("the world stands after {:?}", t.elapsed());
+        app.map.street.as_mut().unwrap().yaw = 0.0;
+        app.map.look_for_test((3213, 3424, 0));
+        settle(&mut app, &mut frame);
+        shot("street-1.png");
+        // The menu for the draw distance.
+        click(&mut app, &mut frame, 830.0, 27.0, PointerButton::Primary);
+        (0..20).for_each(|_| frame(&mut app, vec![]));
+        shot("street-menu.png");
+        let before = app.settings.street.distance;
+        frame(&mut app, vec![Event::PointerMoved(pos2(850.0, 80.0))]);
+        frame(&mut app, vec![button(850.0, 80.0, PointerButton::Primary, true)]);
+        for i in 0..10 {
+            frame(&mut app, vec![Event::PointerMoved(pos2(850.0 + i as f32 * 3.0, 80.0))]);
+            assert_eq!(app.settings.street.distance, before, "nothing is loaded on the way");
+        }
+        frame(&mut app, vec![button(877.0, 80.0, PointerButton::Primary, false)]);
+        frame(&mut app, vec![]);
+        let now = app.settings.street.distance;
+        assert!(now > before && now < 200, "{before} {now}");
+        settle(&mut app, &mut frame);
+        shot("street-far.png");
+        app.settings.street.distance = before;
+        frame(&mut app, vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        settle(&mut app, &mut frame);
+        let s = app.map.street.as_ref().unwrap();
+        let (from, floor) = (s.feet, s.feet[1]);
+        assert_eq!((from[0] / 512.0, from[2] / 512.0), (3213.5, 3424.5));
+        // Forward for two seconds.
+        let key = |pressed| Event::Key { key: Key::W, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        frame(&mut app, vec![key(true)]);
+        let (t, mut n) = (Instant::now(), 0);
+        while t.elapsed() < Duration::from_secs(2) {
+            frame(&mut app, vec![]);
+            n += 1;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        frame(&mut app, vec![key(false)]);
+        settle(&mut app, &mut frame);
+        let s = app.map.street.as_ref().unwrap();
+        println!("{n} pictures in 2 seconds, from {from:?} to {:?}", s.feet);
+        assert!(s.feet[2] - from[2] > 512.0 * 5.0 && (s.feet[0] - from[0]).abs() < 1.0 && (s.feet[1] - floor).abs() < 1500.0);
+        assert!((app.map.mid[1] - s.feet[2] / 512.0).abs() < 0.01);
+        assert!(n > 40);
+        shot("street-2.png");
+        // Turned with the mouse, then a click on the ground.
+        frame(&mut app, vec![Event::PointerMoved(pos2(700.0, 300.0)), button(700.0, 300.0, PointerButton::Primary, true)]);
+        for i in 0..20 {
+            frame(&mut app, vec![Event::PointerMoved(pos2(700.0 - i as f32 * 12.0, 300.0 - i as f32 * 2.0))]);
+        }
+        frame(&mut app, vec![button(472.0, 262.0, PointerButton::Primary, false)]);
+        let s = app.map.street.as_ref().unwrap();
+        let (yaw, at) = (s.yaw, s.feet);
+        assert!(yaw > 0.2 && yaw < 1.5, "{yaw}");
+        click(&mut app, &mut frame, 560.0, 640.0, PointerButton::Primary);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) {
+            frame(&mut app, vec![]);
+        }
+        let s = app.map.street.as_ref().unwrap();
+        let d = [s.feet[0] - at[0], s.feet[2] - at[2]];
+        assert!(d[0].hypot(d[1]) > 300.0 && (d[0].atan2(d[1]) - yaw).abs() < 0.5, "{d:?} {yaw}");
+        settle(&mut app, &mut frame);
+        shot("street-3.png");
+        // The small map in the corner leads to other places, and saving waits for the picture.
+        click(&mut app, &mut frame, 330.0, 640.0, PointerButton::Primary);
+        settle(&mut app, &mut frame);
+        // Something there opens on its own page, and back leads here again.
+        for x in 0..12 {
+            click(&mut app, &mut frame, 450.0 + x as f32 * 40.0, 420.0, PointerButton::Secondary);
+            if app.page != Page::Map {
+                break;
+            }
+        }
+        assert!(matches!(app.page, Page::Data(_)), "{:?}", app.page);
+        settle(&mut app, &mut frame);
+        let at = app.map.street.as_ref().unwrap().feet;
+        frame(&mut app, vec![Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::ALT }]);
+        frame(&mut app, vec![Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }]);
+        settle(&mut app, &mut frame);
+        assert_eq!(app.page, Page::Map);
+        assert_eq!(app.map.street.as_ref().unwrap().feet, at);
+        // Below ground there is another sky.
+        app.map.look_for_test((3209, 9620, 0));
+        settle(&mut app, &mut frame);
+        shot("street-4.png");
+        let s = app.map.street.as_ref().unwrap();
+        assert!(s.blocks.keys().all(|b| b.1 > 140), "{:?}", s.blocks.keys());
+        // Inside of a rock: moved to where one can see something.
+        app.map.look_for_test((3090, 3560, 0));
+        settle(&mut app, &mut frame);
+        shot("street-5.png");
+        let f = app.map.street.as_ref().unwrap().feet;
+        println!("from 3090, 3560 to {}, {}", f[0] / 512.0, f[2] / 512.0);
+        assert!((f[0] / 512.0 - 3090.5).abs() <= 6.0 && (f[2] / 512.0 - 3560.5).abs() <= 6.0 && (f[0], f[2]) != (3090.5 * 512.0, 3560.5 * 512.0));
+        // All of it once more with a controller, beginning in the world.
+        use crate::gui::pad::Now;
+        use gilrs::Button;
+        let push = |app: &mut App, frame: Frame, b: Button| {
+            app.pad.feed(Now { pressed: vec![b], sony: true, ..Default::default() });
+            frame(app, vec![]);
+        };
+        let hold = |app: &mut App, frame: Frame, now: Now| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(1) {
+                app.pad.feed(Now { sony: true, ..now.clone() });
+                frame(app, vec![]);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.pad.feed(Now { sony: true, ..Default::default() });
+            frame(app, vec![]);
+        };
+        app.map.look_for_test((3213, 3424, 0));
+        settle(&mut app, &mut frame);
+        app.map.street.as_mut().unwrap().yaw = 0.0;
+        let from = app.map.street.as_ref().unwrap().feet;
+        hold(&mut app, &mut frame, Now { left: [0.0, 1.0], ..Default::default() });
+        let s = app.map.street.as_ref().unwrap();
+        let walked = (s.feet[2] - from[2]) / 512.0;
+        assert!(walked > 3.5 && walked < 6.5 && (s.feet[0] - from[0]).abs() < 1.0, "{walked}");
+        hold(&mut app, &mut frame, Now { right: [0.5, 0.0], ..Default::default() });
+        let yaw = app.map.street.as_ref().unwrap().yaw;
+        assert!(yaw > 0.7 && yaw < 1.8, "{yaw}");
+        settle(&mut app, &mut frame);
+        shot("pad-street.png");
+        // Flies up and lands again.
+        push(&mut app, &mut frame, Button::West);
+        let low = app.map.street.as_ref().unwrap().feet[1];
+        hold(&mut app, &mut frame, Now { triggers: [0.0, 1.0], ..Default::default() });
+        assert!(app.map.street.as_ref().unwrap().feet[1] > low + 1500.0);
+        push(&mut app, &mut frame, Button::West);
+        assert!(!app.settings.street.fly);
+        // To the map, over it, closer, and back into the world.
+        push(&mut app, &mut frame, Button::North);
+        assert!(app.map.street.is_none());
+        settle(&mut app, &mut frame);
+        let (mid, zoom) = (app.map.mid, app.map.zoom);
+        hold(&mut app, &mut frame, Now { left: [1.0, 0.0], ..Default::default() });
+        assert!(app.map.mid[0] > mid[0] + 20.0 && app.map.mid[1] == mid[1]);
+        hold(&mut app, &mut frame, Now { triggers: [0.0, 1.0], ..Default::default() });
+        assert!(app.map.zoom > zoom * 1.5);
+        push(&mut app, &mut frame, Button::DPadUp);
+        assert_eq!(app.map.level, 1);
+        push(&mut app, &mut frame, Button::DPadDown);
+        push(&mut app, &mut frame, Button::DPadDown);
+        assert_eq!(app.map.level, 0);
+        // An entrance with several ways: the second one of them.
+        let ring = { let map = app.map.map().unwrap(); let icon = |l: &&crate::map::Label| l.level == 0 && map.signs[&l.what].sprite.is_some(); map.labels.iter().filter(icon).find(|l| map.routes(l).len() > 12 && map.labels.iter().filter(icon).filter(|o| o.x.abs_diff(l.x) < 8 && o.y.abs_diff(l.y) < 8).count() == 1).map(|l| (l.x, l.y, map.routes(l))).unwrap() };
+        app.map.look_for_test((ring.0 as u32, ring.1 as u32, 0));
+        settle(&mut app, &mut frame);
+        std::thread::sleep(Duration::from_millis(600));
+        push(&mut app, &mut frame, Button::South);
+        assert!(app.map.menu.is_some());
+        frame(&mut app, vec![]);
+        push(&mut app, &mut frame, Button::East);
+        assert!(app.map.menu.is_none() && app.page == Page::Map);
+        push(&mut app, &mut frame, Button::South);
+        push(&mut app, &mut frame, Button::RightTrigger);
+        push(&mut app, &mut frame, Button::DPadDown);
+        assert_eq!(app.map.menu.as_ref().unwrap().at, Some(11));
+        (0..20).for_each(|_| frame(&mut app, vec![]));
+        shot("pad-menu.png");
+        push(&mut app, &mut frame, Button::South);
+        assert!(app.map.menu.is_none());
+        settle(&mut app, &mut frame);
+        let to = ring.2[11].to;
+        assert_eq!(app.map.mid, [to.0 as f32 + 0.5, to.1 as f32 + 0.5]);
+        // A tile, what stands there, and back.
+        app.map.look_for_test((3222, 3218, 0));
+        app.map.picked = None;
+        settle(&mut app, &mut frame);
+        std::thread::sleep(Duration::from_millis(600));
+        push(&mut app, &mut frame, Button::South);
+        assert!(app.map.picked.is_some());
+        shot("pad-map.png");
+        push(&mut app, &mut frame, Button::South);
+        assert_eq!(app.page, Page::Data(crate::cache::Kind::Object));
+        settle(&mut app, &mut frame);
+        push(&mut app, &mut frame, Button::East);
+        assert_eq!(app.page, Page::Map);
+        push(&mut app, &mut frame, Button::North);
+        assert!(app.map.street.is_some());
+        settle(&mut app, &mut frame);
+        println!("slowest frame {slow:?}");
+        assert!(app.map.street.as_ref().unwrap().card.works());
+    }
     #[test]
     fn saving_can_be_stopped() {
         let ctx = egui::Context::default();
@@ -1185,7 +1432,7 @@ mod tests {
             h.settle();
             assert!(h.look("The map of the wiki cannot be reached", vec![]).0.is_empty());
         }
-        let at = h.the("Game files");
+        let at = h.the("Game");
         h.press(at, PointerButton::Primary);
         assert!(!h.app.settings.wiki_map && h.look(crate::wikimap::CREDIT, vec![]).0.is_empty());
     }

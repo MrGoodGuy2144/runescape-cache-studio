@@ -43,6 +43,11 @@ impl Img {
         self
     }
     /// One halving step.
+    /// Some textures say "see-through" everywhere although their material is solid.
+    pub fn opaque(mut self) -> Self {
+        self.px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+        self
+    }
     pub fn half(&self) -> Self {
         self.clone().shrink_to(self.w.max(self.h) - 1)
     }

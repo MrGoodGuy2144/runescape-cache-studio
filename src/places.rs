@@ -68,6 +68,13 @@ impl Places {
         Ok(Self { people, areas: map::areas(&c.entries(idx::WORLD_MAP, 0)?), towns })
     }
 
+    /// All people and monsters with a known place.
+    pub fn people(&self, c: &Cache) -> Vec<(u32, Place)> {
+        let mut ids: Vec<u32> = self.people.keys().copied().chain(known(Kind::Npc)).collect();
+        ids.sort();
+        ids.dedup();
+        ids.into_iter().flat_map(|id| self.of(c, Kind::Npc, id).unwrap_or_default().at.into_iter().map(move |p| (id, p))).collect()
+    }
     /// Reads the whole world for an object, which takes about half a second; the others are quick.
     pub fn of(&self, c: &Cache, kind: Kind, id: u32) -> Result<Found> {
         let mut out = match kind {

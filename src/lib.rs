@@ -29,3 +29,4 @@ pub mod travel;
 pub mod whole;
 pub mod wiki;
 pub mod wikimap;
+pub mod world;

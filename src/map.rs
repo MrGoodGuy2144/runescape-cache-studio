@@ -17,13 +17,13 @@ const ALL: usize = SIDE * SIDE;
 pub const SIZES: [usize; 4] = [16, 64, 256, 512];
 
 #[derive(Clone, Copy, Default, Debug)]
-struct Tile {
+pub(crate) struct Tile {
     /// One more than the number, 0 for none.
-    under: u16,
-    over: u16,
-    shape: u8,
-    flags: u8,
-    height: Option<u16>,
+    pub under: u16,
+    pub over: u16,
+    pub shape: u8,
+    pub flags: u8,
+    pub height: Option<u16>,
 }
 /// Something standing on the map.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -43,11 +43,11 @@ pub struct Square {
 }
 
 /// 1 byte below 128, else 2.
-fn small(r: &mut Reader) -> Result<u32> {
+pub(crate) fn small(r: &mut Reader) -> Result<u32> {
     let a = r.u8()? as u32;
     Ok(if a & 0x80 != 0 { (a & 0x7f) << 8 | r.u8()? as u32 } else { a })
 }
-fn tiles(d: &[u8]) -> Result<Vec<Tile>> {
+pub(crate) fn tiles(d: &[u8]) -> Result<Vec<Tile>> {
     ensure!(d.starts_with(b"jagx\x01"), "unknown map format");
     let mut r = Reader::new(&d[5..]);
     let mut out = Vec::with_capacity(4 * ALL);
@@ -73,6 +73,17 @@ fn tiles(d: &[u8]) -> Result<Vec<Tile>> {
     Ok(out)
 }
 fn locs(d: &[u8]) -> Result<Vec<Loc>> {
+    Ok(placed(d)?.into_iter().map(|l| l.0).collect())
+}
+/// Turned, moved or stretched a little; that cannot be seen from above.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Nudge {
+    /// A quaternion: x, y, z and w.
+    pub turn: [f32; 4],
+    pub by: [f32; 3],
+    pub scale: [f32; 3],
+}
+pub(crate) fn placed(d: &[u8]) -> Result<Vec<(Loc, Option<Nudge>)>> {
     let mut r = Reader::new(d);
     let mut out = vec![];
     let mut id = u32::MAX;
@@ -97,12 +108,26 @@ fn locs(d: &[u8]) -> Result<Vec<Loc>> {
             }
             at += s - 1;
             let a = r.u8()?;
+            let mut nudge = None;
             if a & 0x80 != 0 {
-                // Turned, moved or stretched a little; that cannot be seen from above.
                 let f = r.u8()?;
-                r.take(if f & 1 != 0 { 8 } else { 0 } + 2 * (f >> 1).count_ones() as usize)?;
+                let mut n = Nudge { turn: [0.0, 0.0, 0.0, 1.0], by: [0.0; 3], scale: [1.0; 3] };
+                let mut next = |bit: u8, one: f32| -> Result<Option<f32>> { Ok(if f >> bit & 1 != 0 { Some(r.u16()? as i16 as f32 / one) } else { None }) };
+                if f & 1 != 0 {
+                    for v in &mut n.turn {
+                        *v = next(0, 32768.0)?.unwrap_or(0.0);
+                    }
+                }
+                for i in 0..3 {
+                    n.by[i] = next(1 + i as u8, 1.0)?.unwrap_or(0.0);
+                }
+                let all = next(4, 128.0)?.unwrap_or(1.0);
+                for i in 0..3 {
+                    n.scale[i] = all * next(5 + i as u8, 128.0)?.unwrap_or(1.0);
+                }
+                nudge = Some(n);
             }
-            out.push(Loc { id, level: (at >> 12 & 3) as u8, x: (at >> 6 & 63) as u8, y: (at & 63) as u8, shape: a >> 2 & 31, turn: a & 3 });
+            out.push((Loc { id, level: (at >> 12 & 3) as u8, x: (at >> 6 & 63) as u8, y: (at & 63) as u8, shape: a >> 2 & 31, turn: a & 3 }, nudge));
         }
     }
 }
@@ -237,7 +262,7 @@ const COVER: [u16; 13] = [
     0b0000_0011_0111_0111,
     0b0000_0000_0110_1111,
 ];
-fn covered(shape: u8, x: usize, y: usize) -> bool {
+pub(crate) fn covered(shape: u8, x: usize, y: usize) -> bool {
     let (cover, turn) = (COVER[((shape >> 2) as usize + 1).min(12)], shape & 3);
     let (x, y) = match turn {
         0 => (x, y),

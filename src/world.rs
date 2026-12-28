@@ -1,0 +1,1095 @@
+//! The world as it looks from the ground: squares of the map with their slopes, water, objects,
+//! light, fog and sky, ready to be drawn by the graphics card.
+use crate::backdrop::{SKIES, Sky, dome_of};
+use crate::cache::{Cache, Kind, num};
+use crate::core::{Reader, idx};
+use crate::map::{Loc, Nudge, SIDE, placed, small, tiles};
+use crate::model::Model;
+use crate::places::Places;
+use crate::raster::{MipMap, Surface};
+use crate::routes::Place;
+use crate::anim::{Animation, Rest};
+use crate::transmog::size_of;
+use anyhow::{Context, Result, anyhow, ensure};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Units along one side of a tile.
+pub const TILE: f32 = 512.0;
+/// Units for one step of the heights in the files.
+const STEP: f32 = 32.0;
+/// Steps between two floors where the files say nothing.
+const STOREY: f32 = 30.0;
+/// The ground of a square is stored with one more tile on each side.
+const WIDE: usize = SIDE + 2;
+/// Tiles along one side of the pieces that are left out together when they are out of sight.
+const PIECE: usize = 16;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Cell {
+    /// Units above the zero of the map, at the south-western corner.
+    pub high: f32,
+    /// One more than the number, 0 for none.
+    under: u16,
+    /// Already blended with its neighbours.
+    colour: u16,
+    over: u16,
+    shape: u8,
+    /// How far the ground lies below this height where there is water, which reaches up to it.
+    deep: f32,
+    water: Option<u16>,
+}
+/// Light and air of a square.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Air {
+    pub sun: [f32; 3],
+    /// Light that comes from everywhere.
+    pub around: [f32; 3],
+    /// The way the light goes.
+    pub way: [f32; 3],
+    pub fog: [f32; 3],
+    /// Grows with the thickness of the fog.
+    pub thick: f32,
+    /// Number of its sky.
+    pub sky: Option<u32>,
+}
+impl Default for Air {
+    fn default() -> Self {
+        Self { sun: [1.0; 3], around: [0.06, 0.14, 0.28], way: [-0.4, -0.8, -0.4], fog: [0.54, 0.61, 0.8], thick: 850.0, sky: None }
+    }
+}
+/// The ground of a square.
+pub struct Ground {
+    floors: [Option<Vec<Cell>>; 4],
+    flags: Vec<u8>,
+    pub air: Air,
+}
+fn cells(d: &[u8]) -> Result<[Option<Vec<Cell>>; 4]> {
+    ensure!(d.starts_with(b"jagx\x01"), "unknown map format");
+    let mut r = Reader::new(&d[5..]);
+    let mut out = [None, None, None, None];
+    while r.remaining() > 0 {
+        let level = r.u8()? as usize;
+        ensure!(level < 4 && out[level].is_none(), "unknown floor {level}");
+        let mut all = Vec::with_capacity(WIDE * WIDE);
+        for _ in 0..WIDE * WIDE {
+            let f = r.u8()?;
+            let mut c = Cell::default();
+            let mut high = r.u16()?;
+            if f & 1 != 0 {
+                let water = f & 16 != 0;
+                let deep = high;
+                if water {
+                    high = r.u16()?;
+                }
+                c.under = small(&mut r)? as u16;
+                if c.under > 0 {
+                    c.colour = r.u16()?;
+                }
+                c.over = small(&mut r)? as u16;
+                if water {
+                    (c.water, c.deep) = (Some(small(&mut r)? as u16), deep as f32 * STEP);
+                }
+                if c.over > 0 {
+                    c.shape = r.u8()?;
+                    if water {
+                        small(&mut r)?;
+                    }
+                }
+            }
+            // 1 stands for no height at all, and 0 for the usual one.
+            c.high = match high { 0 if level > 0 => STOREY, 1 => 0.0, h => h as f32 } * STEP;
+            all.push(c);
+        }
+        out[level] = Some(all);
+    }
+    // Upper floors count from the one below.
+    for l in 1..4 {
+        let (low, up) = out.split_at_mut(l);
+        if let (Some(low), Some(up)) = (low[l - 1].as_ref(), up[0].as_mut()) {
+            for (a, b) in low.iter().zip(up) {
+                b.high += a.high;
+            }
+        }
+    }
+    Ok(out)
+}
+/// Three floats a little farther on.
+fn around(d: &[u8]) -> [f32; 3] {
+    std::array::from_fn(|i| d.get(AROUND + i * 4..).and_then(|d| d.first_chunk::<4>()).map_or(0.1, |b| f32::from_be_bytes(*b)).clamp(0.0, 1.0))
+}
+const AROUND: usize = 87;
+fn air(d: &[u8], ground: &[u8]) -> Result<Air> {
+    let mut r = Reader::new(d);
+    let colour = |r: &mut Reader| -> Result<[f32; 3]> {
+        let c = r.u32()?;
+        Ok([16, 8, 0].map(|s| (c >> s & 255) as f32 / 255.0))
+    };
+    let sun = colour(&mut r)?;
+    let way = [r.u16()?, r.u16()?, r.u16()?].map(|v| v as i16 as f32);
+    r.take(6 + 12)?;
+    let fog = colour(&mut r)?;
+    let thick = r.u16()? as f32;
+    let around = around(d);
+    // The sky is named behind the tiles.
+    let mut g = Reader::new(ground);
+    let sky = (|| {
+        g.take(8).ok()?;
+        (g.u8().ok()? == 0x80).then(|| g.u16().ok())?
+    })();
+    let l = way.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-3);
+    Ok(Air { sun, around, way: way.map(|v| v / l), fog, thick, sky: sky.map(u32::from) })
+}
+
+/// Corner of the ground and of things that stand still.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Corner {
+    pub pos: [f32; 3],
+    /// The last one is 127 for the ground and 64 for grass, which has its colour.
+    pub normal: [i8; 4],
+    pub uv: [f32; 2],
+    pub colour: [u8; 4],
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum How {
+    /// Covers what is behind it.
+    Solid,
+    /// A second kind of ground that fades into the first.
+    Fading,
+    /// Drawn last, from far to near.
+    Glass,
+    Water,
+}
+#[derive(Clone, Debug)]
+pub struct Patch {
+    pub how: How,
+    pub material: i32,
+    pub first: u32,
+    pub count: u32,
+}
+/// Triangles that are drawn together.
+#[derive(Default)]
+pub struct Mesh {
+    pub corners: Vec<Corner>,
+    pub index: Vec<u32>,
+    pub patches: Vec<Patch>,
+    /// Only small things, which cannot be seen from far away.
+    pub small: bool,
+    pub low: [f32; 3],
+    pub high: [f32; 3],
+}
+/// Triangles by the way they are drawn.
+#[derive(Default)]
+struct Heap {
+    corners: Vec<Corner>,
+    by: BTreeMap<(How, i32), Vec<u32>>,
+}
+impl Heap {
+    fn done(self) -> Mesh {
+        let mut m = Mesh { corners: self.corners, low: [f32::MAX; 3], high: [f32::MIN; 3], ..Default::default() };
+        for ((how, material), list) in self.by {
+            m.patches.push(Patch { how, material, first: m.index.len() as u32, count: list.len() as u32 });
+            m.index.extend(list);
+        }
+        for c in &m.corners {
+            for i in 0..3 {
+                m.low[i] = m.low[i].min(c.pos[i]);
+                m.high[i] = m.high[i].max(c.pos[i]);
+            }
+        }
+        m
+    }
+}
+/// A bright green that stands for no colour: the texture alone, or nothing at all without one.
+const UNSET: u16 = 20287;
+
+/// Colours as the game itself shows them: even the greys are a little warm or cold.
+fn tone(c: u16) -> [f32; 3] {
+    let (h, s, l) = ((c >> 10) as f32 / 64.0 + 1.0 / 128.0, (c >> 7 & 7) as f32 / 8.0 + 1.0 / 16.0, (c & 127) as f32 / 127.0);
+    let a = s * l.min(1.0 - l);
+    [0.0, 8.0, 4.0].map(|n| {
+        let k = (n + h * 12.0) % 12.0;
+        l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+    })
+}
+fn byte(n: [f32; 3]) -> [i8; 4] {
+    let l = n.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+    [(n[0] / l * 127.0) as i8, (n[1] / l * 127.0) as i8, (n[2] / l * 127.0) as i8, 0]
+}
+
+/// Three rows of a matrix with the place in the last column.
+pub type Mat = [[f32; 4]; 3];
+pub fn times(a: &Mat, b: &Mat) -> Mat {
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum::<f32>() + if j == 3 { a[i][3] } else { 0.0 }))
+}
+pub fn point(m: &Mat, p: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3])
+}
+fn shift(p: [f32; 3]) -> Mat {
+    [[1.0, 0.0, 0.0, p[0]], [0.0, 1.0, 0.0, p[1]], [0.0, 0.0, 1.0, p[2]]]
+}
+fn scaling(s: [f32; 3]) -> Mat {
+    [[s[0], 0.0, 0.0, 0.0], [0.0, s[1], 0.0, 0.0], [0.0, 0.0, s[2], 0.0]]
+}
+/// Eighths of a full turn, from north to east.
+fn eighths(n: u8) -> Mat {
+    let (s, c) = (n as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+    [[c, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0]]
+}
+fn turned([x, y, z, w]: [f32; 4]) -> Mat {
+    let l = (x * x + y * y + z * z + w * w).sqrt();
+    if l < 1e-3 {
+        return shift([0.0; 3]);
+    }
+    let [x, y, z, w] = [x / l, y / l, z / l, w / l];
+    [[1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), 0.0], [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), 0.0], [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), 0.0]]
+}
+
+/// A model that stands in many places.
+pub struct Form {
+    pub mesh: Mesh,
+    pub centre: [f32; 3],
+    pub radius: f32,
+}
+/// One of these places.
+pub struct Spot {
+    pub form: Arc<Form>,
+    pub mat: Mat,
+    /// Middle and size there.
+    pub centre: [f32; 3],
+    pub radius: f32,
+    /// Number of the object or person.
+    pub id: u32,
+}
+/// A square of the map, ready to be drawn.
+pub struct Block {
+    pub at: (u8, u8),
+    pub meshes: Vec<Mesh>,
+    pub spots: Vec<Spot>,
+    /// Things that became a part of the ground.
+    pub named: Vec<Named>,
+    /// People and monsters.
+    pub people: Vec<Spot>,
+    pub air: Air,
+}
+/// An object of a square: which, and the middle and size of what is seen of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Named {
+    pub id: u32,
+    pub centre: [f32; 3],
+    pub radius: f32,
+}
+
+/// What the settings of an object say about how it is drawn.
+struct Thing {
+    size: [u8; 2],
+    groups: Vec<(u8, Vec<u32>)>,
+    recolour: Vec<(u16, u16)>,
+    retexture: Vec<(u16, u16)>,
+    mirrored: bool,
+    scale: [f32; 3],
+    by: [f32; 3],
+    /// Distance from the wall for things that hang there.
+    wall: f32,
+    follow: Follow,
+    animation: Option<u32>,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Follow {
+    No,
+    /// All of it goes up and down with the ground.
+    All,
+    /// Less and less up to this part of its height.
+    Up(f32),
+    /// It leans with the slope as a whole.
+    Lean,
+}
+/// A kind of ground: how it is drawn.
+#[derive(Clone, Copy)]
+struct Look {
+    material: i32,
+    colour: Option<[f32; 3]>,
+    size: f32,
+}
+const HOLE: [f32; 3] = [1.0, 0.0, 1.0];
+const SEA: [f32; 3] = [0.25, 0.4, 0.45];
+/// Water lies a little lower than the shore.
+const SINK: f32 = 24.0;
+
+pub struct World {
+    pub c: Arc<Cache>,
+    under: HashMap<u32, Look>,
+    over: HashMap<u32, Look>,
+    grounds: Mutex<HashMap<(u8, u8), Option<Arc<Ground>>>>,
+    things: Mutex<HashMap<u32, Option<Arc<Thing>>>>,
+    forms: Mutex<HashMap<(u32, u8), Option<Arc<Form>>>>,
+    surfaces: Mutex<HashMap<i32, Option<Arc<Surface>>>>,
+    bodies: Mutex<HashMap<u32, Option<Arc<Form>>>>,
+    /// Who is where, for each square.
+    folk: HashMap<(u8, u8), Vec<(u32, Place)>>,
+    /// Longest side of a texture.
+    fine: usize,
+}
+
+/// Places in a tile, in quarters, as the shapes of the ground use them.
+const POINTS: [[f32; 2]; 17] = [
+    [0.0, 0.0],
+    [0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [1.0, 0.5], [1.0, 1.0], [0.5, 1.0], [0.0, 1.0], [0.0, 0.5],
+    [0.5, 0.25], [0.75, 0.5], [0.5, 0.75], [0.25, 0.5], [0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75],
+];
+const SHAPES: [&[u8]; 13] = [&[1, 3, 5, 7], &[1, 3, 5, 7], &[1, 3, 5, 7], &[1, 3, 5, 7, 6], &[1, 3, 5, 7, 6], &[1, 3, 5, 7, 6], &[1, 3, 5, 7, 6], &[1, 3, 5, 7, 2, 6], &[1, 3, 5, 7, 2, 8], &[1, 3, 5, 7, 2, 8], &[1, 3, 5, 7, 11, 12], &[1, 3, 5, 7, 11, 12], &[1, 3, 5, 7, 13, 14]];
+/// Triangles: whether it is the upper ground, and three of the places above.
+const FACES: [&[[u8; 4]]; 13] = [
+    &[[0, 1, 2, 3], [0, 0, 1, 3]],
+    &[[1, 1, 2, 3], [1, 0, 1, 3]],
+    &[[0, 1, 2, 3], [1, 0, 1, 3]],
+    &[[0, 0, 1, 2], [0, 0, 2, 4], [1, 0, 4, 3]],
+    &[[0, 0, 1, 4], [0, 0, 4, 3], [1, 1, 2, 4]],
+    &[[0, 0, 4, 3], [1, 0, 1, 2], [1, 0, 2, 4]],
+    &[[0, 1, 2, 4], [1, 0, 1, 4], [1, 0, 4, 3]],
+    &[[0, 4, 1, 2], [0, 4, 2, 5], [1, 0, 4, 5], [1, 0, 5, 3]],
+    &[[0, 4, 1, 2], [0, 4, 2, 3], [0, 4, 3, 5], [1, 0, 4, 5]],
+    &[[0, 0, 4, 5], [1, 4, 1, 2], [1, 4, 2, 3], [1, 4, 3, 5]],
+    &[[0, 0, 1, 5], [0, 1, 4, 5], [0, 1, 2, 4], [1, 0, 5, 3], [1, 5, 4, 3], [1, 4, 2, 3]],
+    &[[1, 0, 1, 5], [1, 1, 4, 5], [1, 1, 2, 4], [0, 0, 5, 3], [0, 5, 4, 3], [0, 4, 2, 3]],
+    &[[1, 0, 5, 4], [1, 0, 1, 5], [0, 0, 4, 3], [0, 4, 5, 3], [0, 5, 2, 3], [0, 1, 2, 5]],
+];
+/// The triangles of a tile with this shape: whether it is the upper ground, and its corners.
+fn faces(shape: u8) -> impl Iterator<Item = (bool, [[f32; 2]; 3])> {
+    let (kind, turn) = (((shape >> 2) as usize + 1).min(12), shape & 3);
+    FACES[kind].iter().map(move |f| {
+        let at = |i: u8| {
+            let p = SHAPES[kind][i as usize];
+            let p = match p {
+                1..=8 => (p - 1).wrapping_sub(turn * 2) % 8 + 1,
+                9..=12 => (p - 9).wrapping_sub(turn) % 4 + 9,
+                _ => (p - 13).wrapping_sub(turn) % 4 + 13,
+            };
+            POINTS[p as usize]
+        };
+        (f[0] == 1, [at(f[1]), at(f[2]), at(f[3])])
+    })
+}
+
+fn look(d: &[u8], over: bool) -> Result<Look> {
+    let mut r = Reader::new(d);
+    let mut l = Look { material: -1, colour: None, size: TILE };
+    let colour = |r: &mut Reader| -> Result<[f32; 3]> { Ok([r.u8()?, r.u8()?, r.u8()?].map(|v| v as f32 / 255.0)) };
+    loop {
+        match (r.u8()?, over) {
+            (0, _) => break,
+            (1, _) => l.colour = Some(colour(&mut r)?),
+            (2, false) | (3, true) => l.material = r.u16()? as i16 as i32,
+            (3, false) | (9, true) => l.size = (r.u16()? as f32 * 4.0).max(16.0),
+            (20 | 22, true) => drop(r.u16()?),
+            (7 | 13, true) => drop(r.take(3)?),
+            (2 | 11 | 14 | 16 | 21, true) => drop(r.u8()?),
+            (4 | 5, false) | (5 | 8 | 10 | 12, true) => {}
+            (o, _) => return Err(anyhow!("unknown field {o}")),
+        }
+    }
+    Ok(l)
+}
+
+impl World {
+    pub fn new(c: Arc<Cache>, fine: usize) -> Result<Self> {
+        let places = Places::new(&c)?;
+        let mut folk: HashMap<(u8, u8), Vec<(u32, Place)>> = HashMap::new();
+        for (id, at) in places.people(&c) {
+            folk.entry(((at.0 / 64) as u8, (at.1 / 64) as u8)).or_default().push((id, at));
+        }
+        let list = |archive: u32, over: bool| -> Result<HashMap<u32, Look>> { Ok(c.entries(idx::CONFIG, archive)?.iter().filter_map(|(id, d)| Some((*id, look(d, over).ok()?))).collect()) };
+        let (under, over) = (list(1, false)?, list(4, true)?);
+        Ok(Self { c, under, over, grounds: Default::default(), things: Default::default(), forms: Default::default(), surfaces: Default::default(), bodies: Default::default(), folk, fine })
+    }
+
+    pub fn ground(&self, at: (u8, u8)) -> Option<Arc<Ground>> {
+        if let Some(g) = lock(&self.grounds).get(&at) {
+            return g.clone();
+        }
+        let g = self.read(at).ok().map(Arc::new);
+        let mut all = lock(&self.grounds);
+        // Neighbours are read as well, for things that reach there.
+        if all.len() > 200 {
+            all.clear();
+        }
+        all.insert(at, g.clone());
+        g
+    }
+    fn read(&self, (x, y): (u8, u8)) -> Result<Ground> {
+        let all = self.c.entries_once(idx::MAPS, x as u32 | (y as u32) << 7)?;
+        let part = |n: u32| all.iter().find(|e| e.0 == n).map(|e| &e.1[..]);
+        let old = part(3).context("no ground")?;
+        let flags = tiles(old)?;
+        let floors = cells(part(5).context("no ground")?)?;
+        let air = part(6).and_then(|d| air(d, &old[end(old).unwrap_or(old.len())..]).ok()).unwrap_or_default();
+        Ok(Ground { floors, flags: flags.iter().map(|t| t.flags).collect(), air })
+    }
+    fn cell(&self, level: usize, x: i32, y: i32) -> Option<Cell> {
+        if x < 0 || y < 0 || x >= 128 * 64 || y >= 256 * 64 {
+            return None;
+        }
+        let g = self.ground(((x / 64) as u8, (y / 64) as u8))?;
+        g.floors[level].as_ref().map(|f| f[(x % 64 + 1) as usize * WIDE + (y % 64 + 1) as usize])
+    }
+    /// Height of a corner between tiles. Floors that are not stored are as high as usual.
+    fn corner(&self, level: usize, x: i32, y: i32) -> f32 {
+        for l in (0..=level).rev() {
+            if let Some(c) = self.cell(l, x, y) {
+                return c.high + (level - l) as f32 * STOREY * STEP;
+            }
+        }
+        level as f32 * STOREY * STEP
+    }
+    /// Height of the ground at any place, in units.
+    pub fn height(&self, level: usize, x: f32, z: f32) -> f32 {
+        let (tx, tz) = ((x / TILE).floor(), (z / TILE).floor());
+        let (fx, fz) = (x / TILE - tx, z / TILE - tz);
+        let (tx, tz) = (tx as i32, tz as i32);
+        let [a, b, c, d] = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| self.corner(level, tx + i, tz + j));
+        // Two triangles, as they are drawn.
+        if fx + fz < 1.0 { a + (b - a) * fx + (c - a) * fz } else { d + (c - d) * (1.0 - fx) + (b - d) * (1.0 - fz) }
+    }
+    /// Where someone stands on this floor of the map: bridges are stored one floor higher.
+    pub fn stand(&self, level: u8, x: f32, z: f32) -> f32 {
+        let (tx, ty) = ((x / TILE) as u32, (z / TILE) as u32);
+        let bridge = self.ground(((tx / 64) as u8, (ty / 64) as u8)).is_some_and(|g| g.flags.get(SIDE * SIDE + (tx % 64) as usize * SIDE + (ty % 64) as usize).is_some_and(|f| f & 2 != 0));
+        let level = (level as usize + bridge as usize).min(3);
+        self.height(level, x, z)
+    }
+
+    pub fn surface(&self, id: i32) -> Option<Arc<Surface>> {
+        if id < 0 {
+            return None;
+        }
+        if let Some(s) = lock(&self.surfaces).get(&id) {
+            return s.clone();
+        }
+        let s = self.c.material(id as u32).ok().map(|material| {
+            let texture = material.texture.and_then(|t| self.c.texture(t, self.fine).ok()).map(|i| MipMap::new(if material.alpha == 0 { i.opaque() } else { i }));
+            Arc::new(Surface { material, texture })
+        });
+        lock(&self.surfaces).entry(id).or_insert(s).clone()
+    }
+    /// The sky with this number.
+    pub fn sky(&self, id: u32, size: usize) -> Option<Arc<Sky>> {
+        let model = self.c.entries(idx::CONFIG, SKIES).ok()?.iter().find(|e| e.0 == id).and_then(|e| dome_of(&e.1))?;
+        Sky::dome(&self.c, model, size).ok().map(Arc::new)
+    }
+    /// See-through as a whole.
+    fn how(&self, material: i32, alpha: u8) -> How {
+        match self.surface(material).map_or(0, |s| s.material.alpha) {
+            2 => How::Glass,
+            0 if (1..250).contains(&alpha) => How::Glass,
+            _ => How::Solid,
+        }
+    }
+
+    fn thing(&self, id: u32) -> Option<Arc<Thing>> {
+        if let Some(t) = lock(&self.things).get(&id) {
+            return t.clone();
+        }
+        let t = self.load(id, 0).map(Arc::new);
+        lock(&self.things).insert(id, t.clone());
+        t
+    }
+    fn load(&self, id: u32, depth: u8) -> Option<Thing> {
+        let m = self.c.config(Kind::Object, id).ok()?;
+        let get = |k: &str| num(&m, k);
+        let near = |k: &str| m.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as f32;
+        let groups: Vec<(u8, Vec<u32>)> = m.get("models").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|g| Some((g["shape"].as_u64()? as u8, g["models"].as_array()?.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()))).collect();
+        if groups.is_empty() && depth < 3 {
+            // Things that change look as they do for someone new to the game.
+            for k in ["variants", "variants_2", "variants_old", "variants_2_old"] {
+                if let Some(v) = m.get(k) {
+                    let first = v["objects"].as_array().and_then(|l| l.first()).and_then(|x| x.as_u64())?;
+                    return if first == id as u64 { None } else { self.load(first as u32, depth + 1) };
+                }
+            }
+        }
+        if groups.is_empty() {
+            return None;
+        }
+        let pairs = |k: &str| -> Vec<(u16, u16)> { m.get(k).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|p| Some((p["from"].as_u64()? as u16, p["to"].as_u64()? as u16))).collect() };
+        let scale = |k: &str| get(k).map_or(1.0, |v| v as f32 / 128.0);
+        Some(Thing {
+            size: [get("width").unwrap_or(1).clamp(1, 64) as u8, get("length").unwrap_or(1).clamp(1, 64) as u8],
+            groups,
+            recolour: pairs("recolour"),
+            retexture: pairs("retexture"),
+            mirrored: m.contains_key("mirrored"),
+            scale: [scale("scale_x"), scale("scale_y"), scale("scale_z")],
+            // Down is positive in the game.
+            by: [near("offset_x") * 4.0, near("offset_y") * -4.0, near("offset_z") * 4.0],
+            wall: get("wall_offset").map_or(64.0, |v| v as f32 * 4.0),
+            follow: if m.contains_key("follows_ground") { Follow::All } else if m.contains_key("tilt") { Follow::Lean } else { get("unknown_81").map_or(Follow::No, |v| Follow::Up(v as f32 / 256.0)) },
+            animation: self.c.own_animations(Kind::Object, id).first().map(|a| a.1),
+        })
+    }
+    fn form(&self, id: u32, t: &Thing, group: u8) -> Option<Arc<Form>> {
+        let key = (id, group);
+        if let Some(f) = lock(&self.forms).get(&key) {
+            return f.clone();
+        }
+        let f = self.shape(t, group).map(Arc::new);
+        lock(&self.forms).entry(key).or_insert(f).clone()
+    }
+    fn shape(&self, t: &Thing, group: u8) -> Option<Form> {
+        let mut whole = Model::default();
+        for m in &t.groups.iter().find(|g| g.0 == group)?.1 {
+            whole.merge(self.c.model(*m).ok()?);
+        }
+        // As at the beginning of its movement: some are built in another pose.
+        if let Some(a) = t.animation.and_then(|a| self.c.animation(a).ok()).filter(|a| a.fits(&whole)) {
+            pose(&mut whole, &a);
+        }
+        whole.recolour(&t.recolour, &t.retexture);
+        self.mesh(&whole)
+    }
+    pub fn mesh(&self, m: &Model) -> Option<Form> {
+        let mut heap = Heap { corners: m.verts.iter().map(|v| {
+            let c = if v.hsl == UNSET { [255; 3] } else { tone(v.hsl).map(|v| (v * 255.0) as u8) };
+            let n = if v.normal == [0.0; 3] { [0.0, 1.0, 0.0] } else { v.normal };
+            Corner { pos: v.pos, normal: byte(n), uv: v.uv, colour: [c[0], c[1], c[2], v.alpha] }
+        }).collect(), ..Default::default() };
+        for p in &m.parts {
+            for t in p.index.as_chunks::<3>().0 {
+                let a = m.verts[t[0] as usize].alpha;
+                if p.material < 0 && m.verts[t[0] as usize].hsl == UNSET {
+                    continue;
+                }
+                // Not seen at all: only there for sources of particles and the like.
+                if a > 0 {
+                    heap.by.entry((self.how(p.material, a), p.material)).or_default().extend(t);
+                }
+            }
+        }
+        if heap.by.is_empty() {
+            return None;
+        }
+        let (lo, hi) = m.bounds();
+        let centre = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
+        let radius = (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f32>().sqrt() / 2.0;
+        Some(Form { mesh: heap.done(), centre, radius })
+    }
+
+    /// Everything of a square. Takes a moment, longer the first time.
+    pub fn block(&self, at: (u8, u8)) -> Result<Block> {
+        let g = self.ground(at).ok_or_else(|| anyhow!("there is nothing here"))?;
+        let n = SIDE / PIECE;
+        let base = [at.0 as f32 * 64.0 * TILE, at.1 as f32 * 64.0 * TILE];
+        let mut heaps: Vec<Heap> = (0..n * n).into_par_iter().map(|i| self.land(&g, base, i / n * PIECE, i % n * PIECE)).collect();
+        let all = self.c.entries_once(idx::MAPS, at.0 as u32 | (at.1 as u32) << 7)?;
+        let list = all.iter().find(|e| e.0 == 0).map(|e| placed(&e.1)).transpose()?.unwrap_or_default();
+        // One of the largest parts of the work, and every kind only once.
+        let kinds: std::collections::BTreeSet<u32> = list.iter().map(|l| l.0.id).collect();
+        kinds.into_par_iter().for_each(|id| drop(self.thing(id)));
+        let made: Vec<_> = list.par_iter().flat_map_iter(|(l, nudge)| self.put(at, l, nudge.as_ref()).into_iter().map(|p| (*l, p))).collect();
+        // Small plants on their own, one after the other for each piece.
+        heaps.extend((0..n * n).map(|_| Heap::default()));
+        let mut spots = vec![];
+        let mut named = vec![];
+        for (l, (spot, follow)) in made {
+            if follow == Follow::No {
+                spots.push(spot);
+            } else {
+                let k = (l.x as usize / PIECE) * n + l.y as usize / PIECE + if spot.radius < 800.0 { n * n } else { 0 };
+                self.bake(&mut heaps[k], &spot, follow, l.level as usize);
+                named.push(Named { id: l.id, centre: spot.centre, radius: spot.radius });
+            }
+        }
+        let people = self.folk.get(&at).into_par_iter().flatten().filter_map(|(id, p)| self.person(*id, *p)).collect();
+        Ok(Block { at, meshes: heaps.into_iter().enumerate().map(|(i, h)| Mesh { small: i >= n * n, ..h.done() }).filter(|m| !m.index.is_empty()).collect(), spots, named, people, air: g.air })
+    }
+    /// Where the models of an object stand.
+    fn put(&self, at: (u8, u8), l: &Loc, nudge: Option<&Nudge>) -> Vec<(Spot, Follow)> {
+        let Some(t) = self.thing(l.id) else { return vec![] };
+        let (tx, ty) = (at.0 as i32 * 64 + l.x as i32, at.1 as i32 * 64 + l.y as i32);
+        // Walls as well: some pieces are three tiles long.
+        let [w, h] = if l.turn & 1 != 0 { [t.size[1], t.size[0]] } else { t.size };
+        let mid = [(tx as f32 + w as f32 / 2.0) * TILE, (ty as f32 + h as f32 / 2.0) * TILE];
+        let high = {
+            let (x0, x1) = (tx + (w as i32 >> 1), tx + (w as i32 + 1 >> 1));
+            let (y0, y1) = (ty + (h as i32 >> 1), ty + (h as i32 + 1 >> 1));
+            [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].iter().map(|(x, y)| self.corner(l.level as usize, *x, *y)).sum::<f32>() / 4.0
+        };
+        // The model of which shape, how it is turned in eighths, and whether as in a mirror.
+        let r = l.turn;
+        let list: Vec<(u8, u8, bool, [f32; 2])> = match l.shape {
+            2 => vec![(2, r * 2, true, [0.0; 2]), (2, (r + 1 & 3) * 2, false, [0.0; 2])],
+            10 => vec![(10, r * 2, false, [0.0; 2])],
+            11 => vec![(10, r * 2 + 1, false, [0.0; 2])],
+            4 => vec![(4, r * 2, false, [0.0; 2])],
+            5 => {
+                let way = [[1.0, 0.0], [0.0, -1.0], [-1.0, 0.0], [0.0, 1.0]][r as usize];
+                vec![(4, r * 2, false, way.map(|v| v * self.wall(at, l)))]
+            }
+            6..=8 => {
+                let away = |r: u8| [[1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]][r as usize & 3].map(|v| v * (self.wall(at, l) / 2.0));
+                let one = (4, r * 2 + 1, false, away(r));
+                let two = (4, ((r + 2) & 3) * 2 + 1, false, [0.0; 2]);
+                match l.shape { 6 => vec![one], 7 => vec![two], _ => vec![one, two] }
+            }
+            s => vec![(s, r * 2, false, [0.0; 2])],
+        };
+        list.into_iter().filter_map(|(group, turn, other, off)| {
+            let form = self.form(l.id, &t, group)?;
+            let mut m = if t.mirrored != other { scaling([1.0, 1.0, -1.0]) } else { shift([0.0; 3]) };
+            if group == 4 && turn & 1 != 0 {
+                m = times(&shift([180.0, 0.0, -180.0]), &times(&eighths(1), &m));
+                m = times(&eighths(turn - 1), &m);
+            } else {
+                m = times(&eighths(turn), &m);
+            }
+            m = times(&shift(t.by), &times(&scaling(t.scale), &m));
+            // Down is positive there as well.
+            if let Some(n) = nudge {
+                m = times(&shift([n.by[0], -n.by[1], n.by[2]]), &times(&turned([-n.turn[0], n.turn[1], -n.turn[2], n.turn[3]]), &times(&scaling(n.scale), &m)));
+            }
+            m = times(&shift([mid[0] + off[0], high, mid[1] + off[1]]), &m);
+            let grow = (0..3).map(|j| (0..3).map(|i| m[i][j] * m[i][j]).sum::<f32>()).fold(0.0, f32::max).sqrt();
+            Some((Spot { centre: point(&m, form.centre), radius: form.radius * grow, form, mat: m, id: l.id }, t.follow))
+        }).collect()
+    }
+    /// Someone as they stand around.
+    fn person(&self, id: u32, (x, y, level): Place) -> Option<Spot> {
+        let known = lock(&self.bodies).get(&id).cloned();
+        let form = known.unwrap_or_else(|| {
+            let f = self.body(id).map(Arc::new);
+            lock(&self.bodies).entry(id).or_insert(f).clone()
+        })?;
+        let m = self.c.config(Kind::Npc, id).ok()?;
+        let n = num(&m, "size").unwrap_or(1).clamp(1, 16) as f32;
+        let (px, pz) = ((x as f32 + n / 2.0) * TILE, (y as f32 + n / 2.0) * TILE);
+        // Not all of them face the same way.
+        let turn = (id.wrapping_mul(7) ^ x.wrapping_mul(13) ^ y.wrapping_mul(31)) % 8;
+        let mat = times(&shift([px, self.stand(level, px, pz), pz]), &eighths(turn as u8));
+        Some(Spot { centre: point(&mat, form.centre), radius: form.radius, form, mat, id })
+    }
+    fn body(&self, id: u32) -> Option<Form> {
+        let mut model = self.c.config_model(Kind::Npc, id).ok()?;
+        let own = self.c.own_animations(Kind::Npc, id);
+        let idle = own.iter().find(|a| a.0 == "Stand").or(own.first()).and_then(|a| self.c.animation(a.1).ok()).filter(|a| a.fits(&model));
+        if let Some(a) = idle {
+            pose(&mut model, &a);
+        }
+        let [wide, high] = size_of(&self.c.config(Kind::Npc, id).ok()?);
+        for v in &mut model.verts {
+            v.pos = [v.pos[0] * wide, v.pos[1] * high, v.pos[2] * wide];
+        }
+        self.mesh(&model)
+    }
+    /// The nearest tile with ground on this floor.
+    pub fn near(&self, (x, y, level): Place) -> Option<Place> {
+        let ground = |x: i32, y: i32, l: u8| self.cell(l as usize, x, y).is_some_and(|c| c.under > 0 || c.over > 0);
+        for l in (0..=level).rev() {
+            for r in 0..48i32 {
+                for i in -r..=r {
+                    for j in if i.abs() == r { (-r..=r).step_by(1) } else { (-r..=r).step_by((2 * r).max(1) as usize) } {
+                        let (a, b) = (x as i32 + i, y as i32 + j);
+                        if ground(a, b, l) {
+                            return Some((a as u32, b as u32, l));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    /// The highest floor that is not above these feet.
+    pub fn floor_of(&self, [x, y, z]: [f32; 3]) -> u8 {
+        let (tx, tz) = ((x / TILE).floor() as i32, (z / TILE).floor() as i32);
+        let has = |l: u8| self.cell(l as usize, tx, tz).is_some_and(|c| c.under > 0 || c.over > 0);
+        (1..4).rev().find(|l| has(*l) && self.stand(*l, x, z) <= y + 150.0).unwrap_or(0)
+    }
+    /// Forgets the forms nobody shows any more.
+    pub fn tidy(&self) {
+        let kept = |f: &Option<Arc<Form>>| f.as_ref().is_none_or(|f| Arc::strong_count(f) > 1);
+        lock(&self.forms).retain(|_, f| kept(f));
+        lock(&self.bodies).retain(|_, f| kept(f));
+        lock(&self.surfaces).retain(|_, s| s.as_ref().is_none_or(|s| Arc::strong_count(s) > 1));
+    }
+    /// How far things on the wall of a tile stand out: as thick as that wall is.
+    fn wall(&self, _: (u8, u8), l: &Loc) -> f32 {
+        self.thing(l.id).map_or(64.0, |t| t.wall)
+    }
+    /// Lays a thing on the slope it stands on.
+    fn bake(&self, heap: &mut Heap, s: &Spot, follow: Follow, level: usize) {
+        let first = heap.corners.len() as u32;
+        let (mid, m) = ([s.mat[0][3], s.mat[2][3]], &s.mat);
+        let base = self.height(level, mid[0], mid[1]);
+        let top = s.form.mesh.high[1] * m[1][1].abs().max(0.01);
+        // How steep it is from one side of the thing to the other.
+        let half = (s.radius * 0.6).min(TILE * 1.5);
+        let at = |x: f32, z: f32| self.height(level, mid[0] + x, mid[1] + z);
+        let lean = [(at(half, 0.0) - at(-half, 0.0)) / (2.0 * half), (at(0.0, half) - at(0.0, -half)) / (2.0 * half)];
+        let mut last = ([i32::MIN; 2], 0.0);
+        for c in &s.form.mesh.corners {
+            let mut p = point(m, c.pos);
+            // Many corners share a place.
+            let key = [p[0] as i32, p[2] as i32];
+            if last.0 != key {
+                last = (key, self.height(level, p[0], p[2]) - base);
+            }
+            p[1] += match follow {
+                Follow::Up(part) => last.1 * (1.0 - (p[1] - m[1][3]) / (top * part).max(1.0)).clamp(0.0, 1.0),
+                Follow::Lean => lean[0] * (p[0] - mid[0]) + lean[1] * (p[2] - mid[1]),
+                _ => last.1,
+            };
+            let n = [c.normal[0] as f32, c.normal[1] as f32, c.normal[2] as f32];
+            let n = std::array::from_fn(|i| (0..3).map(|k| m[i][k] * n[k]).sum::<f32>());
+            heap.corners.push(Corner { pos: p, normal: byte(n), ..*c });
+        }
+        for p in s.form.mesh.patches.iter().filter(|p| self.is_grass(p.material)) {
+            for i in &s.form.mesh.index[p.first as usize..][..p.count as usize] {
+                let c = &mut heap.corners[(i + first) as usize];
+                if let Some(col) = self.soil(level, c.pos[0], c.pos[2]).filter(|_| c.normal[3] == 0) {
+                    // Lit like the ground, or it would stand out again.
+                    let n = c.normal.map(|v| v as f32 / 127.0);
+                    c.normal = byte([n[0] * 0.35, n[1].abs() * 0.35 + 0.65, n[2] * 0.35]);
+                    c.normal[3] = 64;
+                    c.colour = [col[0], col[1], col[2], c.colour[3]];
+                }
+            }
+        }
+        for p in &s.form.mesh.patches {
+            let list = &s.form.mesh.index[p.first as usize..][..p.count as usize];
+            heap.by.entry((p.how, p.material)).or_default().extend(list.iter().map(|i| i + first));
+        }
+    }
+    /// The ground of a piece of a square, on all floors.
+    fn land(&self, g: &Ground, base: [f32; 2], x0: usize, y0: usize) -> Heap {
+        let mut heap = Heap::default();
+        for f in g.floors.iter().flatten() {
+            let at = |x: usize, y: usize| &f[(x + 1) * WIDE + y + 1];
+            let normal = |x: usize, y: usize| {
+                let h = |x: usize, y: usize| { let c = &f[x.min(WIDE - 1) * WIDE + y.min(WIDE - 1)]; c.high - c.deep };
+                byte([h(x, y + 1) - h(x + 2, y + 1), 2.0 * TILE, h(x + 1, y) - h(x + 1, y + 2)])
+            };
+            for x in x0..x0 + PIECE {
+                for y in y0..y0 + PIECE {
+                    let c = at(x, y);
+                    let near = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| at(x + i, y + j));
+                    let light = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| normal(x + i, y + j));
+                    let place = |p: [f32; 2]| {
+                        let h = near.map(|c| c.high - c.deep);
+                        let high = if p[0] + p[1] < 1.0 { h[0] + (h[1] - h[0]) * p[0] + (h[2] - h[0]) * p[1] } else { h[3] + (h[2] - h[3]) * (1.0 - p[0]) + (h[1] - h[3]) * (1.0 - p[1]) };
+                        [base[0] + (x as f32 + p[0]) * TILE, high, base[1] + (y as f32 + p[1]) * TILE]
+                    };
+                    let share = |p: [f32; 2]| [(1.0 - p[0]) * (1.0 - p[1]), p[0] * (1.0 - p[1]), (1.0 - p[0]) * p[1], p[0] * p[1]];
+                    let slope = |p: [f32; 2]| {
+                        let s = share(p);
+                        std::array::from_fn(|k| if k == 3 { 127 } else { (0..4).map(|i| light[i][k] as f32 * s[i]).sum::<f32>() as i8 })
+                    };
+                    let over = if c.over > 0 { self.over.get(&(c.over as u32 - 1)).filter(|o| o.colour != Some(HOLE) || o.material >= 0) } else { None };
+                    let hole = c.over > 0 && over.is_none();
+                    // The kinds of ground that meet here. The first covers all, the others fade in.
+                    let mut kinds: Vec<u16> = vec![];
+                    if c.under > 0 {
+                        kinds.push(c.under);
+                        for k in near.iter().map(|n| n.under).filter(|k| *k > 0) {
+                            let same = |a: u16, b: u16| self.under.get(&(a as u32 - 1)).map(|l| (l.material, l.size as i32)) == self.under.get(&(b as u32 - 1)).map(|l| (l.material, l.size as i32));
+                            if !kinds.iter().any(|o| same(*o, k)) {
+                                kinds.push(k);
+                            }
+                        }
+                    }
+                    let tint: Vec<[f32; 3]> = near.iter().map(|n| tone(if n.under > 0 { n.colour } else { c.colour })).collect();
+                    // Straight tiles without anything on them need two triangles only.
+                    for (upper, t) in faces(if c.over > 0 { c.shape } else { 0 }) {
+                        // On a shore that is where the ground itself goes on below the water.
+                        let upper = upper && c.over > 0 && !(hole && c.water.is_some());
+                        if upper {
+                            if hole {
+                                continue;
+                            }
+                            let Some(o) = over else { continue };
+                            let col = o.colour.filter(|c| *c != HOLE).unwrap_or([1.0; 3]).map(|v| (v * 255.0) as u8);
+                            let first = heap.corners.len() as u32;
+                            heap.corners.extend(t.map(|p| {
+                                let q = place(p);
+                                Corner { pos: q, normal: slope(p), uv: [q[0] / o.size, q[2] / o.size].map(|v| v.rem_euclid(4096.0)), colour: [col[0], col[1], col[2], 255] }
+                            }));
+                            let how = if self.is_water(o.material) { How::Water } else { How::Solid };
+                            heap.by.entry((how, o.material)).or_default().extend([first, first + 1, first + 2]);
+                            continue;
+                        }
+                        for (n, k) in kinds.iter().enumerate() {
+                            let Some(l) = self.under.get(&(*k as u32 - 1)) else { continue };
+                            let first = heap.corners.len() as u32;
+                            heap.corners.extend(t.map(|p| {
+                                let (q, s) = (place(p), share(p));
+                                let col: [f32; 3] = std::array::from_fn(|c| (0..4).map(|i| tint[i][c] * s[i]).sum());
+                                let same = |b: u16| b > 0 && self.under.get(&(b as u32 - 1)).is_some_and(|x| x.material == l.material && x.size == l.size);
+                                let much = if n == 0 { 1.0 } else { (0..4).map(|i| if same(near[i].under) { s[i] } else { 0.0 }).sum() };
+                                Corner { pos: q, normal: slope(p), uv: [q[0] / l.size, q[2] / l.size].map(|v| v.rem_euclid(4096.0)), colour: [(col[0] * 255.0) as u8, (col[1] * 255.0) as u8, (col[2] * 255.0) as u8, (much * 255.0) as u8] }
+                            }));
+                            heap.by.entry((if n == 0 { How::Solid } else { How::Fading }, l.material)).or_default().extend([first, first + 1, first + 2]);
+                        }
+                    }
+                    if let Some(kind) = c.water.filter(|_| near.iter().any(|n| n.deep > 0.0)) {
+                        let o = self.over.get(&(kind as u32).saturating_sub(1)).copied().unwrap_or(Look { material: -1, colour: None, size: TILE });
+                        let col = o.colour.filter(|c| *c != HOLE).unwrap_or(SEA).map(|v| (v * 255.0) as u8);
+                        let first = heap.corners.len() as u32;
+                        heap.corners.extend([(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| {
+                            let n = near[i + 2 * j];
+                            let q = [base[0] + (x + i) as f32 * TILE, n.high - SINK, base[1] + (y + j) as f32 * TILE];
+                            // Shallow water is clear.
+                            Corner { pos: q, normal: [0, 127, 0, 0], uv: [q[0] / o.size, q[2] / o.size].map(|v| v.rem_euclid(4096.0)), colour: [col[0], col[1], col[2], (n.deep / 6.0).clamp(0.0, 255.0) as u8] }
+                        }));
+                        heap.by.entry((How::Water, o.material)).or_default().extend([0, 1, 2, 1, 3, 2].map(|i| first + i));
+                    }
+                }
+            }
+        }
+        heap
+    }
+    /// Colour of the ground without paths.
+    fn soil(&self, level: usize, x: f32, z: f32) -> Option<[u8; 3]> {
+        let (tx, tz) = ((x / TILE).floor(), (z / TILE).floor());
+        let (fx, fz) = (x / TILE - tx, z / TILE - tz);
+        let (mut sum, mut all) = ([0.0f32; 3], 0.0);
+        for (i, j, k) in [(0, 0, (1.0 - fx) * (1.0 - fz)), (1, 0, fx * (1.0 - fz)), (0, 1, (1.0 - fx) * fz), (1, 1, fx * fz)] {
+            if let Some(c) = self.cell(level, tx as i32 + i, tz as i32 + j).filter(|c| c.under > 0) {
+                let col = tone(c.colour);
+                (0..3).for_each(|n| sum[n] += col[n] * k);
+                all += k;
+            }
+        }
+        (all > 0.01).then(|| sum.map(|v| (v / all * 255.0) as u8))
+    }
+    fn is_grass(&self, material: i32) -> bool {
+        material >= 0 && self.surface(material).is_some_and(|s| !s.material.tinted && s.material.alpha == 1) && self.c.internal("material", material as u32).is_some_and(|n| n.to_uppercase().contains("GRASS"))
+    }
+    fn is_water(&self, material: i32) -> bool {
+        material >= 0 && self.c.internal("material", material as u32).is_some_and(|n| n.to_uppercase().contains("WATER"))
+    }
+}
+fn pose(m: &mut Model, a: &Animation) {
+    let all = a.pose(m, &Rest::new(m), 0.0);
+    for (v, p) in m.verts.iter_mut().zip(all) {
+        (v.pos, v.normal) = p;
+    }
+}
+/// What a line from the eye meets first.
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub far: f32,
+    /// Square to the surface.
+    pub normal: [f32; 3],
+    pub what: What,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum What {
+    Ground,
+    Object(u32),
+    Person(u32),
+}
+/// `firm`: only what one can stand on.
+pub fn hit<'a>(blocks: impl Iterator<Item = &'a Arc<Block>>, eye: [f32; 3], way: [f32; 3], most: f32, people: bool, firm: bool) -> Option<Hit> {
+    let mut best: Option<Hit> = None;
+    let far = |b: &Option<Hit>| b.map_or(most, |h| h.far);
+    for b in blocks {
+        for m in &b.meshes {
+            // Between the walls of its box.
+            let (mut a, mut z) = (0.0f32, far(&best));
+            for i in 0..3 {
+                let d = if way[i].abs() < 1e-7 { 1e-7 } else { way[i] };
+                let (p, q) = ((m.low[i] - eye[i]) / d, (m.high[i] - eye[i]) / d);
+                (a, z) = (a.max(p.min(q)), z.min(p.max(q)));
+            }
+            if a > z {
+                continue;
+            }
+            if let Some((t, n, ground)) = meet(m, eye, way, far(&best), firm) {
+                let p: [f32; 3] = std::array::from_fn(|i| eye[i] + way[i] * t);
+                let off = |n: &Named| (0..3).map(|i| (n.centre[i] - p[i]).powi(2)).sum::<f32>().sqrt() / n.radius.max(1.0);
+                let what = b.named.iter().filter(|_| !ground).min_by(|a, b| off(a).total_cmp(&off(b))).map_or(What::Ground, |n| What::Object(n.id));
+                best = Some(Hit { far: t, normal: n, what });
+            }
+        }
+        let all = b.spots.iter().map(|s| (s, false)).chain(b.people.iter().filter(|_| people && !firm).map(|s| (s, true)));
+        for (s, person) in all {
+            // Nobody climbs on flowers and mugs.
+            if firm && s.radius < 900.0 {
+                continue;
+            }
+            let v: [f32; 3] = std::array::from_fn(|i| s.centre[i] - eye[i]);
+            let t = (0..3).map(|i| v[i] * way[i]).sum::<f32>();
+            if (0..3).map(|i| v[i] * v[i]).sum::<f32>() - t * t > s.radius * s.radius || t + s.radius < 0.0 || t - s.radius > far(&best) {
+                continue;
+            }
+            let Some(back) = undo(&s.mat) else { continue };
+            let to = |d: [f32; 3]| std::array::from_fn(|i| (0..3).map(|k| back[i][k] * d[k]).sum::<f32>());
+            if let Some((t, n, _)) = meet(&s.form.mesh, point(&back, eye), to(way), far(&best), false) {
+                let n: [f32; 3] = std::array::from_fn(|i| (0..3).map(|k| back[k][i] * n[k]).sum::<f32>());
+                let l = n.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
+                best = Some(Hit { far: t, normal: n.map(|v| v / l), what: if person { What::Person(s.id) } else { What::Object(s.id) } });
+            }
+        }
+    }
+    best
+}
+fn undo(m: &Mat) -> Option<Mat> {
+    let c = |a: usize, b: usize, i: usize, j: usize| m[a][i] * m[b][j] - m[a][j] * m[b][i];
+    let det = m[0][0] * c(1, 2, 1, 2) - m[0][1] * c(1, 2, 0, 2) + m[0][2] * c(1, 2, 0, 1);
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let r = [[c(1, 2, 1, 2), -c(0, 2, 1, 2), c(0, 1, 1, 2)], [-c(1, 2, 0, 2), c(0, 2, 0, 2), -c(0, 1, 0, 2)], [c(1, 2, 0, 1), -c(0, 2, 0, 1), c(0, 1, 0, 1)]].map(|r| r.map(|v| v / det));
+    Some(std::array::from_fn(|i| [r[i][0], r[i][1], r[i][2], -(0..3).map(|k| r[i][k] * m[k][3]).sum::<f32>()]))
+}
+/// Distance, direction of the surface, and whether it is ground.
+fn meet(m: &Mesh, eye: [f32; 3], way: [f32; 3], most: f32, ground: bool) -> Option<(f32, [f32; 3], bool)> {
+    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut best = None;
+    let mut near = most;
+    for p in m.patches.iter().filter(|p| p.how != How::Fading) {
+        for t in m.index[p.first as usize..][..p.count as usize].as_chunks::<3>().0 {
+            let [a, b, c] = t.map(|i| m.corners[i as usize]);
+            let soil = a.normal[3] == 127 || p.how == How::Water;
+            if ground && !soil {
+                continue;
+            }
+            let (u, v) = (std::array::from_fn(|i| b.pos[i] - a.pos[i]), std::array::from_fn(|i| c.pos[i] - a.pos[i]));
+            let h = cross(way, v);
+            let d = dot(u, h);
+            if d.abs() < 1e-9 {
+                continue;
+            }
+            let s: [f32; 3] = std::array::from_fn(|i| eye[i] - a.pos[i]);
+            let x = dot(s, h) / d;
+            let q = cross(s, u);
+            let y = dot(way, q) / d;
+            let far = dot(v, q) / d;
+            if x >= 0.0 && y >= 0.0 && x + y <= 1.0 && far > 0.0 && far < near {
+                near = far;
+                let n = cross(u, v);
+                let l = dot(n, n).sqrt().max(1e-9) * if dot(n, way) > 0.0 { -1.0 } else { 1.0 };
+                best = Some((far, n.map(|v| v / l), soil));
+            }
+        }
+    }
+    best
+}
+/// Where the tiles end in the older form of the ground.
+fn end(d: &[u8]) -> Option<usize> {
+    let mut p = 5;
+    let step = |p: &mut usize| -> Option<()> {
+        *p += if *d.get(*p)? & 0x80 != 0 { 2 } else { 1 };
+        Some(())
+    };
+    for _ in 0..4 * SIDE * SIDE {
+        let f = *d.get(p)?;
+        p += 1;
+        if f & 1 != 0 {
+            p += 1;
+            step(&mut p)?;
+        }
+        p += (f >> 1 & 1) as usize;
+        if f & 4 != 0 {
+            step(&mut p)?;
+        }
+        p += (f >> 2 & 2) as usize;
+    }
+    (p <= d.len()).then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shapes_fill_the_tile() {
+        for shape in 0..48u8 {
+            let area = |t: &[[f32; 2]; 3]| ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1])).abs() / 2.0;
+            let all: Vec<_> = faces(shape).collect();
+            assert!((all.iter().map(|f| area(&f.1)).sum::<f32>() - 1.0).abs() < 1e-4, "{shape}");
+            // The same parts as on the map from above, which are sixteenths.
+            let inside = |t: &[[f32; 2]; 3], p: [f32; 2]| {
+                let s = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+                let d = [s(t[0], t[1]), s(t[1], t[2]), s(t[2], t[0])];
+                d.iter().all(|v| *v >= 0.0) || d.iter().all(|v| *v <= 0.0)
+            };
+            let mut wrong = 0;
+            for x in 0..4 {
+                for y in 0..4 {
+                    let p = [(x as f32 + 0.52) / 4.0, 1.0 - (y as f32 + 0.49) / 4.0];
+                    let up = all.iter().any(|f| f.0 && inside(&f.1, p));
+                    wrong += (up != crate::map::covered(shape, x, y)) as u32;
+                }
+            }
+            assert!(wrong <= 4, "{shape}: {wrong}");
+        }
+    }
+    #[test]
+    fn colours_of_the_game() {
+        assert_eq!(tone(127), [1.0; 3]);
+        assert_eq!(tone(0), [0.0; 3]);
+        let grey = tone(5170);
+        assert!(grey[0] > grey[2] && grey[0] - grey[2] < 0.06, "{grey:?}");
+        let green = tone(21 << 10 | 7 << 7 | 63);
+        assert!(green[1] > 0.9 && green[0] < 0.1 && green[2] < 0.1, "{green:?}");
+    }
+    #[test]
+    fn turns_to_the_east() {
+        let p = point(&eighths(2), [0.0, 0.0, 1.0]);
+        assert!((p[0] - 1.0).abs() < 1e-6 && p[2].abs() < 1e-6);
+        let m = times(&shift([5.0, 0.0, 0.0]), &scaling([2.0; 3]));
+        assert_eq!(point(&m, [1.0, 1.0, 1.0]), [7.0, 2.0, 2.0]);
+    }
+    #[test]
+    fn finds_what_is_there() {
+        let corner = |x: f32, z: f32| Corner { pos: [x, 0.0, z], normal: [0, 127, 0, 0], ..Default::default() };
+        let mut heap = Heap { corners: vec![corner(-10.0, -10.0), corner(10.0, -10.0), corner(0.0, 10.0)], ..Default::default() };
+        heap.by.insert((How::Solid, -1), vec![0, 1, 2]);
+        let form = Arc::new(Form { mesh: heap.done(), centre: [0.0; 3], radius: 15.0 });
+        let mat = times(&shift([100.0, 50.0, 0.0]), &times(&eighths(2), &scaling([2.0, 1.0, 2.0])));
+        let spot = Spot { form, mat, centre: [100.0, 50.0, 0.0], radius: 30.0, id: 7 };
+        let b = Arc::new(Block { at: (0, 0), meshes: vec![], spots: vec![spot], named: vec![], people: vec![], air: Air::default() });
+        let h = hit([&b].into_iter(), [100.0, 90.0, 0.0], [0.0, -1.0, 0.0], 1e6, true, false).unwrap();
+        assert!((h.far - 40.0).abs() < 1e-3 && h.normal[1] > 0.99 && h.what == What::Object(7), "{h:?}");
+        // The tip looks to the east now.
+        assert!(hit([&b].into_iter(), [117.0, 90.0, 0.0], [0.0, -1.0, 0.0], 1e6, true, false).is_some());
+        assert!(hit([&b].into_iter(), [83.0, 90.0, 17.0], [0.0, -1.0, 0.0], 1e6, true, false).is_some());
+        assert!(hit([&b].into_iter(), [117.0, 90.0, 17.0], [0.0, -1.0, 0.0], 1e6, true, false).is_none());
+        assert!(hit([&b].into_iter(), [100.0, 90.0, 0.0], [0.0, -1.0, 0.0], 30.0, true, false).is_none());
+        // Too small to stand on.
+        assert!(hit([&b].into_iter(), [100.0, 90.0, 0.0], [0.0, -1.0, 0.0], 1e6, true, true).is_none());
+    }
+    /// RSCT_CACHE=folder cargo test -- --ignored
+    /// Pieces of a wall that are longer than a tile stand in the middle of their tiles. RSCT_CACHE=folder
+    #[test]
+    #[ignore]
+    fn long_walls_leave_no_gaps() {
+        let c = Cache::new(crate::source::open_dir(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").as_ref()).unwrap(), None);
+        let w = World::new(Arc::new(c), 64).unwrap();
+        let b = w.block((50, 53)).unwrap();
+        // The staff shop of Varrock: three tiles from 3432 to 3434, on the edge between 3204 and 3205.
+        let there = |x: f32, y: f32| b.spots.iter().any(|s| s.id == 135311 && (s.centre[0] / TILE - x).abs() < 0.3 && (s.centre[2] / TILE - y).abs() < 0.1);
+        assert!(there(3205.0, 3433.5) && there(3201.0, 3433.5));
+    }
+    #[test]
+    #[ignore]
+    fn all_squares() {
+        let c = Arc::new(Cache::new(crate::source::open_dir(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").as_ref()).unwrap(), None));
+        let list: Vec<u32> = c.table(idx::MAPS).unwrap().files.iter().filter(|f| f.1.entries.contains(&3)).map(|f| *f.0).collect();
+        let w = World::new(c, 64).unwrap();
+        let bad: Vec<String> = list.par_iter().filter_map(|k| w.read(((k & 127) as u8, (k >> 7) as u8)).err().map(|e| format!("{},{}: {e:#}", k & 127, k >> 7))).collect();
+        println!("{} of {} squares cannot be read: {:?}", bad.len(), list.len(), &bad[..bad.len().min(12)]);
+        for (at, name) in [((50, 50), "Lumbridge"), ((50, 53), "Varrock"), ((46, 52), "Falador")] {
+            let t = std::time::Instant::now();
+            let b = w.block(at).unwrap();
+            let first = t.elapsed();
+            let forms: std::collections::HashMap<_, _> = b.spots.iter().map(|s| (Arc::as_ptr(&s.form), s.form.mesh.index.len() / 3)).collect();
+            println!("{name}: {first:?}, ground and slopes {} triangles, {} things of {} kinds, {} triangles once, {} in all, {} materials, {:?}", b.meshes.iter().map(|m| m.index.len() / 3).sum::<usize>(), b.spots.len(), forms.len(), forms.values().sum::<usize>(), b.spots.iter().map(|s| s.form.mesh.index.len() / 3).sum::<usize>(), lock(&w.surfaces).len(), b.air);
+        }
+        assert!(bad.is_empty());
+    }
+}

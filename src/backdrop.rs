@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub(crate) const TILE: f32 = 512.0;
 const UNDERLAYS: u32 = 1;
 const OVERLAYS: u32 = 4;
-const SKIES: u32 = 29;
+pub(crate) const SKIES: u32 = 29;
 
 /// A kind of ground, as the map uses it.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,27 +71,32 @@ pub fn grounds(c: &Cache) -> Result<Vec<Ground>> {
     Ok(out)
 }
 
+/// The model of the dome in the settings of a sky.
+pub(crate) fn dome_of(d: &[u8]) -> Option<u32> {
+    let mut r = Reader::new(d);
+    let mut model = None;
+    while let Ok(op) = r.u8() {
+        let ok = match op {
+            1 | 2 | 6 => r.u16().is_ok(),
+            3 | 4 => r.u8().is_ok(),
+            5 => {
+                let a = r.u16().unwrap_or(0) as u32;
+                model = Some(if a & 0x8000 != 0 { (a & 0x7fff) << 16 | r.u16().unwrap_or(0) as u32 } else { a });
+                true
+            }
+            _ => false,
+        };
+        if !ok {
+            break;
+        }
+    }
+    model
+}
 /// The skies that have a dome, once each.
 pub fn skies(c: &Cache) -> Result<Vec<SkyBox>> {
     let mut out: Vec<SkyBox> = vec![];
     for (id, d) in c.entries(idx::CONFIG, SKIES)?.iter() {
-        let mut r = Reader::new(d);
-        let mut model = None;
-        while let Ok(op) = r.u8() {
-            let ok = match op {
-                1 | 2 | 6 => r.u16().is_ok(),
-                3 | 4 => r.u8().is_ok(),
-                5 => {
-                    let a = r.u16().unwrap_or(0) as u32;
-                    model = Some(if a & 0x8000 != 0 { (a & 0x7fff) << 16 | r.u16().unwrap_or(0) as u32 } else { a });
-                    true
-                }
-                _ => false,
-            };
-            if !ok {
-                break;
-            }
-        }
+        let model = dome_of(d);
         if let Some(model) = model.filter(|m| !out.iter().any(|s| s.model == *m)) {
             let name = c.internal("model", model).unwrap_or_else(|| format!("Sky {id}"));
             out.push(SkyBox { name: nice(&name.replace('_', " ").to_lowercase()), model });
@@ -113,7 +118,7 @@ impl Floor {
         let tint = m.tinted.then(|| g.colour.map(|c| c as f32 / 255.0));
         // Tint, light from above and the same lift as for models, worked out once.
         let table: [Vec<f32>; 3] = std::array::from_fn(|i| (0..256).map(|v| (v as f32 / 255.0 * tint.map_or(1.0, |t| t[i]) * 1.1).min(1.0).powf(0.8) * 255.0).collect());
-        let map = MipMap::new(c.texture(t, 512)?);
+        let map = MipMap::new(c.texture(t, 512)?.opaque());
         let tiles = map.0.into_iter().map(|i| Tile { w: i.w, h: i.h, px: i.px.as_chunks::<4>().0.iter().map(|p| std::array::from_fn(|c| table[c][p[c] as usize])).collect() });
         Ok(Floor::Texture(tiles.collect(), g.size.clamp(64.0, 8192.0)))
     }

@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub mod street;
+
 /// One picture, ready for the card. Can be made on any thread.
 pub struct Frame {
     scene: Arc<Scene>,
@@ -161,6 +163,53 @@ struct Target {
     one: glow::Framebuffer,
     texture: Tex,
 }
+impl Target {
+    /// Somewhere to draw, of this size.
+    unsafe fn fit(slot: &mut Option<Self>, gl: &Context, size: [i32; 2], samples: i32) -> Result<()> {
+        if slot.as_ref().is_some_and(|t| t.size == size && t.samples == samples) {
+            return Ok(());
+        }
+        unsafe {
+            if let Some(t) = slot.take() {
+                gl.delete_framebuffer(t.many);
+                gl.delete_framebuffer(t.one);
+                t.buffers.into_iter().for_each(|b| gl.delete_renderbuffer(b));
+                gl.delete_texture(t.texture);
+            }
+            let many = gl.create_framebuffer().map_err(|e| anyhow!(e))?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(many));
+            let mut buffers = vec![];
+            for (format, at) in [(glow::RGBA16F, glow::COLOR_ATTACHMENT0), (glow::DEPTH_COMPONENT24, glow::DEPTH_ATTACHMENT)] {
+                let b = gl.create_renderbuffer().map_err(|e| anyhow!(e))?;
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(b));
+                if samples > 1 {
+                    gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, samples, format, size[0], size[1]);
+                } else {
+                    gl.renderbuffer_storage(glow::RENDERBUFFER, format, size[0], size[1]);
+                }
+                gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, at, glow::RENDERBUFFER, Some(b));
+                buffers.push(b);
+            }
+            let good = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+            let one = gl.create_framebuffer().map_err(|e| anyhow!(e))?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(one));
+            let texture = gl.create_texture().map_err(|e| anyhow!(e))?;
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA16F as i32, size[0], size[1], 0, glow::RGBA, glow::HALF_FLOAT, PixelUnpackData::Slice(None));
+            for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+            }
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+            let good = good && gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+            *slot = Some(Target { size, samples, many, buffers: [buffers[0], buffers[1]], one, texture });
+            if !good {
+                bail!("no picture of {} x {} with {samples} samples", size[0], size[1]);
+            }
+        }
+        Ok(())
+    }
+}
 struct Program {
     id: glow::Program,
     places: HashMap<&'static str, Option<glow::UniformLocation>>,
@@ -232,6 +281,20 @@ unsafe fn upload<'a>(gl: &Context, levels: impl Iterator<Item = (usize, usize, s
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+        Ok(t)
+    }
+}
+
+/// The six sides of a sky.
+unsafe fn cube(gl: &Context, faces: &[crate::image2d::Img; 6]) -> Result<Tex> {
+    unsafe {
+        let t = gl.create_texture().map_err(|e| anyhow!(e))?;
+        gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(t));
+        let all: Vec<u8> = faces.iter().flat_map(|i| i.px.iter().copied()).collect();
+        gl.tex_image_3d(glow::TEXTURE_2D_ARRAY, 0, glow::RGBA8 as i32, faces[0].w as i32, faces[0].h as i32, 6, 0, glow::RGBA, glow::UNSIGNED_BYTE, PixelUnpackData::Slice(Some(&all)));
+        for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, k, v as i32);
+        }
         Ok(t)
     }
 }
@@ -318,52 +381,6 @@ impl State {
         }
         Ok(())
     }
-    /// Somewhere to draw, of this size.
-    unsafe fn room(&mut self, gl: &Context, size: [i32; 2], samples: i32) -> Result<()> {
-        if self.target.as_ref().is_some_and(|t| t.size == size && t.samples == samples) {
-            return Ok(());
-        }
-        unsafe {
-            if let Some(t) = self.target.take() {
-                gl.delete_framebuffer(t.many);
-                gl.delete_framebuffer(t.one);
-                t.buffers.into_iter().for_each(|b| gl.delete_renderbuffer(b));
-                gl.delete_texture(t.texture);
-            }
-            let many = gl.create_framebuffer().map_err(|e| anyhow!(e))?;
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(many));
-            let mut buffers = vec![];
-            for (format, at) in [(glow::RGBA16F, glow::COLOR_ATTACHMENT0), (glow::DEPTH_COMPONENT24, glow::DEPTH_ATTACHMENT)] {
-                let b = gl.create_renderbuffer().map_err(|e| anyhow!(e))?;
-                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(b));
-                if samples > 1 {
-                    gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, samples, format, size[0], size[1]);
-                } else {
-                    gl.renderbuffer_storage(glow::RENDERBUFFER, format, size[0], size[1]);
-                }
-                gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, at, glow::RENDERBUFFER, Some(b));
-                buffers.push(b);
-            }
-            let good = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
-            let one = gl.create_framebuffer().map_err(|e| anyhow!(e))?;
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(one));
-            let texture = gl.create_texture().map_err(|e| anyhow!(e))?;
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA16F as i32, size[0], size[1], 0, glow::RGBA, glow::HALF_FLOAT, PixelUnpackData::Slice(None));
-            for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
-                gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
-            }
-            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-            let good = good && gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
-            self.target = Some(Target { size, samples, many, buffers: [buffers[0], buffers[1]], one, texture });
-            if !good {
-                bail!("no picture of {} x {} with {samples} samples", size[0], size[1]);
-            }
-        }
-        Ok(())
-    }
-
     /// Model and particles, on nothing. Alpha holds how much of the background still shows.
     unsafe fn draw(&mut self, gl: &Context, f: &Frame) -> Result<()> {
         let (w, h) = (f.size[0] as f32, f.size[1] as f32);
@@ -376,7 +393,7 @@ impl State {
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
             gl.bind_sampler(0, None);
             let samples = f.samples.clamp(1, self.max_samples);
-            self.room(gl, f.size.map(|v| v as i32), samples)?;
+            Target::fit(&mut self.target, gl, f.size.map(|v| v as i32), samples)?;
             let i = self.load(gl, s)?;
             let target = self.target.as_ref().ok_or_else(|| anyhow!("no target"))?;
             let (many, one) = (target.many, target.one);
@@ -534,13 +551,7 @@ impl State {
                         if let Some((_, t)) = old {
                             gl.delete_texture(*t);
                         }
-                        let t = gl.create_texture().map_err(|e| anyhow!(e))?;
-                        gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(t));
-                        let all: Vec<u8> = faces.iter().flat_map(|i| i.px.iter().copied()).collect();
-                        gl.tex_image_3d(glow::TEXTURE_2D_ARRAY, 0, glow::RGBA8 as i32, faces[0].w as i32, faces[0].h as i32, 6, 0, glow::RGBA, glow::UNSIGNED_BYTE, PixelUnpackData::Slice(Some(&all)));
-                        for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
-                            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, k, v as i32);
-                        }
+                        let t = cube(gl, faces)?;
                         self.sky = Some((sky.clone(), t));
                     }
                 }

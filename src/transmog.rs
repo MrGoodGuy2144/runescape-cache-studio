@@ -440,7 +440,7 @@ pub fn thing_model(c: &Cache, t: &Transmog, form: usize) -> Result<Model> {
     model.verts.iter_mut().for_each(|v| v.pos = [v.pos[0] * w, v.pos[1] * h, v.pos[2] * w]);
     Ok(model)
 }
-fn size_of(m: &Map<String, Value>) -> [f32; 2] {
+pub(crate) fn size_of(m: &Map<String, Value>) -> [f32; 2] {
     ["scale_xz", "scale_y"].map(|k| m.get(k).and_then(|v| v.as_u64()).map_or(1.0, |v| v as f32 / 128.0))
 }
 

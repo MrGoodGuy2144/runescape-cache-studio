@@ -37,6 +37,14 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   goes through it. The icons of transport, such as ships, fairy rings, lodestones and gliders, open a menu of the places
   they lead to. The game does not store most of those routes, so they come from a list made with the RuneScape Wiki. With another you see the detailed map of the
   [RuneScape Wiki](https://runescape.wiki/w/RuneScape:Map) instead (CC BY-NC-SA 3.0, needs a connection the first time).
+- **Street view:** click it above the world map and then any place, and you stand there, with the buildings, plants, water,
+  light, fog and sky of that part of the game around you. Drag to look, click the ground or use W A S D to walk, climb
+  stairs or fly. Right-click a thing or a person to open its page. People and monsters stand at their known places, most
+  of them from the RuneScape Wiki. A small map shows where you are, what you see can be saved as a picture, and the draw distance can be changed. It needs a graphics card.
+- **Controller:** the world map and street view work with a game controller. On the map the left stick moves, the triggers
+  zoom, A (Cross) chooses what is in the middle, Y (Triangle) stands there, X (Square) goes below ground, and the
+  directional buttons change the floor or go through the places found. In street view the sticks walk and look, a shoulder
+  button is faster, A opens what you look at, X flies and Y goes back to the map. B (Circle) goes back.
 - **On the map:** items, NPCs, objects and quests have a list of every known place where they are, and each is a link to
   the map. Objects and quests come from the game's files. The game stores only few places of NPCs, so most of those, and
   the items on the ground, are from the [RuneScape Wiki](https://runescape.wiki) (`src/places.txt`, CC BY-NC-SA 3.0).
@@ -107,7 +115,7 @@ Drag to turn a model, right-drag to move it, scroll to zoom.
 ## Building
 
 Install [Rust](https://rustup.rs) and a C compiler, then `cargo build --release`.
-Linux also needs the ALSA headers (`libasound2-dev` on Debian and Ubuntu, `alsa-lib` on Arch).
+Linux also needs the headers of ALSA and udev (`libasound2-dev libudev-dev` on Debian and Ubuntu, `alsa-lib systemd-libs` on Arch).
 `./install-linux.sh` adds it to the application menu.
 
 ## Credits

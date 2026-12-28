@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --release --locked --lib
       - run: cargo build --release --locked

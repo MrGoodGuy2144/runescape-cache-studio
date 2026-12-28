@@ -3,6 +3,7 @@ mod detail;
 mod dress;
 mod find;
 mod map;
+mod pad;
 mod pair;
 mod playlists;
 mod spots;
@@ -11,6 +12,7 @@ mod viewer;
 mod pages;
 pub mod shot;
 mod stage;
+mod street;
 mod work;
 
 use crate::audio::{Pcm, Player};
@@ -206,6 +208,7 @@ pub struct Settings {
     pub look_for_new: bool,
     /// Show the map of the RuneScape Wiki instead of our own.
     pub wiki_map: bool,
+    pub street: street::StreetLook,
     /// Running on the spot or over the ground.
     pub travel: crate::travel::Travel,
     pub pace: crate::travel::Pace,
@@ -237,7 +240,7 @@ impl Favorites {
 impl Default for Settings {
     fn default() -> Self {
         let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
-        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), playlists: vec![], look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, picture: Default::default(), gif: Default::default(), remember: true, look_for_new: true, wiki_map: false, travel: Default::default(), pace: Default::default() }
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), playlists: vec![], look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, picture: Default::default(), gif: Default::default(), remember: true, look_for_new: true, wiki_map: false, street: Default::default(), travel: Default::default(), pace: Default::default() }
     }
 }
 impl Settings {
@@ -379,6 +382,7 @@ pub struct App {
     spots: spots::Spots,
     pair: pair::Pair,
     map: map::MapView,
+    pad: pad::Pad,
     /// The chosen list of music, and the one that is playing.
     playlist: Option<usize>,
     now_playlist: Option<usize>,
@@ -493,6 +497,7 @@ impl App {
             stage: Default::default(),
             search: Default::default(),
             dress: Default::default(),
+            pad: Default::default(),
             settings,
         };
         a.player.set_volume(a.settings.volume);
@@ -851,6 +856,15 @@ impl App {
         let ctx = self.ctx.clone();
         ctx.set_zoom_factor(self.settings.zoom);
         detail::set_card(&ctx, self.card.clone().filter(|_| self.settings.card));
+        if self.page == Page::Map && self.persist {
+            self.pad.start(&ctx);
+        }
+        self.pad.read(&ctx, self.page == Page::Map);
+        if self.page != Page::Map && self.pad.now.hit(gilrs::Button::East) {
+            self.step(true, 1);
+            // Used up, or the map would take it as well.
+            self.pad.now.pressed.clear();
+        }
         let typing = ctx.memory(|m| m.focused().is_some());
         let (mut back, mut fwd, mut space, mut search) = (false, false, false, false);
         ctx.input_mut(|i| {

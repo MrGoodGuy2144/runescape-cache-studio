@@ -827,13 +827,15 @@ impl Cache {
     pub fn scene(&self, model: Model, max_texture: usize) -> Scene {
         let kinds: BTreeSet<u32> = model.emitters.iter().map(|e| e.kind).collect();
         let sparks: HashMap<_, _> = kinds.into_iter().filter_map(|k| Some((k, Arc::new(crate::particles::Source::load(self, k).ok()?)))).collect();
-        let of_sparks = sparks.values().flat_map(|s| s.materials());
-        let used: BTreeSet<i32> = model.parts.iter().map(|p| p.material).filter(|m| *m >= 0).chain(of_sparks).collect();
+        let of_sparks: BTreeSet<i32> = sparks.values().flat_map(|s| s.materials()).collect();
+        let used: BTreeSet<i32> = model.parts.iter().map(|p| p.material).filter(|m| *m >= 0).chain(of_sparks.iter().copied()).collect();
         let surfaces = used
             .into_par_iter()
             .filter_map(|m| {
                 let material = self.material(m as u32).ok()?;
-                let texture = material.texture.and_then(|t| self.texture(t, max_texture).ok()).map(MipMap::new);
+                // Particles need the shape of the texture in any case.
+                let solid = material.alpha == 0 && !of_sparks.contains(&m);
+                let texture = material.texture.and_then(|t| self.texture(t, max_texture).ok()).map(|i| MipMap::new(if solid { i.opaque() } else { i }));
                 Some((m, Arc::new(Surface { material, texture })))
             })
             .collect();
