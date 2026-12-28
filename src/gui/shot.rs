@@ -827,7 +827,7 @@ mod tests {
         let c = h.app.cache.clone().unwrap();
         h.app.remember(&c, root.clone());
         h.settle();
-        assert!(h.app.before.is_some());
+        assert!(h.app.before.is_some(), "{:?}", h.app.message);
         h.app.newer = Some("9.9.9".into());
         h.settle();
         // The button on the first card below the note about the new version.
@@ -1046,6 +1046,73 @@ mod tests {
             let m = h.app.map.mid;
             assert!((m[0] - x as f32).abs() < 200.0 && (m[1] - y as f32).abs() < 200.0, "{text}: {m:?}");
         }
+        // Down to the caves and up again.
+        let taverley = [2912.5, 3420.5];
+        (h.app.map.mid, h.app.map.level) = (taverley, 0);
+        for north in [6400.0, 0.0] {
+            let at = h.the("Below ground");
+            h.press(at, PointerButton::Primary);
+            assert_eq!(h.app.map.mid, [taverley[0], taverley[1] + north]);
+        }
+        // Through the entrance in the swamp, where its icon is, and back with the arrow.
+        (h.app.map.mid, h.app.map.zoom) = ([3170.5, 3170.5], 8.0);
+        h.settle();
+        std::thread::sleep(Duration::from_millis(350));
+        let middle = pos2(192.0 + h.app.map.size.x / 2.0, 52.0 + h.app.map.size.y / 2.0);
+        let icon = middle + vec2(-6.0 * 8.0, 3.0 * 8.0);
+        h.press(icon, PointerButton::Primary);
+        assert_eq!(h.app.map.mid, [3170.5, 9572.5]);
+        // Going there twice works too.
+        h.app.step(true, 1);
+        h.settle();
+        assert_eq!(h.app.map.mid, [3170.5, 3170.5]);
+        std::thread::sleep(Duration::from_millis(600));
+        h.press(icon, PointerButton::Primary);
+        assert_eq!(h.app.map.mid, [3170.5, 9572.5]);
+        // The boat of Entrana leads to one place, a lodestone to many: those are in a menu.
+        let icon = |h: &mut Hand, x: f32, y: f32| {
+            (h.app.map.mid, h.app.map.zoom, h.app.map.level) = ([x + 0.5, y + 0.5], 8.0, 0);
+            h.settle();
+            std::thread::sleep(Duration::from_millis(600));
+            h.press(middle, PointerButton::Primary);
+        };
+        icon(&mut h, 2834.0, 3334.0);
+        assert_eq!(h.app.map.mid, [3048.5, 3234.5]);
+        icon(&mut h, 3233.0, 3222.0);
+        assert_eq!(h.app.map.mid, [3233.5, 3222.5], "nothing chosen yet");
+        assert!(h.app.map.menu.as_ref().is_some_and(|m| m.routes.len() > 20 && m.routes.iter().all(|r| r.name != "Lumbridge")));
+        h.frame(vec![Event::Text("yan".into())]);
+        h.settle();
+        let at = h.the("Yanille");
+        h.press(at, PointerButton::Primary);
+        assert!(h.app.map.menu.is_none() && h.app.map.mid == [2528.5, 3094.5]);
+        h.app.step(true, 1);
+        h.settle();
+        assert_eq!(h.app.map.mid, [3233.5, 3222.5]);
+        // A click next to the menu, or moving the map, closes it.
+        std::thread::sleep(Duration::from_millis(600));
+        h.press(middle, PointerButton::Primary);
+        assert!(h.app.map.menu.is_some());
+        h.press(middle - vec2(150.0, 150.0), PointerButton::Primary);
+        assert!(h.app.map.menu.is_none() && h.app.map.mid == [3233.5, 3222.5]);
+        std::thread::sleep(Duration::from_millis(600));
+        h.press(middle, PointerButton::Primary);
+        assert!(h.app.map.menu.is_some());
+        h.app.map.zoom = 6.0;
+        h.settle();
+        assert!(h.app.map.menu.is_none());
+        h.app.map.mid = [3222.5, 1.0];
+        assert!(h.app.map.other_side().is_none());
+        // The list of dungeons, and all of one in the window.
+        let at = h.the("Dungeons");
+        h.press(at, PointerButton::Primary);
+        let at = h.the("Ancient cavern");
+        h.press(at, PointerButton::Primary);
+        let m = &h.app.map;
+        assert!((m.mid[0] - 1619.0).abs() < 100.0 && (m.mid[1] - 5309.0).abs() < 100.0 && m.zoom > 3.0, "{:?} {}", m.mid, m.zoom);
+        let map = m.map().unwrap();
+        assert_eq!(map.area(2912, 9824).unwrap().name, "Taverley Dungeon");
+        assert!(map.areas.iter().all(|a| !a.parts.is_empty()));
         // Links to a place, all floors and all distances.
         h.app.go(Page::Map, Some(crate::gui::map::pack(3200, 3200, 1)));
         h.settle();
@@ -1054,6 +1121,33 @@ mod tests {
             (h.app.map.level, h.app.map.zoom) = (level, zoom);
             h.settle();
         }
+    }
+
+    /// The map of the wiki instead of ours, from all distances.
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE, and asks the RuneScape Wiki"]
+    fn wiki_map() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        h.app.go(Page::Map, None);
+        h.settle();
+        assert!(h.look(crate::wikimap::CREDIT, vec![]).0.is_empty());
+        let at = h.look("Wiki", vec![]).0[0];
+        h.press(at, PointerButton::Primary);
+        assert!(h.app.settings.wiki_map);
+        let at = h.the(crate::wikimap::CREDIT);
+        assert_eq!(h.press(at, PointerButton::Primary), [crate::wikimap::PAGE]);
+        for (level, zoom) in [(0, 0.3), (0, 1.0), (1, 4.0), (0, 48.0)] {
+            (h.app.map.level, h.app.map.zoom) = (level, zoom);
+            h.settle();
+            assert!(h.look("The map of the wiki cannot be reached", vec![]).0.is_empty());
+        }
+        let at = h.the("Game files");
+        h.press(at, PointerButton::Primary);
+        assert!(!h.app.settings.wiki_map && h.look(crate::wikimap::CREDIT, vec![]).0.is_empty());
     }
 
     #[test]

@@ -181,6 +181,10 @@ impl App {
         steps
     }
     fn name_of(&self, page: Page, id: u32) -> String {
+        if page == Page::Map {
+            let (x, y, level) = super::map::unpack(id);
+            return if level == 0 { format!("{x}, {y}") } else { format!("{x}, {y}, floor {level}") };
+        }
         let rows = self.lists.get(&page).and_then(|l| l.rows.as_ref()).and_then(|r| r.as_ref().ok());
         // Most lists are in the order of their numbers.
         let row = rows.and_then(|r| r.binary_search_by_key(&id, |r| r.id).ok().map(|i| &r[i]).or_else(|| r.iter().find(|r| r.id == id)));

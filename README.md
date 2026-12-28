@@ -33,7 +33,11 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 - **World map:** every surface, cave and floor drawn from the game's map files, with the names and icons of the game.
   Move and zoom it, find places and objects by name, step through every place where an object stands, and click a
   tile to see and open what is on it. Any part can be saved as a picture. People and monsters are not on it, because
-  the game's server decides where they are.
+  the game's server decides where they are. A list of over 700 dungeons and other maps takes you to each of them, and
+  one button switches between the surface and the caves below it, and a click on the icon of an entrance
+  goes through it. The icons of transport, such as ships, fairy rings, lodestones and gliders, open a menu of the places
+  they lead to. The game does not store most of those routes, so they come from a list made with the RuneScape Wiki. With another you see the detailed map of the
+  [RuneScape Wiki](https://runescape.wiki/w/RuneScape:Map) instead (CC BY-NC-SA 3.0, needs a connection the first time).
 - **Interfaces:** the game's windows, menus and bars put together from their parts, in the game's own fonts. Search for any
   text in them, and click a part to see its sprite, model or text. Things the game fills in while it runs are missing.
 - **Used by:** what uses an item, model, sprite, sound and so on, from quests to interfaces.
@@ -91,7 +95,7 @@ Drag to turn a model, right-drag to move it, scroll to zoom.
     runescape-cache-studio search --newest            (the newest things of every kind)
     runescape-cache-studio show item 4151
     runescape-cache-studio used sprites 541           (what uses it)
-    runescape-cache-studio map varrock.png --at 3212,3428 --tiles 200,150
+    runescape-cache-studio map varrock.png --at 3212,3428 --tiles 200,150   (--wiki takes the map of the wiki)
     runescape-cache-studio --download export music --format flac --out Music
     runescape-cache-studio snapshot before-update
     runescape-cache-studio compare before-update

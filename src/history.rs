@@ -82,6 +82,10 @@ pub fn snapshots(root: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// A folder that does not exist yet: two snapshots can be made in the same second.
+fn free(root: &Path, name: &str) -> PathBuf {
+    (1..).map(|n| root.join(if n == 1 { name.to_string() } else { format!("{name} ({n})") })).find(|p| !p.exists()).unwrap()
+}
 /// Snapshots the program made itself that are kept.
 const KEEP: usize = 3;
 /// Saves a snapshot when the game was updated since the last one. Gives the newest snapshot of
@@ -104,7 +108,7 @@ pub fn remember(src: &dyn Source, root: &Path) -> Result<Option<PathBuf>> {
     }
     // Under another name until it is complete.
     let part = root.join(format!("unfinished-{}", std::process::id()));
-    let done = Snapshot::save(src, &part, true).and_then(|_| Ok(std::fs::rename(&part, root.join(stamp()))?));
+    let done = Snapshot::save(src, &part, true).and_then(|_| Ok(std::fs::rename(&part, free(root, &stamp()))?));
     if done.is_err() {
         let _ = std::fs::remove_dir_all(&part);
     }

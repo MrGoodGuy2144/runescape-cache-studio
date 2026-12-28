@@ -203,6 +203,8 @@ pub struct Settings {
     pub remember: bool,
     /// Look for new versions of this program.
     pub look_for_new: bool,
+    /// Show the map of the RuneScape Wiki instead of our own.
+    pub wiki_map: bool,
     /// Running on the spot or over the ground.
     pub travel: crate::travel::Travel,
     pub pace: crate::travel::Pace,
@@ -234,7 +236,7 @@ impl Favorites {
 impl Default for Settings {
     fn default() -> Self {
         let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
-        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), playlists: vec![], look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, picture: Default::default(), gif: Default::default(), remember: true, look_for_new: true, travel: Default::default(), pace: Default::default() }
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), playlists: vec![], look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, picture: Default::default(), gif: Default::default(), remember: true, look_for_new: true, wiki_map: false, travel: Default::default(), pace: Default::default() }
     }
 }
 impl Settings {

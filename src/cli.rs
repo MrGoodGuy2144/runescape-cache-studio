@@ -69,6 +69,9 @@ pub enum Command {
         /// Pixels for each tile, 1 to 8
         #[arg(long, default_value_t = 4)]
         scale: usize,
+        /// Take the map of the RuneScape Wiki
+        #[arg(long)]
+        wiki: bool,
     },
     /// Print the link to the RuneScape Wiki: items, npcs, objects, quests, achievements, transmogs or music
     Wiki { kind: String, id: u32 },
@@ -201,11 +204,15 @@ pub fn run(a: Args) -> Result<()> {
                 println!("{}\t{}\t{name}\t{}", x.page.key(), x.id, u.field(x));
             }
         }
-        Command::Map { out, at, tiles, floor, scale } => {
+        Command::Map { out, at, tiles, floor, scale, wiki } => {
             let two = |v: Vec<u32>| <[u32; 2]>::try_from(v).map_err(|_| anyhow!("two numbers are needed, such as 3222,3240"));
             let (at, tiles) = (two(at)?, two(tiles)?);
-            let m = crate::map::Map::new(Arc::new(c))?;
-            let i = m.picture([0, 1].map(|k| at[k].saturating_sub(tiles[k] / 2)), tiles, floor, scale, &Progress::default())?;
+            let from = [0, 1].map(|k| at[k].saturating_sub(tiles[k] / 2));
+            let i = if wiki {
+                crate::wikimap::WikiMap::new(data_dir().join("wiki map"))?.picture(from, tiles, floor, scale, &Progress::default())?
+            } else {
+                crate::map::Map::new(Arc::new(c))?.picture(from, tiles, floor, scale, &Progress::default())?
+            };
             write_file(&out, &i.png()?)?;
         }
         Command::Wiki { kind: k, id } => {

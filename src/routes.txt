@@ -1,0 +1,385 @@
+# Ways to travel, for the transport icons of the map. The files of the game do not say where most of them
+# lead, so this is a list made with the RuneScape Wiki. The test "routes" compares it with the map.
+#
+# = NAME       a kind of transport: each of its stops leads to all others.
+# = NAME *     the first stop leads to all others, and those only back to it.
+# STOP @ x,y[,floor] [@ x,y[,floor]...] [>]
+#              more places are more icons of the same stop; with > one can only arrive there.
+
+= Lodestones
+Al Kharid @ 3296,3184
+Anachronia @ 5430,2338
+Ardougne @ 2633,3348
+Ashdale @ 2473,2708,2
+Bandit Camp @ 3213,2954
+Burthorpe @ 2898,3544
+Canifis @ 3516,3515
+Catherby @ 2810,3449
+Draynor @ 3104,3298
+Eagles' Peak @ 2365,3479
+Edgeville @ 3066,3505
+Falador @ 2966,3403
+Fort Forinthry @ 3298,3528
+Fremennik Province @ 2711,3677
+Karamja @ 2760,3147
+Lumbridge @ 3232,3221
+Lunar Isle @ 2084,3914
+Menaphos @ 3215,2716
+Oo'glog @ 2531,2871
+Port Sarim @ 3010,3215
+Prifddinas @ 2207,3360,1
+Seers' Village @ 2688,3482
+Taverley @ 2877,3442
+Tirannwn @ 2253,3149
+Varrock @ 3213,3376
+Wendlewick @ 3461,1520
+Wilderness Crater @ 3142,3635
+Yanille @ 2528,3094
+
+= Fairy rings
+AIP  Zanaris @ 2412,4434
+AIQ  Asgarnia: Mudskipper Point @ 2996,3114
+AIR  Islands: South of Witchaven @ 2700,3247
+AIS  Other realms: Naragi homeworld @ 2030,5982,2
+AJQ  Dungeons: Dark cave south of Dorgesh-Kaan @ 2735,5221
+AJR  Kandarin: Slayer cave south-east of Rellekka @ 2780,3613
+AJS  Islands: Penguins near Miscellania @ 2500,3896
+AKQ  Kandarin: Piscatoris Hunter area @ 2319,3619
+AKS  Feldip Hills: Jungle Hunter area @ 2571,2956
+ALP  Feldip Hills: Near Gu'Tanoth @ 2468,4189
+ALQ  Morytania: Haunted Woods east of Canifis @ 3597,3495
+ALR  Other realms: Abyss @ 3059,4875
+ALS  Kandarin: McGrubor's Wood @ 2644,3495
+BIP  Islands: Polypore Dungeon @ 3410,3324
+BIQ  Kharidian Desert: Near Kalphite Hive @ 3251,3095
+BIR  Other realms: Sparse Plane @ 2455,4396
+BIS  Kandarin: Ardougne Zoo unicorns @ 2635,3266
+BJP  Fort Forinthry @ 3347,3540
+BJQ  Dungeons: Ancient cavern @ 1609,5342
+BJR  Other realms: Realm of the Fisher King @ 2650,4730
+BJS  The Lost Grove @ 1935,3139
+BKP  Feldip Hills: South of Castle Wars @ 2385,3035
+BKQ  Other realms: Enchanted Valley @ 3041,4532
+BKR  Morytania: Mort Myre, south of Canifis @ 3469,3431
+BKS  Havenhythe: Inanna's Shrine @ 3599,1410
+BLP  Dungeons: TzHaar area @ 4622,5147
+BLR  Kandarin: Legends' Guild @ 2740,3351
+CIP  Islands: Miscellania @ 2513,3884
+CIQ  Kandarin: North-west of Yanille @ 2528,3127
+CIS  Other realms: ScapeRune (Evil Bob's island) @ 3419,4772
+CJR  Kandarin: Sinclair Mansion (east) @ 2705,3576
+CJS  Karamja: Kharazi Jungle @ 2901,2930
+CKP  Other realms: Cosmic Entity's plane @ 2075,4848,1
+CKQ  Menaphos: Imperial District @ 3086,2704
+CKR  Karamja: South of Tai Bwo Wannai @ 2801,3003
+CKS  Morytania: Canifis @ 3447,3470
+CLP  Islands: South of Draynor Village @ 3082,3206
+CLR  Islands: Ape Atoll @ 2735,2742
+CLS  Islands: Jungle spiders near Yanille @ 2682,3081
+DIP  Islands: Mos Le'Harmless @ 3763,2930
+DIQ  Havenhythe: Fenmoor @ 4018,1457
+DIR  Other realms: Goraks' Plane @ 3038,5348
+DIS  Misthalin: Wizards' Tower @ 3092,3137
+DJP  Kandarin: Tower of Life @ 2658,3230
+DJR  Kandarin: Sinclair Mansion (west) @ 2676,3587
+DJS  Tirannwn: Prifddinas (Clan Amlodd) @ 2130,3369,1
+DKP  Karamja: South of Musa Point @ 2900,3111
+DKQ  Dungeons: Glacor Cave @ 4183,5726
+DKR  Misthalin: Edgeville @ 3129,3496
+DKS  Kandarin: Snowy Hunter area @ 2744,3719
+DLP  Havenhythe: North of Amberfell @ 3742,1601
+DLQ  Kharidian Desert: North of Nardah @ 3423,3016
+DLR  Islands: Poison Waste south of Isafdar @ 2213,3099
+DLS  Dungeons: Myreque Hideout under The Hollows @ 3501,9821,3
+
+= Spirit trees
+Tree Gnome Village @ 2542,3169
+Tree Gnome Stronghold @ 2462,3444
+Battlefield of Khazard @ 2557,3259
+Grand Exchange @ 3185,3511
+South Feldip Hills @ 2416,2851
+Port Sarim (your own) @ 3058,3257
+Etceteria (your own) @ 2613,3855
+Brimhaven (your own) @ 2800,3203
+Poison Waste (your own) @ 2338,3109
+Prifddinas @ 2275,3371,1
+Manor Farm (your own) @ 2661,3383
+
+= Gnome gliders
+Ta Quir Priw (Grand Tree) @ 2465,3501,3
+Sindarpos (White Wolf Mountain) @ 2850,3494
+Lemanto Andra (Varrock Dig Site) @ 3319,3438 >
+Kar-Hewo (Al Kharid) @ 3284,3211
+Gandius (Karamja) @ 2971,2969
+Lemantolly Undri (Feldip Hills) @ 2543,2971
+Priw Gnomo Andralo (Tree Gnome Village) @ 2496,3191
+Dylandra (Prifddinas) @ 2208,3445,1
+Kai-Undri (Tuai Leit) @ 1777,11920
+
+= Charter ships
+Brimhaven @ 2760,3239
+Catherby @ 2794,3407
+Karamja (Musa Point) @ 2954,3157
+Menaphos @ 3141,2662
+Mos Le'Harmless @ 3671,2930
+Oo'glog @ 2621,2857
+Port Khazard @ 2674,3144
+Port Phasmatys @ 3702,3503
+Port Sarim @ 3042,3191
+Port Tyras @ 2144,3122
+Shipyard @ 3001,3033
+
+= Magic carpets
+Shantay Pass (Al Kharid) @ 3311,3109
+North Pollnivneach @ 3350,3001
+South Pollnivneach @ 3349,2942
+Nardah @ 3401,2918
+Bedabin Camp @ 3182,3043
+Uzer @ 3467,3110
+Menaphos @ 3243,2821
+Sophanem @ 3309,2822
+
+= Magic carpets *
+Monkey Colony @ 3228,2988
+Shantay Pass (Al Kharid) @ 3311,3109
+South Pollnivneach @ 3349,2942
+
+= Canoes
+Lumbridge @ 3233,3250
+Champions' Guild @ 3200,3341
+Barbarian Village @ 3110,3409
+Edgeville @ 3130,3508
+Wilderness pond @ 3141,3796 >
+
+= Hot air balloons
+Castle Wars @ 2461,3108
+Crafting Guild @ 2922,3301
+Entrana @ 2808,3355
+Grand Tree @ 2479,3459
+Taverley @ 2928,3409
+Varrock @ 3296,3481
+
+= Eagles *
+Eagles' Peak cave @ 2023,4960,3
+Feldip Hills @ 2519,9322
+Karamja (jade vine maze) @ 2889,2982,3
+Rellekka @ 2730,10214
+Uzer @ 3423,9570
+
+= Mine carts *
+Keldagrim @ 2909,10170
+Dwarven Mine (Ice Mountain) @ 2995,9837
+Dwarven Tunnel (White Wolf Mountain) @ 2875,9870
+Grand Exchange @ 3141,3507
+
+= Train
+Keldagrim Station @ 2442,5528,1
+Dorgesh-Kaan Station @ 2481,5544,1
+
+= To the train
+Keldagrim @ 2942,10179
+Keldagrim Station @ 2442,5528,1
+
+= To the train
+Dorgesh-Kaan @ 2696,5277,1
+Dorgesh-Kaan Station @ 2481,5544,1
+
+= Travel carts
+Brimhaven @ 2779,3212
+Shilo Village @ 2833,2953
+
+= Teleport levers *
+Deserted Keep (Wilderness) @ 3153,3923
+Ardougne @ 2561,3311
+Edgeville @ 3090,3474
+
+= Orthen teleportation devices
+Anachronia base camp @ 5447,2339
+Crypt of Varanus @ 5317,2410
+Observation outpost @ 5585,2529
+Moksha ritual site @ 1126,205,1
+Xolo City @ 5655,2158
+
+= World Gate *
+Gielinor @ 2367,3354
+Freneskae @ 3937,6228
+Kethsi @ 4767,6078
+Tarddiad @ 4079,6552
+Iaia @ 2148,1529
+
+= Portals of the Wizards' Guild *
+Wizards' Guild @ 2591,3087
+Wizards' Tower @ 3112,3153 >
+Dark Wizards' Tower @ 2907,3336 >
+Sorcerer's Tower @ 2702,3405 >
+
+= Portal
+Iron Enclave @ 2260,2674
+Lumbridge @ 3223,3232
+
+= Rune Essence mine *
+Rune Essence mine @ 2911,4831 @ 2885,4850 @ 2889,4813 @ 2932,4854 @ 2933,4815
+Varrock (Aubury) @ 3253,3402
+East Ardougne (Wizard Cromperty) @ 2683,3323
+Wizards' Guild (Wizard Distentor) @ 2594,3089
+Tree Gnome Stronghold (Brimstail) @ 2406,9818
+
+= Ships to the Arc
+Port Sarim @ 3054,3247
+Menaphos @ 3231,2664
+Waiko @ 1814,11652
+Whale's Maw @ 2017,11781
+Aminishi @ 2066,11270
+Cyclosis @ 2256,11182
+Goshima @ 2453,11593
+The Islands That Once Were Turtles @ 2250,11423
+Tuai Leit @ 1765,12010
+
+= Ship
+Port Sarim @ 3028,3216
+Karamja (Musa Point) @ 2954,3147
+
+= Ship
+Port Sarim @ 3048,3234
+Entrana @ 2834,3335
+
+= Ship
+Port Sarim @ 3049,3204
+Void Knights' Outpost @ 2651,2634
+
+= Ship
+Port Sarim @ 3028,3221
+Wendlewick (Havenhythe) @ 3387,1530
+
+= Ship
+Ardougne @ 2683,3273
+Brimhaven @ 2772,3225
+
+= Ship *
+Shilo Village @ 2763,2961
+Port Khazard @ 2674,3144 >
+Port Sarim @ 3042,3191 >
+
+= Ship
+Rellekka @ 2628,3692
+Miscellania @ 2581,3847
+
+= Boat
+Rellekka @ 2621,3683
+Waterbirth Island @ 2550,3758
+
+= Ship
+Rellekka @ 2621,3688
+Pirates' Cove @ 2214,3794
+
+= Ship
+Pirates' Cove @ 2224,3799
+Lunar Isle @ 2140,3902
+
+= Boat
+Rellekka @ 2641,3710
+Neitiznot @ 2311,3780
+
+= Boat
+Rellekka @ 2641,3710
+Jatizso @ 2421,3780
+
+= Boat
+Rellekka @ 2708,3734
+Iceberg @ 2658,3988
+
+= Boat
+Port Phasmatys @ 3703,3487
+Dragontooth Island @ 3791,3562
+
+= Boat
+Ectofuntus @ 3681,3538
+Braindeath Island @ 2162,5117
+
+= Boat
+Mos Le'Harmless @ 3684,2955
+Harmony Island @ 3785,2827
+
+= Boat
+Crash Island @ 2891,2724
+Ape Atoll @ 2803,2707
+
+= Boat
+Witchaven @ 2720,3305
+Fishing Platform @ 2780,3271
+
+= Boat
+Tree Gnome Stronghold @ 2368,3486
+Piscatoris Fishing Colony @ 2357,3640
+
+= Boat
+Fishing Guild @ 2596,3411
+Deep Sea Fishing hub @ 2136,7105
+
+= Ogre boat
+Feldip Hills @ 2655,2964
+Karamja (Tai Bwo Wannai) @ 2756,3084
+
+= Swamp boat
+Mort'ton @ 3521,3284
+The Hollows @ 3499,3379
+
+= Runecrafting altar
+Air altar @ 2848,4822,1
+Air ruins @ 3127,3405
+
+= Runecrafting altar
+Mind altar @ 2793,4827
+Mind ruins @ 2982,3514
+
+= Runecrafting altar
+Water altar @ 3499,4833,1
+Water ruins @ 3183,3158
+
+= Runecrafting altar
+Earth altar @ 2658,4825,1
+Earth ruins @ 3306,3474
+
+= Runecrafting altar
+Fire altar @ 2605,4829,1
+Fire ruins @ 3313,3255
+
+= Runecrafting altar
+Body altar @ 2521,4833
+Body ruins @ 3053,3445
+
+= Runecrafting altar
+Cosmic altar @ 2142,4833 @ 2121,4833 @ 2142,4812 @ 2142,4854 @ 2163,4833
+Cosmic ruins @ 2408,4377
+
+= Runecrafting altar
+Chaos altar @ 2281,4837 @ 2273,4855,3
+Chaos ruins @ 3060,3591
+
+= Runecrafting altar
+Nature altar @ 2400,4834
+Nature ruins @ 2869,3019
+
+= Runecrafting altar
+Law altar @ 2464,4817
+Law ruins @ 2858,3381
+
+= Runecrafting altar
+Death altar @ 2208,4829
+Death ruins @ 1860,4638
+
+= Runecrafting altar
+Blood altar @ 2468,4888,1
+Blood ruins @ 3560,9780
+
+= Runecrafting altar
+Soul altar @ 1952,6669
+Soul ruins @ 2018,6877
+
+= Runecrafting altar
+Time altar @ 3615,4878,1
+Time ruins @ 5350,2549
+
+= Ship
+Port Phasmatys @ 3712,3497
+Mos Le'Harmless @ 3683,2949

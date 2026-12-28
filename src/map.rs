@@ -3,6 +3,7 @@ use crate::cache::{Cache, Kind, num, plain};
 use crate::core::{Reader, idx};
 use crate::export::Progress;
 use crate::image2d::Img;
+use crate::routes::{NETS, Place, Route};
 use anyhow::{Context, Result, anyhow, ensure};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
@@ -122,7 +123,22 @@ pub struct Sign {
     pub colour: [u8; 3],
     /// 0 small, 1 middle, 2 large.
     pub size: u8,
+    /// What the icon stands for, such as banks.
+    pub group: u32,
+    /// Shows one of these other descriptions instead: modern and old style, or steps of a quest.
+    pub looks: Vec<u32>,
+    /// Where the entrance or exit it marks leads to, as the game writes places.
+    pub to: Option<u32>,
 }
+/// Groups of icons that mark ways into caves and out of them.
+const WAYS: [u32; 2] = [949, 948];
+/// Field with the place where one leads to.
+const LEADS_TO: u32 = 4148;
+/// The icons of lodestones, those of all other transport, and of the altars of runes.
+const LODESTONES: u32 = 2613;
+const TRAVEL: [u32; 2] = [1206, 2579];
+/// The portal to the own house of a player.
+const HOUSE: u32 = 1214;
 /// A map of its own in the game, such as a dungeon.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Area {
@@ -130,7 +146,28 @@ pub struct Area {
     pub x: u32,
     pub y: u32,
     pub level: u8,
+    /// The parts of the world it shows: floor, west, south, east and north, the last two included.
+    pub parts: Vec<(u8, [u32; 4])>,
 }
+impl Area {
+    /// Middle and size in tiles of what it shows on its own floor.
+    pub fn view(&self) -> ([f32; 2], [f32; 2]) {
+        let on = |l: &&(u8, [u32; 4])| l.0 == self.level || self.parts.iter().all(|p| p.0 != self.level);
+        let b = self.parts.iter().filter(on).map(|p| p.1).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+        match b {
+            Some(b) if b[2] - b[0] < 1500 && b[3] - b[1] < 1500 => ([(b[0] + b[2] + 1) as f32 / 2.0, (b[1] + b[3] + 1) as f32 / 2.0], [(b[2] + 1 - b[0]) as f32, (b[3] + 1 - b[1]) as f32]),
+            // Put together from all over the world.
+            _ => ([self.x as f32 + 0.5, self.y as f32 + 0.5], [300.0; 2]),
+        }
+    }
+    pub fn has(&self, x: u32, y: u32) -> bool {
+        self.parts.iter().any(|(_, p)| (p[0]..=p[2]).contains(&x) && (p[1]..=p[3]).contains(&y))
+    }
+}
+/// How much farther north the caves and cellars below a place are, by the custom of the game.
+pub const BELOW: u32 = 6400;
+/// From south to north. The rest of the map is caves, and copies for quests and the like.
+pub const SURFACE: std::ops::Range<u32> = 2496..4224;
 
 /// What an object looks like from above.
 #[derive(Clone, Copy, Default)]
@@ -157,6 +194,8 @@ pub struct Map {
     pub areas: Vec<Area>,
     /// How often each object stands on the map.
     pub counts: HashMap<u32, u32>,
+    /// The lists of transport and the stops in them that an icon at a place stands for.
+    stops: HashMap<Place, Vec<(usize, usize)>>,
     known: Mutex<Known>,
 }
 /// Squares read lately, the oldest are forgotten.
@@ -230,7 +269,12 @@ impl Map {
                 empty: !m.contains_key("models") && !m.contains_key("models_low"),
             };
         }
-        let signs: HashMap<u32, Sign> = c.entries(idx::CONFIG, 36)?.iter().filter_map(|(id, d)| Some((*id, sign(d).ok()?))).collect();
+        let mut signs: HashMap<u32, Sign> = c.entries(idx::CONFIG, 36)?.iter().filter_map(|(id, d)| Some((*id, sign(d).ok()?))).collect();
+        // The first look is the one of a new player, in the modern style.
+        let icons: Vec<(u32, u32)> = signs.iter().filter(|s| s.1.sprite.is_none()).filter_map(|(id, s)| Some((*id, s.looks.iter().find_map(|l| signs.get(l)?.sprite)?))).collect();
+        for (id, sprite) in icons {
+            signs.get_mut(&id).unwrap().sprite = Some(sprite);
+        }
         let mut labels = vec![];
         for id in c.table(idx::MAP_LABELS)?.files.keys() {
             let Ok(list) = c.entries(idx::MAP_LABELS, *id) else { continue };
@@ -259,8 +303,13 @@ impl Map {
         // Many maps show parts of others.
         labels.sort_by_key(|l| (l.what, l.level, l.x, l.y));
         labels.dedup();
+        // The start of a quest has an icon for each of its steps; one is enough.
+        let mut taken = std::collections::HashSet::new();
+        labels.retain(|l| signs[&l.what].sprite.is_none() || signs[&l.what].group == 0 || taken.insert((l.level, l.x, l.y, signs[&l.what].group)));
         let areas = areas(&c.entries(idx::WORLD_MAP, 0)?);
-        Ok(Self { c, squares, under, over, scenes, shapes, signs, labels, areas, counts, known: Default::default() })
+        let mut map = Self { c, squares, under, over, scenes, shapes, signs, labels, areas, counts, stops: Default::default(), known: Default::default() };
+        map.find_stops();
+        Ok(map)
     }
 
     pub fn square(&self, at: (u8, u8)) -> Option<Arc<Square>> {
@@ -301,11 +350,11 @@ impl Map {
         for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
             let (Some(sx), Some(sy)) = ((x / 64).checked_sub(dx), (y / 64).checked_sub(dy)) else { continue };
             let Some(s) = self.square((sx as u8, sy as u8)) else { continue };
-            for l in s.locs.iter().filter(|l| l.level == level) {
-                let [w, h] = self.size(l);
+            for l in s.locs.iter().map(|l| Loc { level: floor(&s.tiles, l), ..*l }).filter(|l| l.level == level) {
+                let [w, h] = self.size(&l);
                 let (lx, ly) = (sx * 64 + l.x as u32, sy * 64 + l.y as u32);
                 if (lx..lx + w as u32).contains(&x) && (ly..ly + h as u32).contains(&y) {
-                    out.push(*l);
+                    out.push(l);
                 }
             }
         }
@@ -328,6 +377,77 @@ impl Map {
         out.sort_by_key(|p| (p.2, p.1 / 256, p.0, p.1));
         out.dedup();
         out
+    }
+    /// The icon marks an entrance or exit.
+    pub fn is_way(&self, l: &Label) -> bool {
+        self.signs.get(&l.what).is_some_and(|s| s.to.is_some() || WAYS.contains(&s.group))
+    }
+    /// The icon marks a boat or something else to travel with.
+    pub fn is_travel(&self, l: &Label) -> bool {
+        self.signs.get(&l.what).is_some_and(|s| s.group == TRAVEL[0])
+    }
+    pub fn is_house(&self, l: &Label) -> bool {
+        self.signs.get(&l.what).is_some_and(|s| s.group == HOUSE)
+    }
+    /// All places the icon of an entrance or of transport leads to.
+    pub fn routes(&self, l: &Label) -> Vec<Route> {
+        let known = self.leads(l).map(|to| Route { kind: "", name: "", to });
+        let stops = self.stops.get(&(l.x, l.y, l.level)).filter(|_| self.travels(l)).into_iter().flatten();
+        let mut out: Vec<Route> = known.into_iter().chain(stops.flat_map(|(n, s)| NETS[*n].from(*s))).collect();
+        // Kinds stay together, and a stop of two lists of one kind comes once.
+        let mut kinds: Vec<&str> = vec![];
+        for r in &out {
+            if !kinds.contains(&r.kind) {
+                kinds.push(r.kind);
+            }
+        }
+        out.sort_by_key(|r| kinds.iter().position(|k| *k == r.kind));
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|r| seen.insert((r.kind, r.to)));
+        out
+    }
+    fn travels(&self, l: &Label) -> bool {
+        self.signs.get(&l.what).is_some_and(|s| s.group == LODESTONES || TRAVEL.contains(&s.group))
+    }
+    /// Finds the icons of all stops.
+    fn find_stops(&mut self) {
+        let icons: Vec<&Label> = self.labels.iter().filter(|l| self.travels(l)).collect();
+        let mut out: HashMap<Place, Vec<(usize, usize)>> = HashMap::new();
+        for (n, net) in NETS.iter().enumerate() {
+            let stones = net.name == "Lodestones";
+            for (i, (x, y, _)) in net.stops.iter().enumerate().flat_map(|(i, s)| s.at.iter().map(move |p| (i, *p))) {
+                let near = |l: &Label| l.x.abs_diff(x).max(l.y.abs_diff(y));
+                let mine: Vec<_> = icons.iter().filter(|l| (self.signs[&l.what].group == LODESTONES) == stones && near(l) <= 7).collect();
+                let Some(best) = mine.iter().map(|l| near(l)).min() else { continue };
+                for l in mine.iter().filter(|l| near(l) <= best + 1) {
+                    let list = out.entry((l.x, l.y, l.level)).or_default();
+                    if !list.contains(&(n, i)) {
+                        list.push((n, i));
+                    }
+                }
+            }
+        }
+        self.stops = out;
+    }
+    /// Where the icon of an entrance or exit leads to. The game does not say it for some; then it is
+    /// the cave right below, or the surface above, if there is something.
+    pub fn leads(&self, l: &Label) -> Option<(u32, u32, u8)> {
+        let s = self.signs.get(&l.what)?;
+        if let Some(to) = s.to {
+            let (x, y) = (to >> 14 & 0x3fff, to & 0x3fff);
+            return self.squares.contains(&((x / 64) as u8, (y / 64) as u8)).then_some((x, y, (to >> 28 & 3) as u8));
+        }
+        if !WAYS.contains(&s.group) || l.level != 0 {
+            return None;
+        }
+        let y = if SURFACE.contains(&l.y) { l.y + BELOW } else { l.y.checked_sub(BELOW).filter(|y| SURFACE.contains(y))? };
+        let near = |o: &Loc| (o.x as i32 - (l.x % 64) as i32).abs().max((o.y as i32 - (y % 64) as i32).abs()) <= 4;
+        self.square(((l.x / 64) as u8, (y / 64) as u8))?.locs.iter().any(near).then_some((l.x, y, 0))
+    }
+    /// The dungeon or other map of its own that shows a place; the smallest when there are several.
+    pub fn area(&self, x: u32, y: u32) -> Option<&Area> {
+        let size = |a: &Area| a.parts.iter().map(|(_, p)| (p[2] - p[0] + 1) as u64 * (p[3] - p[1] + 1) as u64).sum::<u64>();
+        self.areas.iter().filter(|a| a.has(x, y)).min_by_key(|a| size(a))
     }
     /// A part of the map, `scale` pixels for each tile.
     pub fn picture(&self, from: [u32; 2], tiles: [u32; 2], level: u8, scale: usize, p: &Progress) -> Result<Img> {
@@ -536,9 +656,20 @@ impl Map {
     }
 }
 
-/// The objects of a square, without keeping it.
+/// The objects of a square on the floors where they are seen, without keeping it.
 fn once(c: &Cache, (x, y): (u8, u8)) -> Vec<Loc> {
-    c.entry_once(idx::MAPS, x as u32 | (y as u32) << 7, 0).ok().and_then(|d| locs(&d).ok()).unwrap_or_default()
+    let Ok(all) = c.entries_once(idx::MAPS, x as u32 | (y as u32) << 7) else { return vec![] };
+    let part = |n: u32| all.iter().find(|e| e.0 == n).map(|e| &e.1);
+    let ground = part(3).and_then(|d| tiles(d).ok());
+    let mut list = part(0).and_then(|d| locs(d).ok()).unwrap_or_default();
+    if let Some(t) = ground {
+        list.iter_mut().for_each(|l| l.level = floor(&t, l));
+    }
+    list
+}
+/// Bridges and piers are stored one floor higher than they are seen.
+fn floor(tiles: &[Tile], l: &Loc) -> u8 {
+    l.level.saturating_sub((tiles[ALL + l.x as usize * SIDE + l.y as usize].flags & 2 != 0) as u8)
 }
 /// Average over seven by seven tiles, of those that have a colour.
 fn blur(base: &[Option<[f32; 3]>], n: usize) -> Vec<[f32; 3]> {
@@ -631,20 +762,25 @@ fn sign(d: &[u8]) -> Result<Sign> {
                 r.take(k * 4 + n)?;
             }
             16 => {}
-            18 | 19 | 27 => drop(r.u16()?),
+            19 => s.group = r.u16()? as u32,
+            18 | 27 => drop(r.u16()?),
             20 | 26 => drop(r.take(9)?),
             21 | 22 | 24 => drop(r.u32()?),
-            // Looks different after a quest; the first look is the usual one.
             252 => {
-                r.take(6)?;
-                s.sprite = Some(r.u16()? as u32);
-                r.u16()?;
+                // The settings of the game that decide.
+                r.take(5)?;
+                s.looks = (0..=r.u8()?).map(|_| Ok(r.u16()? as u32)).collect::<Result<_>>()?;
             }
             249 => {
                 for _ in 0..r.u8()? {
                     let is_text = r.u8()? != 0;
-                    r.take(3)?;
-                    if is_text { drop(r.string()?) } else { r.take(4)?; }
+                    let key = r.u24()?;
+                    if is_text {
+                        r.string()?;
+                    } else {
+                        let v = r.u32()?;
+                        s.to = s.to.or((key == LEADS_TO).then_some(v));
+                    }
                 }
             }
             o => return Err(anyhow!("unknown field {o}")),
@@ -659,7 +795,18 @@ fn areas(list: &[(u32, Vec<u8>)]) -> Vec<Area> {
         r.string()?;
         let name = r.string()?;
         let at = r.u32()?;
-        Ok(Area { name: plain(&name), x: at >> 14 & 0x3fff, y: at & 0x3fff, level: (at >> 28 & 3) as u8 })
+        // Colour, some switches, and how many parts follow.
+        r.take(7)?;
+        let parts = (0..r.u8()?)
+            .map(|_| {
+                let part = (r.u8()?, [r.u16()? as u32, r.u16()? as u32, r.u16()? as u32, r.u16()? as u32]);
+                // Where the map in the game shows it.
+                r.take(8)?;
+                Ok(part)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let parts = parts.into_iter().filter(|(_, p)| p[0] <= p[2] && p[1] <= p[3]).collect();
+        Ok(Area { name: plain(&name), x: at >> 14 & 0x3fff, y: at & 0x3fff, level: (at >> 28 & 3) as u8, parts })
     };
     let mut out: Vec<Area> = list.iter().filter_map(|(_, d)| one(d).ok()).filter(|a| !a.name.is_empty() && a.x > 0).collect();
     out.sort_by(|a, b| (&a.name, a.x, a.y).cmp(&(&b.name, b.x, b.y)));
@@ -692,6 +839,54 @@ mod tests {
         assert_eq!((at(0), at(1), at(2)), ((83, 0, 58, 8, 9, 3), (83, 0, 58, 9, 10, 0), (84, 0, 0, 0, 22, 0)));
     }
 
+    /// The list of transport against the icons of the game.
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn routes() {
+        let dir = std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE");
+        let c = Arc::new(Cache::new(crate::source::open_dir(std::path::Path::new(&dir)).unwrap(), None));
+        let m = Map::new(c.clone()).unwrap();
+        let (mut all, mut bare) = (0, vec![]);
+        for (n, net) in NETS.iter().enumerate() {
+            for (i, s) in net.stops.iter().enumerate() {
+                assert!(s.at.iter().all(|(x, y, _)| m.squares.contains(&((x / 64) as u8, (y / 64) as u8))), "{} {}", net.name, s.name);
+                all += 1;
+                if !s.end && !m.stops.values().flatten().any(|v| *v == (n, i)) {
+                    bare.push(format!("{}: {} {:?}", net.name, s.name, s.at[0]));
+                }
+                for (p, _) in m.stops.iter().filter(|(_, v)| v.contains(&(n, i))) {
+                    let far = s.at.iter().map(|a| a.0.abs_diff(p.0).max(a.1.abs_diff(p.1))).min().unwrap();
+                    if far > 4 {
+                        println!("  {far} tiles from its icon: {}: {} {p:?}", net.name, s.name);
+                    }
+                }
+            }
+        }
+        println!("{all} stops, {} without an icon:\n{}", bare.len(), bare.join("\n"));
+        let travel: Vec<_> = m.labels.iter().filter(|l| m.travels(l)).collect();
+        let none: Vec<_> = travel.iter().filter(|l| m.routes(l).is_empty() && l.x > 1700 && l.x < 5700 && m.signs[&l.what].group != 2579).collect();
+        println!("{} icons, {} of the normal world lead nowhere known:", travel.len(), none.len());
+        none.iter().for_each(|l| println!("  {} {},{},{} {:?}", l.what, l.x, l.y, l.level, m.area(l.x, l.y).map(|a| &a.name)));
+        // Every fairy ring and lodestone stands where the list says.
+        let rings: Vec<u32> = c.list(Kind::Object).unwrap().iter().filter(|r| r.name == "Fairy ring").map(|r| r.id).collect();
+        let rings = m.places(&rings);
+        let far = |p: &Place| rings.iter().map(|r| r.0.abs_diff(p.0).max(r.1.abs_diff(p.1))).min().unwrap();
+        for s in &NETS.iter().find(|n| n.name == "Fairy rings").unwrap().stops {
+            println!("  ring {} {}", s.name, far(&s.at[0]));
+        }
+        let stones: Vec<_> = m.labels.iter().filter(|l| m.signs[&l.what].group == LODESTONES).collect();
+        for s in &NETS[0].stops {
+            assert!(stones.iter().any(|l| l.x.abs_diff(s.at[0].0).max(l.y.abs_diff(s.at[0].1)) <= 8), "{}", s.name);
+        }
+        let at = |x: u32, y: u32| m.routes(travel.iter().find(|l| (l.x, l.y) == (x, y)).unwrap()).into_iter().map(|r| r.name).collect::<Vec<_>>();
+        assert_eq!(at(2834, 3334), ["Port Sarim"]);
+        assert_eq!(at(2640, 3710), ["Neitiznot", "Jatizso"]);
+        assert_eq!(at(3105, 3299).len(), NETS[0].stops.len() - 1);
+        assert!(at(3306, 3474).iter().all(|n| *n == "Earth altar"), "the balloon of Varrock is too far away");
+        // Piers are on the ground.
+        assert!(travel.iter().any(|l| (l.x, l.y, l.level) == (3029, 3219, 0)));
+    }
+
     #[test]
     #[ignore = "needs a game cache: set RSCT_CACHE"]
     fn whole_world() {
@@ -702,6 +897,23 @@ mod tests {
         println!("{} squares, {} names and icons, {} areas, {} ms", m.squares.len(), m.labels.len(), m.areas.len(), t.elapsed().as_millis());
         assert!(m.squares.len() > 5000 && m.labels.len() > 1000 && m.areas.len() > 400);
         assert_eq!(m.signs.len(), c.entries(idx::CONFIG, 36).unwrap().len(), "every sign can be read");
+        // Icons are small and about square, unlike most other sprites.
+        let icons: BTreeSet<u32> = m.labels.iter().filter_map(|l| m.signs[&l.what].sprite).collect();
+        let odd: Vec<_> = icons.iter().map(|i| (*i, c.sprite(*i).ok().and_then(|s| s.first().map(|s| (s.w, s.h))).unwrap_or_default())).filter(|(_, (w, h))| !(10..=48).contains(w) || !(10..=48).contains(h)).collect();
+        println!("{} icons, odd ones {odd:?}", icons.len());
+        assert!(icons.len() > 50 && odd.len() * 20 < icons.len());
+        // Entrances lead into caves and back.
+        let ways: Vec<_> = m.labels.iter().filter(|l| WAYS.contains(&m.signs[&l.what].group)).map(|l| (l, m.leads(l))).collect();
+        let (known, open) = (ways.iter().filter(|w| m.signs[&w.0.what].to.is_some()).count(), ways.iter().filter(|w| w.1.is_some()).count());
+        println!("{} entrances and exits, {known} with a place, {open} lead somewhere", ways.len());
+        ways.iter().filter(|w| w.1.is_none()).step_by(9).for_each(|w| println!("  unknown: {} at {}, {}, {}", w.0.what, w.0.x, w.0.y, w.0.level));
+        ways.iter().filter(|w| w.1.is_some() && m.signs[&w.0.what].to.is_none()).step_by(6).for_each(|w| println!("  guessed: {}, {} to {:?} {:?}", w.0.x, w.0.y, w.1, w.1.and_then(|t| m.area(t.0, t.1)).map(|a| &a.name)));
+        assert!(known > 250 && ways.iter().all(|w| m.signs[&w.0.what].to.is_none() || w.1.is_some()));
+        let swamp = ways.iter().find(|w| w.0.what == 492).unwrap().1.unwrap();
+        assert_eq!((swamp, m.area(swamp.0, swamp.1).unwrap().name.as_str()), ((3170, 9572, 0), "Lumbridge Swamp caves"));
+        // The one of a fountain has a modern and an old look.
+        let fountain = &m.signs[&m.labels.iter().find(|l| l.what == 581).unwrap().what];
+        assert!(fountain.looks.len() == 2 && fountain.sprite == m.signs[&fountain.looks[0]].sprite && fountain.sprite != m.signs[&fountain.looks[1]].sprite);
         // Every square can be read, and drawing one is quick.
         let t = std::time::Instant::now();
         let all: Vec<_> = m.squares.iter().copied().collect();

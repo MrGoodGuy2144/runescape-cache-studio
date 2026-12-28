@@ -1,13 +1,17 @@
 //! The world map: moved with the mouse, searched by name, and everything on it can be opened.
 use super::work::{Loader, Task, take};
 use super::{App, Page, accent};
+use crate::source::data_dir;
 use crate::cache::{Cache, Kind};
-use crate::map::{Loc, Map, SIDE, SIZES};
+use crate::map::{BELOW, Loc, Map, SIDE, SIZES, SURFACE};
+use crate::routes::{self, Route};
+use crate::wikimap::{self, WikiMap};
 use crate::search::Query;
 use anyhow::Result;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, pos2, vec2};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Square, level and place in the list of sizes.
 type Key = (u8, u8, u8, u8);
@@ -24,6 +28,8 @@ struct Place {
 enum What {
     /// Goes there, close enough to see about so many tiles.
     At(u32, u32, u8, f32),
+    /// A map of its own, by its place in the list.
+    Area(usize),
     /// Objects with one name, and how many stand on the map.
     Things(Vec<u32>, usize),
 }
@@ -32,12 +38,27 @@ struct Loaded {
     places: Vec<Place>,
     /// The same rows once more, as the search wants them.
     rows: Vec<crate::cache::Row>,
+    /// Maps of their own that exist, in the order of their names.
+    areas: Vec<usize>,
+}
+/// The map of the wiki, as soon as it is known which one.
+struct Wiki {
+    map: Arc<WikiMap>,
+    tiles: Loader<wikimap::Key>,
+    /// Something could not be fetched.
+    failed: Arc<AtomicBool>,
 }
 
 pub struct MapView {
     loaded: Option<Result<Loaded>>,
     task: Option<Task<Result<Loaded>>>,
     tiles: Option<Loader<Key>>,
+    wiki: Option<Result<Wiki>>,
+    wiki_task: Option<Task<Result<WikiMap>>>,
+    /// When an entrance was clicked last.
+    went: f64,
+    /// How large it was painted last.
+    pub size: egui::Vec2,
     /// The tile in the middle, and pixels for each tile.
     pub mid: [f32; 2],
     pub zoom: f32,
@@ -55,6 +76,15 @@ pub struct MapView {
     next: Option<(String, Vec<u32>)>,
     /// The place last asked for by a link.
     at: Option<u32>,
+    pub menu: Option<Menu>,
+}
+/// The places an icon leads to, to choose from.
+pub struct Menu {
+    pos: egui::Pos2,
+    /// What the map showed when it was opened.
+    view: ([f32; 2], f32, u8),
+    pub routes: Vec<Route>,
+    find: String,
 }
 impl Default for MapView {
     fn default() -> Self {
@@ -62,6 +92,10 @@ impl Default for MapView {
             loaded: None,
             task: None,
             tiles: None,
+            wiki: None,
+            wiki_task: None,
+            went: f64::MIN,
+            size: vec2(780.0, 730.0),
             // Lumbridge, where everyone begins.
             mid: [3222.0, 3240.0],
             zoom: 3.0,
@@ -75,12 +109,13 @@ impl Default for MapView {
             pin: 0,
             next: None,
             at: None,
+            menu: None,
         }
     }
 }
 impl MapView {
     pub fn busy(&self) -> bool {
-        self.task.is_some() || self.pin_task.is_some() || self.tiles.as_ref().is_some_and(|t| t.busy())
+        self.task.is_some() || self.wiki_task.is_some() || self.wiki.as_ref().is_some_and(|w| w.as_ref().is_ok_and(|w| w.tiles.busy())) || self.pin_task.is_some() || self.tiles.as_ref().is_some_and(|t| t.busy())
     }
     pub fn map(&self) -> Option<&Arc<Map>> {
         self.loaded.as_ref()?.as_ref().ok().map(|l| &l.map)
@@ -91,6 +126,21 @@ impl MapView {
         self.zoom = zoom.clamp(NEAR[0], NEAR[1]);
         self.picked = self.map().map(|m| (x, y, m.at(x, y, level)));
     }
+    /// All of a map of its own.
+    fn look_at_area(&mut self, i: usize) {
+        let Some(a) = self.map().and_then(|m| m.areas.get(i)).cloned() else { return };
+        let (mid, tiles) = a.view();
+        self.zoom = (0.94 * (self.size.x / tiles[0]).min(self.size.y / tiles[1])).clamp(NEAR[0], 16.0);
+        (self.mid, self.level, self.picked) = (mid, a.level, None);
+    }
+    /// The other side of the ground here: caves below, or the surface above.
+    pub fn other_side(&self) -> Option<[f32; 2]> {
+        let map = self.map()?;
+        let below = self.mid[1] >= BELOW as f32;
+        let y = if below { self.mid[1] - BELOW as f32 } else { self.mid[1] + BELOW as f32 };
+        let ground = if below { y } else { self.mid[1] };
+        (SURFACE.contains(&(ground as u32)) && map.squares.contains(&((self.mid[0] / SIDE as f32) as u8, (y / SIDE as f32) as u8))).then_some([self.mid[0], y])
+    }
     fn show_pin(&mut self, i: usize) {
         self.pin = i;
         if let Some(p) = self.pins.get(i) {
@@ -99,7 +149,6 @@ impl MapView {
     }
 }
 /// A place as one number, as the game writes it.
-#[cfg(test)]
 pub fn pack(x: u32, y: u32, level: u8) -> u32 {
     (level as u32) << 28 | x << 14 | y
 }
@@ -115,8 +164,9 @@ fn load(c: Arc<Cache>) -> Result<Loaded> {
     let map = Arc::new(Map::new(c.clone())?);
     let mut places: Vec<Place> = vec![];
     let mut add = |name: &str, what: What| places.push(place(name, what));
-    for a in &map.areas {
-        add(&a.name, What::At(a.x, a.y, a.level, 300.0));
+    let areas: Vec<usize> = (0..map.areas.len()).filter(|i| map.squares.contains(&((map.areas[*i].x / 64) as u8, (map.areas[*i].y / 64) as u8))).collect();
+    for i in &areas {
+        add(&map.areas[*i].name, What::Area(*i));
     }
     let mut seen = std::collections::HashSet::new();
     for l in &map.labels {
@@ -126,7 +176,14 @@ fn load(c: Arc<Cache>) -> Result<Loaded> {
         }
     }
     // Of places with the same name the one on the surface comes first; copies for quests lie elsewhere.
-    places.sort_by_key(|p| !matches!(p.what, What::At(x, y, 0, _) if (1920..4100).contains(&x) && (2500..4160).contains(&y)));
+    places.sort_by_key(|p| {
+        let (x, y, level) = match p.what {
+            What::At(x, y, level, _) => (x, y, level),
+            What::Area(i) => (map.areas[i].x, map.areas[i].y, map.areas[i].level),
+            What::Things(..) => return true,
+        };
+        !(level == 0 && (1920..4100).contains(&x) && (2500..4160).contains(&y))
+    });
     let mut add = |name: &str, what: What| places.push(place(name, what));
     let mut by: BTreeMap<String, (Vec<u32>, usize)> = BTreeMap::new();
     for r in c.list(Kind::Object)?.iter().filter(|r| !r.name.is_empty()) {
@@ -140,7 +197,7 @@ fn load(c: Arc<Cache>) -> Result<Loaded> {
         add(&name, What::Things(ids, n));
     }
     let rows = places.iter().map(|p| p.row.clone()).collect();
-    Ok(Loaded { map, places, rows })
+    Ok(Loaded { map, places, rows, areas })
 }
 
 impl App {
@@ -166,6 +223,20 @@ impl App {
         }
         if let Some(t) = &mut m.tiles {
             t.update(&ctx);
+        }
+        if self.settings.wiki_map && m.wiki.is_none() && m.wiki_task.is_none() {
+            m.wiki_task = Some(Task::new(&ctx, || WikiMap::new(data_dir().join("wiki map"))));
+        }
+        if let Some(r) = take(&mut m.wiki_task) {
+            m.wiki = Some(r.map(|w| {
+                let (map, failed) = (Arc::new(w), Arc::new(AtomicBool::new(false)));
+                let (w, f) = (map.clone(), failed.clone());
+                let draw = move |k| w.draw(k).map_err(|_| f.store(true, Relaxed)).ok();
+                Wiki { map, tiles: Loader::new(&ctx, "wiki map", 4, draw), failed }
+            }));
+        }
+        if let Some(Ok(w)) = &mut m.wiki {
+            w.tiles.update(&ctx);
         }
         if let Some(r) = take(&mut m.pin_task) {
             m.pins = r.unwrap_or_default();
@@ -193,9 +264,24 @@ impl App {
             }
         }
         let mut save = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             self.header(ui);
-            ui.add_space(8.0);
+            ui.add_space(4.0);
+            for (wiki, name, tip) in [(false, "Game files", "Drawn from the game on this computer, in the style of the map in the game"), (true, "Wiki", "The detailed map of the RuneScape Wiki. The parts you look at are downloaded and kept.")] {
+                if ui.selectable_label(self.settings.wiki_map == wiki, name).on_hover_text(tip).clicked() {
+                    self.settings.wiki_map = wiki;
+                }
+            }
+            ui.separator();
+            let other = m.other_side();
+            let below = m.mid[1] >= BELOW as f32;
+            let tip = if below { "Back to the surface above this place" } else { "Caves and cellars below this place" };
+            let none = if below { "There is no surface right above this place" } else { "Nothing is known right below this place. Some caves are stored elsewhere: see Dungeons" };
+            if ui.add_enabled(other.is_some(), egui::Button::selectable(below && other.is_some(), "Below ground")).on_hover_text(tip).on_disabled_hover_text(none).clicked() {
+                if let Some(mid) = other {
+                    (m.mid, m.level, m.picked) = (mid, 0, None);
+                }
+            }
             ui.label("Floor");
             for l in 0..4u8 {
                 let tip = if l == 0 { "The ground".into() } else { format!("{l} up, with the ground below it") };
@@ -204,13 +290,16 @@ impl App {
                     m.picked = None;
                 }
             }
-            ui.add_space(8.0);
             for (sign, by, tip) in [("−", 0.5, "Farther away"), ("+", 2.0, "Closer")] {
                 if ui.add(egui::Button::new(sign).min_size(vec2(24.0, 0.0))).on_hover_text(format!("{tip} (or turn the mouse wheel)")).clicked() {
                     m.zoom = (m.zoom * by).clamp(NEAR[0], NEAR[1]);
                 }
             }
             ui.checkbox(&mut m.names, "Names and icons");
+            if ui.button("Dungeons").on_hover_text("A list of all dungeons, caves and other maps of their own").clicked() {
+                m.find.clear();
+                m.picked = None;
+            }
             save = ui.add_enabled(m.map().is_some(), egui::Button::new("Save picture")).on_hover_text("Saves the part of the map you see, with four pixels or more for each tile").clicked();
         });
         ui.add_space(6.0);
@@ -231,7 +320,11 @@ impl App {
                     let from = [0, 1].map(|i| (m.mid[i] - half[i]).max(0.0) as u32);
                     let tiles = [0, 1].map(|i| (half[i] * 2.0).ceil().max(1.0) as u32);
                     let level = m.level;
-                    self.save_file(format!("map {} {}.png", m.mid[0] as u32, m.mid[1] as u32), move |p| {
+                    let wiki = m.wiki.as_ref().and_then(|w| w.as_ref().ok()).filter(|_| self.settings.wiki_map).map(|w| w.map.clone());
+                    self.save_file(format!("{} {} {}.png", if wiki.is_some() { "wiki map" } else { "map" }, m.mid[0] as u32, m.mid[1] as u32), move |p| {
+                        if let Some(w) = wiki {
+                            return w.picture(from, tiles, level, 8, p)?.png();
+                        }
                         // Never more than a picture viewer can open.
                         let scale = (8192 / tiles[0].max(tiles[1])).clamp(1, if tiles[0] > 700 { 4 } else { 8 });
                         map.picture(from, tiles, level, scale as usize, p)?.png()
@@ -297,6 +390,7 @@ impl App {
                 for i in best {
                     let p = &l.places[i as usize];
                     let sub = match &p.what {
+                        What::Area(i) => at_area(&l.map.areas[*i]),
                         What::At(x, y, ..) => format!("Place at {x}, {y}"),
                         What::Things(_, 1) => "Object, 1 on the map".into(),
                         What::Things(_, n) => format!("Object, {n} on the map"),
@@ -308,13 +402,18 @@ impl App {
             });
             ui.separator();
         }
+        let mut close = false;
         if let Some((x, y, here)) = &m.picked {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{x}, {y}")).strong()).on_hover_text("Place on the map: to the east and to the north");
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(format!("{x}, {y}, {}", m.level));
                 }
+                close = ui.small_button("✖").on_hover_text("Back to the list of dungeons").clicked();
             });
+            if let Some(a) = l.map.area(*x, *y) {
+                ui.add(egui::Label::new(RichText::new(&a.name).color(accent(ui))).truncate());
+            }
             if here.is_empty() {
                 ui.label(RichText::new("Nothing stands on this tile").weak());
             }
@@ -336,11 +435,26 @@ impl App {
                 }
             });
         } else if text.is_empty() {
-            ui.label(RichText::new("Drag the map to move it and turn the mouse wheel to zoom. Click a tile to see what stands there.").weak());
+            ui.label(RichText::new("Drag the map to move it and turn the mouse wheel to zoom. Click a tile to see what stands there, or the icon of an entrance, a boat, a fairy ring and so on to go where it leads.").weak());
             ui.add_space(6.0);
             ui.label(RichText::new("People and monsters are not on it: the game's server decides where they are.").weak());
+            ui.add_space(8.0);
+            ui.label(RichText::new("Dungeons and other maps").strong());
+            ui.spacing_mut().item_spacing.y = 1.0;
+            egui::ScrollArea::vertical().id_salt("map areas").auto_shrink([false, false]).show_rows(ui, 38.0, l.areas.len(), |ui, range| {
+                for i in range {
+                    let a = &l.map.areas[l.areas[i]];
+                    if line(ui, &a.name, &at_area(a)) {
+                        chosen = Some((String::new(), What::Area(l.areas[i])));
+                    }
+                }
+            });
+        }
+        if close {
+            m.picked = None;
         }
         match chosen {
+            Some((_, What::Area(i))) => m.look_at_area(i),
             Some((_, What::At(x, y, level, tiles))) => m.look_at((x, y, level), 900.0 / tiles),
             Some((name, What::Things(ids, _))) => m.next = Some((name, ids)),
             None => {}
@@ -349,6 +463,7 @@ impl App {
 
     fn map_view(&mut self, ui: &mut egui::Ui, m: &mut MapView, open: &mut Option<(Page, u32)>) -> egui::Vec2 {
         let (r, resp) = ui.allocate_exact_size(ui.available_size().max(vec2(50.0, 50.0)), Sense::click_and_drag());
+        m.size = r.size();
         let Some(map) = m.map().cloned() else { return r.size() };
         if resp.dragged() {
             let d = resp.drag_delta() / m.zoom;
@@ -379,7 +494,33 @@ impl App {
         let pixels = side * z / step;
         let size = SIZES.iter().position(|s| *s as f32 >= pixels * 0.75).unwrap_or(SIZES.len() - 1) as u8;
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        if let Some(tiles) = &mut m.tiles {
+        let wiki = self.settings.wiki_map;
+        if let (true, Some(Ok(w))) = (wiki, &mut m.wiki) {
+            use wikimap::{Key, ZOOMS, span, zoom_for};
+            let zoom = zoom_for(z / step * 0.75);
+            let s = span(zoom) as f32;
+            let range = |lo: f32, hi: f32, most: f32| (lo / s).floor().max(0.0) as u16..=(hi.min(most - 1.0) / s).floor().max(0.0) as u16;
+            for x in range(a[0], b[0], WORLD[0]) {
+                for y in range(a[1], b[1], WORLD[1]) {
+                    let at = Rect::from_two_pos(to(x as f32 * s, y as f32 * s), to((x as f32 + 1.0) * s, (y as f32 + 1.0) * s));
+                    let k = Key { zoom, level: m.level, x, y };
+                    if let Some(Some(t)) = w.tiles.get(k) {
+                        paint.image(t.id(), at, uv, Color32::WHITE);
+                        continue;
+                    }
+                    // Until it is there, a part of one from farther away does.
+                    for z in (ZOOMS[0]..zoom).rev() {
+                        let n = 1u16 << (zoom - z);
+                        if let Some(Some(t)) = w.tiles.peek(Key { zoom: z, x: x / n, y: y / n, ..k }) {
+                            let (u, v, e) = ((x % n) as f32 / n as f32, 1.0 - ((y % n) + 1) as f32 / n as f32, 1.0 / n as f32);
+                            paint.image(t.id(), at, Rect::from_min_size(pos2(u, v), vec2(e, e)), Color32::WHITE);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let (false, Some(tiles)) = (wiki, &mut m.tiles) {
             let range = |lo: f32, hi: f32| (lo / side).floor().max(0.0) as u8..=(hi / side).floor().clamp(0.0, 254.0) as u8;
             for level in if m.level == 0 { vec![0] } else { vec![0, m.level] } {
                 // The ground is only a hint below other floors.
@@ -399,6 +540,16 @@ impl App {
                 }
             }
         }
+        // Before the clicks on the map, as one next to the menu closes it.
+        let mut go = None;
+        let view = (m.mid, m.zoom, m.level);
+        if let Some(mut menu) = m.menu.take().filter(|n| n.view == view) {
+            let (to, stay) = choose(ui, &mut menu, &map);
+            go = to;
+            m.menu = stay.then_some(menu);
+        }
+        // The icon of an entrance below the mouse, and where it leads to.
+        let (mut ways, mut unknown): (Vec<Route>, _) = (vec![], None);
         if m.names {
             let dark = Color32::from_black_alpha(200);
             let mut taken: Vec<Rect> = vec![];
@@ -412,12 +563,26 @@ impl App {
                     let at = to(l.x as f32 + 0.5, l.y as f32 + 0.5);
                     if let Some(sprite) = s.sprite {
                         if z >= 2.2 {
-                            let i = Rect::from_center_size(at, vec2(18.0, 18.0));
+                            let i = Rect::from_center_size(at, vec2(22.0, 22.0));
                             if let Some(Some(t)) = self.thumbs.as_mut().and_then(|t| t.get((Page::Sprites, sprite))) {
                                 let d = t.resolution_vec2();
-                                paint.image(t.id(), Rect::from_center_size(at, d * (18.0 / d.x.max(d.y)).min(1.0)), uv, Color32::WHITE);
+                                paint.image(t.id(), Rect::from_center_size(at, d * (22.0 / d.x.max(d.y)).min(1.0)), uv, Color32::WHITE);
                             }
                             taken.push(i);
+                            if resp.hover_pos().is_some_and(|p| i.contains(p)) {
+                                ways = map.routes(l);
+                                unknown = if !ways.is_empty() {
+                                    None
+                                } else if map.is_way(l) {
+                                    Some("An entrance. The files of the game do not say where it leads.")
+                                } else if map.is_house(l) {
+                                    Some("Leads to the house of a player, which has no place on the map.")
+                                } else if map.is_travel(l) {
+                                    Some("A way to travel. It is not known where it leads.")
+                                } else {
+                                    None
+                                };
+                            }
                         }
                     }
                     if s.name.is_empty() || (s.sprite.is_some() && z < 8.0) {
@@ -425,7 +590,7 @@ impl App {
                     }
                     let font = FontId::proportional([12.0, 14.0, 17.0][want as usize]);
                     let g = paint.layout_no_wrap(s.name.clone(), font, Color32::from_rgb(s.colour[0], s.colour[1], s.colour[2]));
-                    let below = if s.sprite.is_some() { 18.0 } else { 0.0 };
+                    let below = if s.sprite.is_some() { 20.0 } else { 0.0 };
                     let at = Rect::from_center_size(at + vec2(0.0, below), g.size());
                     if taken.iter().any(|t| t.intersects(at)) {
                         continue;
@@ -449,16 +614,69 @@ impl App {
         if let Some((x, y, _)) = &m.picked {
             paint.rect_stroke(tile(*x, *y).expand(1.0), 0.0, egui::Stroke::new(2.0, accent(ui)), egui::StrokeKind::Outside);
         }
+        if wiki {
+            let problem = match &m.wiki {
+                None => {
+                    paint.text(r.center(), Align2::CENTER_CENTER, "Asking the RuneScape Wiki for its map...", FontId::proportional(15.0), Color32::WHITE);
+                    false
+                }
+                Some(Err(_)) => true,
+                Some(Ok(w)) => w.failed.load(Relaxed),
+            };
+            if problem {
+                let at = Rect::from_center_size(r.center_top() + vec2(0.0, 26.0), vec2(400.0, 32.0));
+                paint.rect_filled(at, 6.0, Color32::from_black_alpha(220));
+                paint.text(at.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "The map of the wiki cannot be reached", FontId::proportional(14.0), Color32::WHITE);
+                if ui.put(Rect::from_min_max(pos2(at.right() - 100.0, at.top() + 4.0), at.right_bottom() - vec2(6.0, 4.0)), egui::Button::new("Try again")).clicked() {
+                    m.wiki = None;
+                }
+            }
+            let g = paint.layout_no_wrap(wikimap::CREDIT.into(), FontId::proportional(11.0), Color32::from_gray(220));
+            let at = Rect::from_min_size(r.right_bottom() - g.size() - vec2(14.0, 10.0), g.size() + vec2(10.0, 6.0));
+            let link = ui.interact(at, ui.scope_id().with("map credit"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(wikimap::PAGE);
+            paint.rect_filled(at, 4.0, Color32::from_black_alpha(170));
+            paint.galley(at.min + vec2(5.0, 3.0), g, Color32::WHITE);
+            if link.clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(wikimap::PAGE));
+            }
+        }
         if let Some(p) = resp.hover_pos() {
             let [x, y] = from(p).map(|v| v.max(0.0) as u32);
             if z > 5.0 {
                 paint.rect_stroke(tile(x, y), 0.0, egui::Stroke::new(1.0, Color32::from_white_alpha(120)), egui::StrokeKind::Inside);
             }
-            let text = paint.layout_no_wrap(format!("{x}, {y}"), FontId::monospace(12.0), Color32::WHITE);
+            let name = map.area(x, y).map(|a| format!("{x}, {y}  {}", a.name)).unwrap_or_else(|| format!("{x}, {y}"));
+            let text = paint.layout_no_wrap(name.clone(), FontId::monospace(12.0), Color32::WHITE);
             let at = Rect::from_min_size(r.left_bottom() + vec2(6.0, -24.0), text.size() + vec2(10.0, 4.0));
             paint.rect_filled(at, 4.0, Color32::from_black_alpha(170));
-            paint.text(at.center(), Align2::CENTER_CENTER, format!("{x}, {y}"), FontId::monospace(12.0), Color32::WHITE);
-            if resp.clicked() || resp.double_clicked() {
+            paint.text(at.center(), Align2::CENTER_CENTER, name, FontId::monospace(12.0), Color32::WHITE);
+            let name = |r: &Route| if r.name.is_empty() { map.area(r.to.0, r.to.1).map_or("this way", |a| a.name.as_str()) } else { r.name };
+            let tip = match &ways[..] {
+                [] => None,
+                [r] if r.kind.is_empty() => Some(format!("Go to {}", name(r))),
+                [r] => Some(format!("{}: go to {}", r.kind, name(r))),
+                all => {
+                    let mut kinds: Vec<&str> = all.iter().map(|r| if r.kind.is_empty() { name(r) } else { r.kind }).collect();
+                    kinds.dedup();
+                    Some(format!("{}: click to choose from {} places", kinds.join(", "), all.len()))
+                }
+            };
+            if let Some(tip) = tip.filter(|_| m.menu.is_none()) {
+                resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text_at_pointer(tip);
+            }
+            if let Some(why) = unknown {
+                resp.clone().on_hover_text_at_pointer(why);
+            }
+            let now = ui.input(|i| i.time);
+            if !ways.is_empty() && resp.clicked() && now - m.went >= 0.5 {
+                if let [r] = ways[..] {
+                    go = Some(r.to);
+                } else {
+                    m.menu = Some(Menu { pos: p, view: (m.mid, m.zoom, m.level), routes: ways, find: String::new() });
+                }
+            } else if now - m.went < 0.5 {
+                // The second click of a double click is not meant for the new place.
+            } else if resp.clicked() || resp.double_clicked() {
                 let here = map.at(x, y, m.level);
                 if resp.double_clicked() {
                     // The first is what stands there, not the wall behind it.
@@ -467,10 +685,64 @@ impl App {
                 m.picked = Some((x, y, here));
             }
         }
+        if let Some(to) = go {
+            // Back leads here again.
+            let here = pack(m.mid[0] as u32, m.mid[1] as u32, m.level);
+            self.lists.entry(Page::Map).or_default().selected = Some(here);
+            m.at = Some(here);
+            m.menu = None;
+            *open = Some((Page::Map, pack(to.0, to.1, to.2)));
+            m.went = ui.input(|i| i.time);
+        }
         r.size()
     }
 }
 
+/// The menu of a place with several ways. The one that was chosen, and whether it stays open.
+fn choose(ui: &egui::Ui, menu: &mut Menu, map: &Map) -> (Option<routes::Place>, bool) {
+    let (mut to, mut stay) = (None, true);
+    let id = ui.scope_id().with("map ways");
+    let Menu { pos, routes, find, .. } = menu;
+    egui::Popup::new(id, ui.ctx().clone(), *pos, ui.layer_id()).open_bool(&mut stay).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_width(290.0);
+        if routes.len() > 12 {
+            let r = ui.add(egui::TextEdit::singleline(find).hint_text("Find a place").desired_width(f32::INFINITY));
+            if ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+        }
+        let want = find.trim().to_lowercase();
+        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let mut kind = None;
+            for r in routes.iter() {
+                let name = if r.name.is_empty() { map.area(r.to.0, r.to.1).map_or("This way", |a| a.name.as_str()) } else { r.name };
+                if !want.is_empty() && !name.to_lowercase().contains(&want) {
+                    continue;
+                }
+                if kind != Some(r.kind) {
+                    kind = Some(r.kind);
+                    if !r.kind.is_empty() {
+                        ui.label(RichText::new(r.kind).strong());
+                    }
+                }
+                let b = egui::Button::selectable(false, name).truncate().min_size(vec2(ui.available_width(), 22.0));
+                if ui.add(b).clicked() {
+                    to = Some(r.to);
+                }
+            }
+            if kind.is_none() {
+                ui.label(RichText::new("No place with this name").weak());
+            }
+        });
+        ui.label(RichText::new("Made with the RuneScape Wiki. Some need a quest or a skill.").weak().small());
+    });
+    (to, stay)
+}
+fn at_area(a: &crate::map::Area) -> String {
+    let [w, h] = a.view().1.map(|v| v as u32);
+    format!("Map at {}, {}, {w} x {h} tiles", a.x, a.y)
+}
 /// Typed as 3222, 3240 with the floor behind it if wanted.
 fn numbers(s: &str) -> Option<(u32, u32, u8)> {
     let v: Vec<u32> = s.split([',', ' ']).filter(|p| !p.is_empty()).map(|p| p.parse().ok()).collect::<Option<_>>()?;
