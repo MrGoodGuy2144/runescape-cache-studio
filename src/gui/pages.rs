@@ -681,9 +681,6 @@ impl App {
                     self.compare_with(page, id);
                 }
             }
-            if page == Page::Data(Kind::Object) && ui.button("On the map").on_hover_text("Shows every place where it stands").clicked() {
-                self.find_on_map(data.title.clone(), vec![id]);
-            }
             if !data.json.is_empty() && ui.button("Copy JSON").clicked() {
                 ui.ctx().copy_text(data.json.clone());
                 self.say("Copied", false);
@@ -778,6 +775,11 @@ impl App {
             return None;
         }
         self.users_tabs(ui, page, id, &cache);
+        if self.spots.open && super::spots::Spots::has(page) {
+            let title = data.title.clone();
+            self.spots_list(ui, page, id, &title, &mut d.find);
+            return None;
+        }
         if self.users.open && super::users::Users::has(page) {
             return self.users_list(ui, page, id, &cache, &mut d.find);
         }

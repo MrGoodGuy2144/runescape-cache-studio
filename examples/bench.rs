@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
                     let mut ms: Vec<f32> = (0..25).map(|i| {
                         let t = i as f32 * 0.09;
                         let begin = std::time::Instant::now();
-                        let d = if dots { cloud.at(t) } else { vec![] };
+                        let d = if dots { cloud.at(t, [0.0; 2]) } else { vec![] };
                         let p = an.pose(&s.model, &r, t);
                         std::hint::black_box(s.render_posed(cw, ch, &Camera { zoom, ..Default::default() }, aa, Some(&p), &d));
                         begin.elapsed().as_secs_f32() * 1000.0

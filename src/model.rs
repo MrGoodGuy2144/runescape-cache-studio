@@ -329,6 +329,14 @@ impl Model {
             }
         }
     }
+    /// Places that belong to the character as a whole, such as the ground it runs over, stay
+    /// where they are instead of going up and down with the hips.
+    pub fn free_loose(&mut self) {
+        // Neither of these is moved by what people do.
+        for v in self.verts.iter_mut().filter(|v| matches!(v.bone, 0 | 181) && v.skin.iter().all(|s| s.1 == 0 || s.0 <= 2)) {
+            (v.bone, v.skin) = (0, Default::default());
+        }
+    }
     pub fn recolour(&mut self, colours: &[(u16, u16)], materials: &[(u16, u16)]) {
         for v in &mut self.verts {
             if let Some(c) = colours.iter().find(|c| c.0 == v.hsl) {

@@ -41,6 +41,7 @@ pub struct Colour {
     /// The same as models have it.
     hsl: u16,
 }
+const AURA: u8 = 14;
 /// Archive with the parts of the body.
 const KITS: u32 = 3;
 
@@ -503,7 +504,9 @@ pub fn model(c: &Cache, w: &Wardrobe, l: &Look) -> Result<(Model, Vec<String>)> 
     for p in worn {
         match c.worn_model(p.id, l.woman) {
             Ok(mut m) => {
-                if m.verts.iter().any(|v| v.bone == 0) {
+                if p.slot == AURA {
+                    m.free_loose();
+                } else if m.verts.iter().any(|v| v.bone == 0) {
                     if body.is_none() {
                         let mut all = Model::default();
                         for (i, (_, _, usual)) in PARTS.iter().enumerate() {
@@ -541,6 +544,7 @@ pub fn scene(c: &Cache, w: &Wardrobe, l: &Look, texture: usize) -> Result<(Scene
     let bare = Scene::new(model(c, w, &bare)?.0, Default::default());
     (s.centre, s.radius) = (bare.centre, s.radius.min(bare.radius * 1.15));
     s.floor = 0.0;
+    s.legs = Some(bare.model.into());
     Ok((s, missing))
 }
 /// Standing, walking and running with the weapon that is held.
@@ -593,6 +597,36 @@ mod tests {
             w.put_on(&mut l, p);
             assert_eq!(l.worn.len(), items.len(), "{name}: not everything can be worn together");
         }
+    }
+    /// RSCT_CACHE=folder cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn trails_of_auras() {
+        use crate::{anim::Rest, particles::Cloud, travel::feet};
+        let c = Cache::new(crate::source::open_dir(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").as_ref()).unwrap(), None);
+        let w = Wardrobe::load(&c).unwrap();
+        let run = c.animation(824).unwrap();
+        let mut n = 0;
+        for p in w.pieces.values().filter(|p| p.slot == AURA && c.worn_model(p.id, false).is_ok_and(|m| !m.emitters.is_empty())) {
+            let mut l = Look::default();
+            l.worn.insert(AURA, p.id);
+            let s = scene(&c, &w, &l, 16).unwrap().0;
+            let rest = Rest::new(&s.model);
+            let v = feet(&s, &rest, &run);
+            assert!(v[0] == 0.0 && v[1] < -1600.0, "{} runs to {v:?}", p.name);
+            let cloud = Cloud::new(&s, Some((&run, &rest)));
+            let far = |v| cloud.at(0.3, v).iter().map(|d| d.pos[2]).fold(0.0, f32::max);
+            if s.trail() > 0.0 {
+                assert!(far(v) > 1000.0 && far([0.0; 2]) < 900.0, "{} leaves nothing behind: {} {}", p.name, far(v), far([0.0; 2]));
+            }
+            // Places on the ground stay there.
+            let pose = run.pose(&s.model, &rest, 0.3);
+            for i in s.model.emitters.iter().flat_map(|e| e.at).filter(|i| s.model.verts[*i as usize].bone == 0) {
+                assert_eq!(pose[i as usize].0, s.model.verts[i as usize].pos, "{}", p.name);
+            }
+            n += 1;
+        }
+        assert!(n > 25, "{n}");
     }
     #[test]
     fn events_by_name() {

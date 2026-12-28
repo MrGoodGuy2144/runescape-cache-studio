@@ -16,6 +16,7 @@ pub mod outfit;
 pub mod palette;
 pub mod particles;
 pub mod vfx;
+pub mod places;
 pub mod raster;
 pub mod routes;
 pub mod schema;

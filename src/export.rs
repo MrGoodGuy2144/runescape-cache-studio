@@ -742,6 +742,7 @@ pub struct GifLook {
     pub transparent: bool,
     /// Chosen below the 3D view, with units per second along x and z.
     #[serde(skip)]
+    /// On the spot the speed only tells how fast particles are left behind.
     pub go: (Travel, [f32; 2]),
 }
 impl Default for GifLook {
@@ -798,7 +799,10 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
     let go = if speed == [0.0; 2] || anim.is_none() { Travel::Spot } else { how.go.0 };
     let turn = (how.turn && go != Travel::Past) || anim.is_none();
     let mut length = if turn { how.turn_time(once) } else { once.unwrap_or(crate::particles::LOOP) };
-    let path = (go == Travel::Past).then(|| travel::Path::new(s, cam, 1.0, speed));
+    let path = (go == Travel::Past).then(|| {
+        let more = if particles { s.trail() } else { 0.0 };
+        travel::Path::new(s, cam, 1.0, speed).trailing(speed[0].hypot(speed[1]) * more / how.speed)
+    });
     let mut far = speed.map(|v| v * length);
     let spin = turn && how.spin;
     if let Some(p) = &path {
@@ -819,7 +823,7 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
     let draw = |i: usize, size: usize, aa: usize| {
         let k = i as f32 / n as f32;
         let time = k * length % once.unwrap_or(length) * how.speed;
-        let dots = cloud.as_ref().map(|c| c.at(time)).unwrap_or_default();
+        let dots = cloud.as_ref().map(|c| c.at(time, how.go.1)).unwrap_or_default();
         let turned = Camera { yaw: cam.yaw + if turn { k * std::f32::consts::TAU } else { 0.0 }, ..*cam };
         let turned = match (&path, go) {
             (Some(p), _) => p.camera(&turned, p.from + p.length() * k),

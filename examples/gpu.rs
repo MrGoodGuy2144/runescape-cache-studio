@@ -76,7 +76,7 @@ fn main() -> anyhow::Result<()> {
             for i in 0..30 {
                 let t = 0.5 + i as f32 * 0.05;
                 let begin = Instant::now();
-                let d = cloud.at(t);
+                let d = cloud.at(t, [0.0; 2]);
                 let p = an.as_ref().map(|a| a.pose(&s.model, &r, t));
                 let f = Arc::new(Frame::new(s.clone(), [cw, ch], cam, 4, p.as_deref(), &d, around.clone()));
                 prepare.push(begin.elapsed().as_secs_f32() * 1000.0);

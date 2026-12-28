@@ -55,12 +55,18 @@ const WALK: f32 = TILE / 0.6;
 /// the ground it goes backwards just as fast as the rest should go forwards.
 pub fn feet(s: &Scene, rest: &Rest, a: &dyn Motion) -> [f32; 2] {
     const DT: f32 = 0.02;
+    // Wings, long weapons and what an aura has on the ground are no feet.
+    let own = s.legs.as_ref().map(|m| Rest::new(m));
+    let (model, rest) = (s.legs.as_deref().unwrap_or(&s.model), own.as_ref().unwrap_or(rest));
+    let mut used = vec![false; model.verts.len()];
+    model.parts.iter().flat_map(|p| &p.index).for_each(|i| used[*i as usize] = true);
+    let pose = |t: f32| -> Vec<_> { a.pose(model, rest, t).into_iter().zip(&used).filter(|p| *p.1).map(|p| p.0).collect() };
     let n = ((a.length() / DT) as usize).clamp(1, 60);
     let mut all: Vec<[f32; 2]> = (0..n)
         .into_par_iter()
         .flat_map_iter(|i| {
             let t = (a.length() - DT).max(0.0) * i as f32 / n as f32;
-            let (p, q) = (a.pose(&s.model, rest, t), a.pose(&s.model, rest, t + DT * 0.99));
+            let (p, q) = (pose(t), pose(t + DT * 0.99));
             let (low, high) = p.iter().fold((f32::MAX, f32::MIN), |b, v| (b.0.min(v.0[1]), b.1.max(v.0[1])));
             let near = low + (high - low) * 0.035;
             let touch: Vec<_> = p.iter().zip(&q).filter(|(a, b)| a.0[1] < near && b.0[1] < near).map(|(a, b)| [(b.0[0] - a.0[0]) / DT / 0.99, (b.0[2] - a.0[2]) / DT / 0.99]).collect();
@@ -134,6 +140,11 @@ impl Path {
             (p.from, p.to) = ((a - 1) as f32 * step, (b + 1) as f32 * step);
         }
         p
+    }
+    /// Goes on for so much longer, until what it leaves behind is gone as well.
+    pub fn trailing(mut self, more: f32) -> Self {
+        self.to += more;
+        self
     }
     fn place(&self, x: f32) -> [f32; 2] {
         [0, 1].map(|i| self.way[i] * x + self.side[i])

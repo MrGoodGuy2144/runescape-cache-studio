@@ -386,6 +386,9 @@ mod tests {
                 std::fs::write(std::path::Path::new(&to).with_file_name(name), shot.png().unwrap()).unwrap();
             }
         };
+        // Lava Trail does not change the way, and stays behind.
+        app.dress.next = Some(crate::gui::dress::Next::Item(63447));
+        settle(&mut app, &mut frame);
         for (t, to) in [("across", crate::travel::Travel::Across), ("past", crate::travel::Travel::Past)] {
             app.settings.travel = to;
             app.settings.around.grid = true;
@@ -404,6 +407,8 @@ mod tests {
             assert!(seen.windows(2).filter(|w| w[0].0 != w[1].0).count() > seen.len() / 2, "{t} moves");
             assert_eq!(seen.iter().any(|c| c.1 != [0.0; 2]), t == "past");
             println!("{t}: {:?} per second", app.dress.viewer.pace_now());
+            let v = app.dress.viewer.pace_now();
+            assert!(v[0] == 0.0 && v[1] < -800.0 && app.dress.view.as_ref().unwrap().drift == v, "{v:?}");
         }
         app.settings.travel = Default::default();
         // A file being saved shows how far it is.
@@ -1113,6 +1118,41 @@ mod tests {
         let map = m.map().unwrap();
         assert_eq!(map.area(2912, 9824).unwrap().name, "Taverley Dungeon");
         assert!(map.areas.iter().all(|a| !a.parts.is_empty()));
+        // People can be searched for on the map.
+        h.app.focus_find = true;
+        h.settle();
+        h.key(Key::A, Modifiers::COMMAND);
+        h.frame(vec![Event::Text("abyssal demon".into())]);
+        h.settle();
+        let at = h.look("Abyssal demon", vec![]).0[0];
+        h.press(at, PointerButton::Primary);
+        assert!(h.app.map.pins.len() > 20, "{}", h.app.map.pins.len());
+        // The places of one thing, each a link.
+        let mut seen = vec![];
+        for (page, id) in [("npcs", 496), ("quests", 51), ("items", 556), ("objects", 782)] {
+            h.app.go(Page::parse(page).unwrap(), Some(id));
+            h.settle();
+            if !h.app.spots.open {
+                let at = h.look("On the map 5", vec![]).0;
+                assert_eq!(at.len(), 1, "the number is known without opening it");
+                h.press(at[0], PointerButton::Primary);
+            }
+            let l = h.app.spots.of(h.app.page, id).unwrap();
+            let (first, n) = (l.rows[0].clone(), l.rows.len());
+            assert!(n >= 1);
+            let at = h.look(&first.1, vec![]).0[0];
+            h.press(at, PointerButton::Primary);
+            let m = &h.app.map;
+            assert_eq!((h.app.page, m.mid, m.level, m.pins.len()), (Page::Map, [first.0.0 as f32 + 0.5, first.0.1 as f32 + 0.5], first.0.2, n), "{page}");
+            h.key(Key::ArrowLeft, Modifiers::ALT);
+            assert_eq!(h.app.selected(), Some(id));
+            seen.push(first.1);
+        }
+        assert_eq!(seen[..2], ["Al Kharid", "Varrock"]);
+        // Other pages have no such list, and show their properties.
+        h.app.go(Page::parse("enums").unwrap(), Some(1));
+        h.settle();
+        assert!(h.look("On the map", vec![]).0.is_empty());
         // Links to a place, all floors and all distances.
         h.app.go(Page::Map, Some(crate::gui::map::pack(3200, 3200, 1)));
         h.settle();

@@ -30,6 +30,8 @@ pub struct Scene {
     pub floor: f32,
     /// Kinds of particles its emitters let loose.
     pub sparks: HashMap<u32, std::sync::Arc<Source>>,
+    /// What walks, when the model wears more than that.
+    pub legs: Option<std::sync::Arc<Model>>,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Camera {
@@ -88,13 +90,17 @@ impl Scene {
         // Nothing but particles, such as smoke: look at the place they come from.
         if let (true, Some(e)) = (model.parts.iter().all(|p| p.index.is_empty()), model.emitters.first()) {
             let at = model.verts[e.at[0] as usize].pos;
-            return Self { model, surfaces, centre: at, radius: 400.0, floor: at[1], sparks: HashMap::new() };
+            return Self { model, surfaces, centre: at, radius: 400.0, floor: at[1], sparks: HashMap::new(), legs: None };
         }
-        Self { model, surfaces, centre, radius, floor: lo[1], sparks: HashMap::new() }
+        Self { model, surfaces, centre, radius, floor: lo[1], sparks: HashMap::new(), legs: None }
+    }
+    /// Seconds that particles stay on the ground it has left, at most two.
+    pub fn trail(&self) -> f32 {
+        self.sparks.values().map(|s| s.lasts()).fold(0.0, f32::max).min(2.0)
     }
     /// Another model with the same materials, seen from another place.
     pub fn with(&self, model: Model, centre: [f32; 3], radius: f32) -> Scene {
-        Scene { model, surfaces: self.surfaces.clone(), centre, radius, floor: 0.0, sparks: HashMap::new() }
+        Scene { model, surfaces: self.surfaces.clone(), centre, radius, floor: 0.0, sparks: HashMap::new(), legs: None }
     }
 
     /// The point in the middle of the picture.

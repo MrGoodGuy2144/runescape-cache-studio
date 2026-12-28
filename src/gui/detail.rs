@@ -79,6 +79,8 @@ pub struct View {
     /// Pictures are drawn on another thread, one at a time, so that the window never waits.
     job: Option<Job>,
     pub spin: bool,
+    /// How fast particles are left behind.
+    pub drift: [f32; 2],
     /// Drawing time of a moving picture of the size below in seconds. Zero until known.
     cost: f32,
     /// Place in `SIZES`.
@@ -184,7 +186,7 @@ fn to_colours(i: &Img) -> egui::ColorImage {
 }
 
 /// Everything a picture depends on: camera, size, movement, time, particles, model and backdrop.
-type Key = (Camera, [usize; 2], Option<u32>, u32, bool, usize, u32);
+type Key = (Camera, [usize; 2], Option<u32>, u32, Option<[f32; 2]>, usize, u32);
 
 const MAX_LINES: usize = 4000;
 
@@ -547,7 +549,7 @@ fn card(ctx: &egui::Context) -> Option<Arc<Gpu>> {
 
 impl View {
     pub fn new() -> Self {
-        View { cam: Camera::default(), start: Camera::default(), shown: None, job: None, spin: false, cost: 0.0, size: 0, cloud: Default::default(), card: None, pace: 0.0, card_size: 0 }
+        View { cam: Camera::default(), start: Camera::default(), shown: None, job: None, spin: false, drift: [0.0; 2], cost: 0.0, size: 0, cloud: Default::default(), card: None, pace: 0.0, card_size: 0 }
     }
     /// True while a picture is missing. Moving ones are never finished.
     pub fn busy(&self) -> bool {
@@ -643,12 +645,13 @@ impl View {
         let (k, aa) = if on_card { quality.plan_card(fast, SIZES[self.card_size]) } else { quality.plan(fast, SIZES[self.size]) };
         let px = [size.x * ppp * k, size.y * ppp * k].map(|v| (v as usize).clamp(1, 2400));
         let when = if anim.is_some() || particles { time.to_bits() } else { 0 };
-        let key: Key = (self.cam, px, anim.as_ref().map(|a| a.key()), when, particles, Arc::as_ptr(&s.scene) as usize, stage.version);
+        let key: Key = (self.cam, px, anim.as_ref().map(|a| a.key()), when, particles.then_some(self.drift), Arc::as_ptr(&s.scene) as usize, stage.version);
         // A fine picture nobody wants any more must not hold up moving ones.
         if fast && self.job.as_ref().is_some_and(|j| !j.fast) {
             self.job = None;
         }
         if self.job.is_none() && !self.shown.as_ref().is_some_and(|s| s.key == key && s.aa >= aa) {
+            let drift = self.drift;
             let (s, cam, around, cloud) = (s.clone(), self.cam, stage.backdrop.clone(), self.cloud.clone());
             let scene = s.scene.clone();
             let task = Task::new(ui.ctx(), move || {
@@ -661,7 +664,7 @@ impl View {
                     }
                     let c = known.as_ref().map(|k| k.cloud.clone());
                     drop(known);
-                    c.map(|c| c.at(time)).unwrap_or_default()
+                    c.map(|c| c.at(time, drift)).unwrap_or_default()
                 } else {
                     vec![]
                 };

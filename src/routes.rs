@@ -51,7 +51,7 @@ fn read(text: &'static str) -> Option<Vec<Net>> {
     }
     Some(out)
 }
-fn place(s: &str) -> Option<Place> {
+pub fn place(s: &str) -> Option<Place> {
     let mut v = s.split(',').map(|n| n.trim().parse::<u32>().ok());
     Some((v.next()??, v.next()??, v.next().unwrap_or(Some(0))? as u8))
 }

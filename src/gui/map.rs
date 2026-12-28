@@ -4,6 +4,7 @@ use super::{App, Page, accent};
 use crate::source::data_dir;
 use crate::cache::{Cache, Kind};
 use crate::map::{BELOW, Loc, Map, SIDE, SIZES, SURFACE};
+use crate::places::Places;
 use crate::routes::{self, Route};
 use crate::wikimap::{self, WikiMap};
 use crate::search::Query;
@@ -32,6 +33,15 @@ enum What {
     Area(usize),
     /// Objects with one name, and how many stand on the map.
     Things(Vec<u32>, usize),
+    /// The same for people, monsters and items on the ground.
+    Others(Kind, Vec<u32>, usize),
+}
+/// What to put pins on.
+enum Want {
+    Objects(Vec<u32>),
+    Others(Kind, Vec<u32>),
+    /// These places, and the one to look at first.
+    Places(Vec<routes::Place>, Option<routes::Place>),
 }
 struct Loaded {
     map: Arc<Map>,
@@ -40,6 +50,7 @@ struct Loaded {
     rows: Vec<crate::cache::Row>,
     /// Maps of their own that exist, in the order of their names.
     areas: Vec<usize>,
+    others: Arc<Places>,
 }
 /// The map of the wiki, as soon as it is known which one.
 struct Wiki {
@@ -73,7 +84,7 @@ pub struct MapView {
     pin_task: Option<Task<Result<Vec<(u32, u32, u8)>>>>,
     pin: usize,
     /// Things to look for as soon as the map is there.
-    next: Option<(String, Vec<u32>)>,
+    next: Option<(String, Want)>,
     /// The place last asked for by a link.
     at: Option<u32>,
     pub menu: Option<Menu>,
@@ -141,6 +152,10 @@ impl MapView {
         let ground = if below { y } else { self.mid[1] };
         (SURFACE.contains(&(ground as u32)) && map.squares.contains(&((self.mid[0] / SIDE as f32) as u8, (y / SIDE as f32) as u8))).then_some([self.mid[0], y])
     }
+    fn nearest(&self) -> Option<usize> {
+        let far = |p: &(u32, u32, u8)| ((p.0 as f32 - self.mid[0]).powi(2) + (p.1 as f32 - self.mid[1]).powi(2)) as u64;
+        (0..self.pins.len()).min_by_key(|i| far(&self.pins[*i]))
+    }
     fn show_pin(&mut self, i: usize) {
         self.pin = i;
         if let Some(p) = self.pins.get(i) {
@@ -180,7 +195,7 @@ fn load(c: Arc<Cache>) -> Result<Loaded> {
         let (x, y, level) = match p.what {
             What::At(x, y, level, _) => (x, y, level),
             What::Area(i) => (map.areas[i].x, map.areas[i].y, map.areas[i].level),
-            What::Things(..) => return true,
+            What::Things(..) | What::Others(..) => return true,
         };
         !(level == 0 && (1920..4100).contains(&x) && (2500..4160).contains(&y))
     });
@@ -196,14 +211,35 @@ fn load(c: Arc<Cache>) -> Result<Loaded> {
     for (name, (ids, n)) in by {
         add(&name, What::Things(ids, n));
     }
+    let others = Arc::new(Places::new(&c)?);
+    for kind in [Kind::Npc, Kind::Item] {
+        let mut by: BTreeMap<String, (Vec<u32>, usize)> = BTreeMap::new();
+        for r in c.list(kind)?.iter().filter(|r| !r.name.is_empty()) {
+            let n = others.of(&c, kind, r.id)?.at.len();
+            if n > 0 {
+                let e = by.entry(r.name.clone()).or_default();
+                e.0.push(r.id);
+                e.1 += n;
+            }
+        }
+        for (name, (ids, n)) in by {
+            add(&name, What::Others(kind, ids, n));
+        }
+    }
     let rows = places.iter().map(|p| p.row.clone()).collect();
-    Ok(Loaded { map, places, rows, areas })
+    Ok(Loaded { map, places, rows, areas, others })
 }
 
 impl App {
     /// Shows where objects stand.
+    #[cfg(test)]
     pub(super) fn find_on_map(&mut self, name: String, ids: Vec<u32>) {
-        self.map.next = Some((name, ids));
+        self.map.next = Some((name, Want::Objects(ids)));
+        self.go(Page::Map, None);
+    }
+    /// Pins on these places, looking at one of them or at the nearest.
+    pub(super) fn show_places(&mut self, name: String, all: Vec<routes::Place>, first: Option<routes::Place>) {
+        self.map.next = Some((name, Want::Places(all, first)));
         self.go(Page::Map, None);
     }
 
@@ -243,17 +279,38 @@ impl App {
             if m.pins.is_empty() {
                 self.say(format!("{} does not stand anywhere on the map", m.pin_name), false);
             }
-            // The nearest one first.
-            let near = |p: &(u32, u32, u8)| ((p.0 as f32 - m.mid[0]).powi(2) + (p.1 as f32 - m.mid[1]).powi(2)) as u64;
-            if let Some(i) = (0..m.pins.len()).min_by_key(|i| near(&m.pins[*i])) {
+            if let Some(i) = m.nearest() {
                 m.show_pin(i);
             }
         }
         if let (Some(map), true) = (m.map().cloned(), m.next.is_some()) {
-            let (name, ids) = m.next.take().unwrap();
+            let (name, want) = m.next.take().unwrap();
             m.pin_name = name;
             m.pins.clear();
-            m.pin_task = Some(Task::new(&ctx, move || Ok(map.places(&ids))));
+            m.pin_task = None;
+            match want {
+                Want::Objects(ids) => m.pin_task = Some(Task::new(&ctx, move || Ok(map.places(&ids)))),
+                Want::Others(kind, ids) => {
+                    let (c, others) = (cache.clone(), m.loaded.as_ref().and_then(|l| l.as_ref().ok()).map(|l| l.others.clone()));
+                    m.pin_task = Some(Task::new(&ctx, move || {
+                        let w = others.map_or_else(|| Places::new(&c).map(Arc::new), Ok)?;
+                        let mut all = vec![];
+                        for id in ids {
+                            all.extend(w.of(&c, kind, id)?.at);
+                        }
+                        all.sort();
+                        all.dedup();
+                        Ok(all)
+                    }));
+                }
+                Want::Places(all, first) => {
+                    m.pins = all;
+                    let i = first.and_then(|f| m.pins.iter().position(|p| *p == f)).or_else(|| m.nearest());
+                    if let Some(i) = i {
+                        m.show_pin(i);
+                    }
+                }
+            }
         }
         // A link to a place, also when going back in the history.
         let asked = self.selected();
@@ -340,7 +397,7 @@ impl App {
 
     /// Search, results, and what is on the clicked tile.
     fn map_side(&mut self, ui: &mut egui::Ui, m: &mut MapView, cache: &Arc<Cache>, open: &mut Option<(Page, u32)>) {
-        let r = ui.add(egui::TextEdit::singleline(&mut m.find).hint_text("Find a place or an object").desired_width(f32::INFINITY));
+        let r = ui.add(egui::TextEdit::singleline(&mut m.find).hint_text("Find a place, object, person or item").desired_width(f32::INFINITY));
         if std::mem::take(&mut self.focus_find) {
             r.request_focus();
         }
@@ -394,6 +451,7 @@ impl App {
                         What::At(x, y, ..) => format!("Place at {x}, {y}"),
                         What::Things(_, 1) => "Object, 1 on the map".into(),
                         What::Things(_, n) => format!("Object, {n} on the map"),
+                        What::Others(k, _, n) => format!("{}, {n} {} known", Page::Data(*k).single(), if *n == 1 { "place" } else { "places" }),
                     };
                     if line(ui, &p.row.name, &sub) {
                         chosen = Some((p.row.name.clone(), p.what.clone()));
@@ -437,7 +495,7 @@ impl App {
         } else if text.is_empty() {
             ui.label(RichText::new("Drag the map to move it and turn the mouse wheel to zoom. Click a tile to see what stands there, or the icon of an entrance, a boat, a fairy ring and so on to go where it leads.").weak());
             ui.add_space(6.0);
-            ui.label(RichText::new("People and monsters are not on it: the game's server decides where they are.").weak());
+            ui.label(RichText::new("People and monsters move around, so they are not drawn. Search for one to see where it can be found; most of those places are from the RuneScape Wiki.").weak());
             ui.add_space(8.0);
             ui.label(RichText::new("Dungeons and other maps").strong());
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -456,7 +514,8 @@ impl App {
         match chosen {
             Some((_, What::Area(i))) => m.look_at_area(i),
             Some((_, What::At(x, y, level, tiles))) => m.look_at((x, y, level), 900.0 / tiles),
-            Some((name, What::Things(ids, _))) => m.next = Some((name, ids)),
+            Some((name, What::Things(ids, _))) => m.next = Some((name, Want::Objects(ids))),
+            Some((name, What::Others(k, ids, _))) => m.next = Some((name, Want::Others(k, ids))),
             None => {}
         }
     }

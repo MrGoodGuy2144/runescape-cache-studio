@@ -8,6 +8,7 @@ use crate::raster::Scene;
 use anyhow::{Result, anyhow, bail, ensure};
 
 pub type Vec3 = [f32; 3];
+type Turn = [Vec3; 3];
 /// The game moves particles fifty times a second.
 const TICKS: f32 = 50.0;
 /// Seconds after which the particles of a model without movement repeat.
@@ -90,6 +91,13 @@ impl Source {
         }
         let e = c.entries(crate::core::idx::VFX, kind & 0x7fff)?;
         Ok(Self::New(crate::vfx::Effect::parse(&e.first().ok_or_else(|| anyhow!("empty effect"))?.1)?))
+    }
+    /// Seconds until what is left behind is gone.
+    pub fn lasts(&self) -> f32 {
+        match self {
+            Self::Old(s) => s.life[0].max(s.life[1]) / TICKS,
+            Self::New(e) => e.lasts(),
+        }
     }
     pub fn materials(&self) -> Vec<i32> {
         match self {
@@ -231,18 +239,36 @@ fn effector(d: &[u8]) -> Result<Option<Vec3>> {
     Ok((!near).then_some([push[0], -push[1], push[2]]))
 }
 
-/// Place and direction of an emitter between two steps.
-fn frame(path: &[[Vec3; 3]], step: f32) -> Option<crate::vfx::Frame> {
-    let (a, b, k) = (step as usize % path.len(), (step as usize + 1) % path.len(), step.fract());
-    // From the last step to the first it may jump.
-    let k = if b < a { 0.0 } else { k };
-    let c: [Vec3; 3] = std::array::from_fn(|i| std::array::from_fn(|j| path[a][i][j] * (1.0 - k) + path[b][i][j] * k));
+/// Right, up and back as columns, from the triangle of an emitter.
+fn axes(c: &[Vec3; 3]) -> Option<Turn> {
     let to = |i: usize, j: usize| -> Vec3 { std::array::from_fn(|x| c[j][x] - c[i][x]) };
     let x = unit(to(1, 2))?;
     let y = unit(cross(to(0, 1), to(0, 2)))?;
     let z = cross(x, y);
+    Some(std::array::from_fn(|i| [x[i], y[i], z[i]]))
+}
+/// How an effect sits on the triangle of its emitter: before anything moves it is only tilted
+/// so that its up is where the triangle looks, whichever corner comes first.
+fn seat(c: &[Vec3; 3]) -> Turn {
+    let Some(own) = axes(c) else { return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
+    let [a, b, d] = own.map(|r| r[1]);
+    let tilted = if b < -0.9999 {
+        [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]
+    } else {
+        let k = 1.0 / (1.0 + b);
+        [[1.0 - a * a * k, a, -a * d * k], [-a, b, -d], [-a * d * k, d, 1.0 - d * d * k]]
+    };
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|n| own[n][i] * tilted[n][j]).sum()))
+}
+/// Place and direction of an emitter between two steps.
+fn frame(path: &[[Vec3; 3]], seat: &Turn, step: f32) -> Option<crate::vfx::Frame> {
+    let (a, b, k) = (step as usize % path.len(), (step as usize + 1) % path.len(), step.fract());
+    // From the last step to the first it may jump.
+    let k = if b < a { 0.0 } else { k };
+    let c: [Vec3; 3] = std::array::from_fn(|i| std::array::from_fn(|j| path[a][i][j] * (1.0 - k) + path[b][i][j] * k));
+    let own = axes(&c)?;
     let pos = std::array::from_fn(|i| (c[0][i] + c[1][i] + c[2][i]) / 3.0);
-    Some(crate::vfx::Frame { turn: std::array::from_fn(|i| [x[i], y[i], z[i]]), pos })
+    Some(crate::vfx::Frame { turn: std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|n| own[i][n] * seat[n][j]).sum())), pos })
 }
 
 fn cross(a: Vec3, b: Vec3) -> Vec3 {
@@ -266,10 +292,15 @@ impl Dice {
     }
 }
 
+/// An emitter: its kind, how the effect sits on it and where it is at each step of the round.
+struct From {
+    kind: std::sync::Arc<Source>,
+    seat: Turn,
+    path: Vec<[Vec3; 3]>,
+}
 /// All particles of a model during one round of its movement.
 pub struct Cloud {
-    /// Kind, and where the emitter is at each step of the round.
-    from: Vec<(std::sync::Arc<Source>, Vec<[Vec3; 3]>)>,
+    from: Vec<From>,
     /// Length of the round in ticks, and ticks per step.
     ticks: usize,
     step: usize,
@@ -281,14 +312,14 @@ impl Cloud {
         let on: Vec<(&Emitter, _)> = s.model.emitters.iter().filter_map(|e| Some((e, s.sparks.get(&e.kind)?.clone()))).collect();
         // Only the corners of the emitters have to be moved.
         let few = Model { verts: on.iter().flat_map(|e| e.0.at.map(|i| s.model.verts[i as usize])).collect(), ..Default::default() };
-        let mut from: Vec<_> = on.iter().map(|(_, k)| (k.clone(), vec![])).collect();
+        let mut from: Vec<_> = on.iter().map(|(e, k)| From { kind: k.clone(), seat: seat(&e.at.map(|i| s.model.verts[i as usize].pos)), path: vec![] }).collect();
         if from.is_empty() {
             return Self { from, ticks, step };
         }
         for t in 0..if anim.is_some() { ticks.div_ceil(step) } else { 1 } {
             let pose = anim.map(|(a, r)| a.pose(&few, r, (t * step) as f32 / TICKS));
             for (n, (e, _)) in on.iter().enumerate() {
-                from[n].1.push(std::array::from_fn(|k| match &pose {
+                from[n].path.push(std::array::from_fn(|k| match &pose {
                     None => few.verts[n * 3 + k].pos,
                     Some(p) if p.len() == few.verts.len() => p[n * 3 + k].0,
                     // Some movements know their own model only.
@@ -298,16 +329,17 @@ impl Cloud {
         }
         Self { from, ticks, step }
     }
-    /// The particles at a time in seconds, in any order.
-    pub fn at(&self, seconds: f32) -> Vec<Sprite> {
+    /// The particles at a time in seconds, in any order. Those that are not bound to the model
+    /// are left behind when it goes over the ground with this speed.
+    pub fn at(&self, seconds: f32, speed: [f32; 2]) -> Vec<Sprite> {
         let now = (seconds * TICKS).rem_euclid(self.ticks as f32);
         let mut out = vec![];
-        for (n, (k, path)) in self.from.iter().enumerate() {
-            let k = match &**k {
+        for (n, From { kind, seat, path }) in self.from.iter().enumerate() {
+            let k = match &**kind {
                 Source::Old(k) => k,
                 Source::New(e) => {
-                    let at = |t: f32| frame(path, (t * TICKS).rem_euclid(self.ticks as f32) / self.step as f32);
-                    e.sprites(n as u64, now / TICKS, self.ticks as f32 / TICKS, &at, MOST, &mut out);
+                    let at = |t: f32| frame(path, seat, (t * TICKS).rem_euclid(self.ticks as f32) / self.step as f32);
+                    e.sprites(n as u64, now / TICKS, self.ticks as f32 / TICKS, &at, speed, MOST, &mut out);
                     continue;
                 }
             };
@@ -319,7 +351,11 @@ impl Cloud {
                 let many = (dice.within(k.rate) + dice.next()) as usize;
                 for _ in 0..many.min(MOST) {
                     let age = now - tick as f32 - dice.next();
-                    out.extend(k.born(&mut dice, corners, age).filter(|s| s.colour[3] > 0.004 && s.size[0] > 0.0));
+                    let gone = speed.map(|v| v * age / TICKS);
+                    out.extend(k.born(&mut dice, corners, age).filter(|s| s.colour[3] > 0.004 && s.size[0] > 0.0).map(|mut s| {
+                        (s.pos[0], s.pos[2]) = (s.pos[0] - gone[0], s.pos[2] - gone[1]);
+                        Sprite { sort: s.pos, ..s }
+                    }));
                 }
                 if out.len() > MOST {
                     return out;
@@ -349,12 +385,30 @@ mod tests {
     #[test]
     fn repeats_and_ends() {
         let tri = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
-        let c = Cloud { from: vec![(Source::Old(light()).into(), vec![tri])], ticks: 200, step: 1 };
-        let a = c.at(1.0);
+        let c = Cloud { from: vec![From { kind: Source::Old(light()).into(), seat: seat(&tri), path: vec![tri] }], ticks: 200, step: 1 };
+        let a = c.at(1.0, [0.0; 2]);
         // Two each tick for thirty ticks.
         assert!((30..110).contains(&a.len()), "{}", a.len());
-        assert_eq!(a, c.at(1.0 + LOOP));
-        assert_ne!(a, c.at(1.02));
+        assert_eq!(a, c.at(1.0 + LOOP, [0.0; 2]));
+        assert_ne!(a, c.at(1.02, [0.0; 2]));
         assert!(a.iter().all(|s| s.colour.iter().all(|c| (0.0..=1.0).contains(c)) && s.pos.iter().all(|p| p.abs() < 40.0 * 41.0)));
+        // Left behind on the way.
+        let b = c.at(1.0, [0.0, -1000.0]);
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(&b).all(|(a, b)| a.pos[0] == b.pos[0] && b.pos[2] >= a.pos[2]) && b.iter().any(|s| s.pos[2] > 300.0));
+    }
+    /// Back stays back, whichever corner comes first, and goes along with the triangle.
+    #[test]
+    fn effects_sit_straight() {
+        let near = |a: &Turn, b: Turn| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-4);
+        let still = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        // Snowy Footsteps, Aurora Trail, Bees.
+        for c in [[[-40.0, 29.0, -40.0], [0.0, 29.0, 40.0], [40.0, 29.0, -40.0]], [[8.0, 5.0, -5.0], [0.0, 5.0, -18.0], [-8.0, 5.0, -5.0]], [[0.0, 1.0, -2.0], [-1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]] {
+            let s = seat(&c);
+            assert!(near(&frame(&[c], &s, 0.0).unwrap().turn, still));
+            // A quarter turn to the side.
+            let side = c.map(|[x, y, z]| [z, y, -x]);
+            assert!(near(&frame(&[side], &s, 0.0).unwrap().turn, [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]));
+        }
     }
 }

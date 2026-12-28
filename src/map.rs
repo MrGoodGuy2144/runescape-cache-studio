@@ -160,6 +160,10 @@ impl Area {
             _ => ([self.x as f32 + 0.5, self.y as f32 + 0.5], [300.0; 2]),
         }
     }
+    /// How large it is.
+    pub fn tiles(&self) -> u64 {
+        self.parts.iter().map(|(_, p)| (p[2] - p[0] + 1) as u64 * (p[3] - p[1] + 1) as u64).sum()
+    }
     pub fn has(&self, x: u32, y: u32) -> bool {
         self.parts.iter().any(|(_, p)| (p[0]..=p[2]).contains(&x) && (p[1]..=p[3]).contains(&y))
     }
@@ -367,16 +371,8 @@ impl Map {
         if !matches!(l.shape, 9..=11 | 22) { [1, 1] } else if l.turn & 1 != 0 { [h, w] } else { [w, h] }
     }
     /// Every place some objects stand, as x, y and level.
-    pub fn places(&self, ids: &[u32]) -> Vec<(u32, u32, u8)> {
-        let list: Vec<_> = self.squares.iter().copied().collect();
-        let mut out: Vec<_> = list
-            .into_par_iter()
-            .flat_map_iter(|(x, y)| once(&self.c, (x, y)).into_iter().filter(|l| ids.contains(&l.id)).map(move |l| (x as u32 * 64 + l.x as u32, y as u32 * 64 + l.y as u32, l.level)))
-            .collect();
-        // Row by row, so that the next one is mostly near.
-        out.sort_by_key(|p| (p.2, p.1 / 256, p.0, p.1));
-        out.dedup();
-        out
+    pub fn places(&self, ids: &[u32]) -> Vec<Place> {
+        places(&self.c, ids).unwrap_or_default()
     }
     /// The icon marks an entrance or exit.
     pub fn is_way(&self, l: &Label) -> bool {
@@ -446,8 +442,7 @@ impl Map {
     }
     /// The dungeon or other map of its own that shows a place; the smallest when there are several.
     pub fn area(&self, x: u32, y: u32) -> Option<&Area> {
-        let size = |a: &Area| a.parts.iter().map(|(_, p)| (p[2] - p[0] + 1) as u64 * (p[3] - p[1] + 1) as u64).sum::<u64>();
-        self.areas.iter().filter(|a| a.has(x, y)).min_by_key(|a| size(a))
+        self.areas.iter().filter(|a| a.has(x, y)).min_by_key(|a| a.tiles())
     }
     /// A part of the map, `scale` pixels for each tile.
     pub fn picture(&self, from: [u32; 2], tiles: [u32; 2], level: u8, scale: usize, p: &Progress) -> Result<Img> {
@@ -656,6 +651,18 @@ impl Map {
     }
 }
 
+/// Everywhere these objects stand.
+pub fn places(c: &Cache, ids: &[u32]) -> Result<Vec<Place>> {
+    let list: Vec<(u8, u8)> = c.table(idx::MAPS)?.files.iter().filter(|f| f.1.entries.contains(&3)).map(|(k, _)| ((k & 127) as u8, (k >> 7) as u8)).collect();
+    let mut out: Vec<_> = list
+        .into_par_iter()
+        .flat_map_iter(|(x, y)| once(c, (x, y)).into_iter().filter(|l| ids.contains(&l.id)).map(move |l| (x as u32 * 64 + l.x as u32, y as u32 * 64 + l.y as u32, l.level)))
+        .collect();
+    // Row by row, so that the next one is mostly near.
+    out.sort_by_key(|p| (p.2, p.1 / 256, p.0, p.1));
+    out.dedup();
+    Ok(out)
+}
 /// The objects of a square on the floors where they are seen, without keeping it.
 fn once(c: &Cache, (x, y): (u8, u8)) -> Vec<Loc> {
     let Ok(all) = c.entries_once(idx::MAPS, x as u32 | (y as u32) << 7) else { return vec![] };
@@ -740,7 +747,7 @@ fn scene(c: &Cache, d: &[u8]) -> Option<Img> {
     let id = r.var32().ok()?;
     c.sprite(id).ok()?.into_iter().find(|i| i.w > 0 && i.h > 0)
 }
-fn sign(d: &[u8]) -> Result<Sign> {
+pub fn sign(d: &[u8]) -> Result<Sign> {
     let mut r = Reader::new(d);
     let mut s = Sign { colour: [255; 3], ..Default::default() };
     loop {
@@ -789,7 +796,7 @@ fn sign(d: &[u8]) -> Result<Sign> {
     s.sprite = s.sprite.filter(|s| *s != 0xffff);
     Ok(s)
 }
-fn areas(list: &[(u32, Vec<u8>)]) -> Vec<Area> {
+pub fn areas(list: &[(u32, Vec<u8>)]) -> Vec<Area> {
     let one = |d: &[u8]| -> Result<Area> {
         let mut r = Reader::new(d);
         r.string()?;

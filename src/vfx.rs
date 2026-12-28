@@ -139,6 +139,8 @@ struct Layer {
     /// So many in so many seconds.
     count: f32,
     during: f32,
+    /// So many on so long a way.
+    path: [f32; 2],
     life: [f32; 2],
     pace: [f32; 2],
     start: [f32; 2],
@@ -168,7 +170,7 @@ impl Layer {
         r.take(3)?;
         let (place, speed) = (Shape::read(r)?, Shape::read(r)?);
         let (count, during) = (r.f32()?, r.f32()?);
-        r.take(8)?;
+        let path = [r.f32()?, r.f32()?];
         let (life, pace) = ([r.f32()?, r.f32()?], [r.f32()?, r.f32()?]);
         r.take(4)?;
         let numbers = [delay, whole, count, during, life[0], life[1], pace[0], pace[1]];
@@ -192,6 +194,7 @@ impl Layer {
             speed,
             count,
             during,
+            path,
             life,
             pace,
             start: [0.0; 2],
@@ -233,7 +236,22 @@ impl Layer {
     }
 
     /// When particles are born, spread evenly so that a round of `round` seconds repeats.
-    fn births(&self, round: f32) -> Vec<f32> {
+    /// `way` is how far it has come at even steps of the round.
+    fn births(&self, round: f32, way: &[f32]) -> Vec<f32> {
+        let mut all = self.timed(round);
+        let far = way.last().copied().unwrap_or(0.0);
+        if self.path[0] > 0.0 && self.path[1] > 0.0 && far > 0.0 {
+            let n = (far / self.path[1] * self.path[0]).round().min(5000.0) as usize;
+            all.extend((0..n).map(|i| {
+                let to = far * (i as f32 + 0.5) / n as f32;
+                let b = way.partition_point(|w| *w < to).clamp(1, way.len() - 1);
+                let part = (to - way[b - 1]) / (way[b] - way[b - 1]).max(1e-6);
+                self.delay + (b as f32 - 1.0 + part) / (way.len() - 1) as f32 * round
+            }));
+        }
+        all
+    }
+    fn timed(&self, round: f32) -> Vec<f32> {
         if self.count <= 0.0 {
             return vec![];
         }
@@ -369,20 +387,43 @@ impl Effect {
         let layers = (0..n).map(|_| Layer::read(&mut r)).collect::<Result<_>>()?;
         Ok(Self { name, layers })
     }
+    /// Seconds until what is left behind is gone.
+    pub fn lasts(&self) -> f32 {
+        self.layers.iter().filter(|l| !l.haze && !l.bound).map(|l| l.life[0].max(l.life[1])).fold(0.0, f32::max)
+    }
     pub fn materials(&self) -> impl Iterator<Item = i32> + '_ {
         self.layers.iter().filter(|l| !l.haze).map(|l| l.material)
     }
     /// All particles at a time. `at` tells where the thing is at any time of the round; None
     /// while it cannot be seen.
-    pub fn sprites(&self, seed: u64, now: f32, round: f32, at: &dyn Fn(f32) -> Option<Frame>, most: usize, out: &mut Vec<Sprite>) {
+    /// `speed` is how fast the thing goes over the ground, along x and z.
+    pub fn sprites(&self, seed: u64, now: f32, round: f32, at: &dyn Fn(f32) -> Option<Frame>, speed: [f32; 2], most: usize, out: &mut Vec<Sprite>) {
         let Some(here) = at(now) else { return };
+        let mut way = vec![0.0];
+        if self.layers.iter().any(|l| l.path[0] > 0.0) {
+            const STEPS: usize = 48;
+            // Not quite to the end, where it may jump back to the start.
+            let mut last = at(0.0).map(|f| f.pos);
+            for i in 1..=STEPS {
+                let next = at(round * i as f32 / STEPS as f32 * 0.98).map(|f| f.pos);
+                let step = last.zip(next).map_or(0.0, |(a, b)| {
+                    let go = |i: usize, v: f32| b[i] - a[i] + v * round / STEPS as f32;
+                    [go(0, speed[0]), go(1, 0.0), go(2, speed[1])].iter().map(|x| x * x).sum::<f32>().sqrt()
+                });
+                way.push(way[i - 1] + step);
+                last = next;
+            }
+        }
         for (n, l) in self.layers.iter().enumerate().filter(|l| !l.1.haze) {
             let oldest = l.life[0].max(l.life[1]).min(60.0);
-            for (i, b) in l.births(round).into_iter().enumerate() {
+            for (i, b) in l.births(round, &way).into_iter().enumerate() {
                 // The same one of this round and of those before, as long as it lives.
                 let mut age = (now - b).rem_euclid(round);
                 while age <= oldest && out.len() < most {
-                    if let Some(born) = at(now - age) {
+                    if let Some(mut born) = at(now - age) {
+                        // It has gone on since then.
+                        born.pos[0] -= speed[0] * age;
+                        born.pos[2] -= speed[1] * age;
                         let mut d = Dice(seed << 40 | (n as u64) << 32 | i as u64);
                         out.extend(l.one(&mut d, age, &born, &here).filter(|s| s.colour[3] > 0.004 && s.size.iter().all(|s| *s > 0.0)));
                     }
@@ -410,6 +451,35 @@ mod tests {
         assert!((v[2] + 1.0).abs() < 0.01, "{v:?}");
         assert_eq!(euler([0.0; 3]), STILL);
     }
+    /// Some layers count by the way, not by the time.
+    #[test]
+    fn along_the_way() {
+        let b = |path, way: &[f32]| layer(path).births(2.0, way);
+        assert!(b([50.0, 1024.0], &[0.0]).is_empty() && b([0.0, 1024.0], &[0.0, 1024.0]).is_empty());
+        let even = b([4.0, 1024.0], &[0.0, 1024.0, 2048.0]);
+        assert_eq!(even, [0.125, 0.375, 0.625, 0.875, 1.125, 1.375, 1.625, 1.875]);
+        // Nothing while it stands still in the first half.
+        assert!(b([4.0, 1024.0], &[0.0, 0.0, 2048.0]).iter().all(|t| (1.0..2.0).contains(t)));
+    }
+    /// What is left behind goes back with the ground, what is bound stays.
+    #[test]
+    fn left_behind() {
+        for (bound, back) in [(false, 1000.0), (true, 0.0)] {
+            let e = Effect { name: String::new(), layers: vec![Layer { bound, ..layer([10.0, 1000.0]) }] };
+            let mut all = vec![];
+            e.sprites(0, 0.5, 1.0, &|_| Some(Frame { turn: STILL, pos: [0.0, 20.0, 0.0] }), [0.0, -1000.0], 6000, &mut all);
+            assert_eq!(all.len(), 10);
+            let far = all.iter().map(|s| s.pos[2]).fold(0.0, f32::max);
+            assert!(all.iter().all(|s| s.pos[1] == 20.0 && s.pos[2] >= 0.0) && (far - back).abs() < 150.0, "{far}");
+        }
+    }
+    fn layer(path: [f32; 2]) -> Layer {
+        let point = Shape { kind: 0, hull: false, pos: [0.0; 3], turn: STILL, size: [0.0; 3] };
+        Layer {
+            face: Face::Camera, glow: false, haze: false, bound: false, material: 1, tiles: [1, 1], delay: 0.0, whole: 1.0, pos: [0.0; 3], turn: STILL, place: point.clone(), speed: point,
+            count: 0.0, during: 1.0, path, life: [1.0; 2], pace: [0.0; 2], start: [0.0; 2], angle: None, colour: None, even: true, size: [10.0; 4], grow: None, lift: None, away: None, pull: None, film: None,
+        }
+    }
     /// RSCT_CACHE=folder cargo test -- --ignored
     #[test]
     #[ignore]
@@ -421,7 +491,7 @@ mod tests {
             let (mut glow, mut dark, mut n) = ([0.0; 3], 0.0, 0.0);
             for t in 0..40 {
                 let mut all = vec![];
-                e.sprites(0, t as f32 * 0.1, 4.0, &|_| Some(Frame { turn: STILL, pos: [0.0; 3] }), 6000, &mut all);
+                e.sprites(0, t as f32 * 0.1, 4.0, &|_| Some(Frame { turn: STILL, pos: [0.0; 3] }), [0.0; 2], 6000, &mut all);
                 for s in all {
                     if s.glow {
                         (0..3).for_each(|i| glow[i] += s.colour[i] * s.colour[3]);

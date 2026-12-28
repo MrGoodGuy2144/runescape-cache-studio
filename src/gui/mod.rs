@@ -5,6 +5,7 @@ mod find;
 mod map;
 mod pair;
 mod playlists;
+mod spots;
 mod users;
 mod viewer;
 mod pages;
@@ -375,6 +376,7 @@ pub struct App {
     before: Option<PathBuf>,
     before_task: Option<Task<Result<Option<PathBuf>>>>,
     users: users::Users,
+    spots: spots::Spots,
     pair: pair::Pair,
     map: map::MapView,
     /// The chosen list of music, and the one that is playing.
@@ -480,6 +482,7 @@ impl App {
             before: None,
             before_task: None,
             users: Default::default(),
+            spots: Default::default(),
             pair: Default::default(),
             map: Default::default(),
             playlist: None,
@@ -510,6 +513,7 @@ impl App {
         self.lists.clear();
         self.search.reset();
         self.users.reset();
+        self.spots.reset();
         self.pair = Default::default();
         self.map = Default::default();
         self.dress = Default::default();
@@ -611,6 +615,7 @@ impl App {
             || self.stage.busy()
             || self.search.busy()
             || self.users.busy()
+            || self.spots.busy()
             || self.pair.busy()
             || self.map.busy()
             || self.dress.busy()

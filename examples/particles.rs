@@ -28,7 +28,7 @@ fn main() -> anyhow::Result<()> {
         };
         let s = c.scene(m, 256);
         let begin = std::time::Instant::now();
-        let dots = Cloud::new(&s, None).at(v.get(1).copied().unwrap_or(1.0));
+        let dots = Cloud::new(&s, None).at(v.get(1).copied().unwrap_or(1.0), [0.0; 2]);
         println!("{x}: {} sources, {} particles, {:.1} ms", s.model.emitters.len(), dots.len(), begin.elapsed().as_secs_f32() * 1000.0);
         let i = s.render_posed(w, h, &Camera { zoom: v.get(2).copied().unwrap_or(0.8), yaw: v.get(3).copied().unwrap_or(0.45), ..Default::default() }, 2, None, &dots);
         for y in 0..h {

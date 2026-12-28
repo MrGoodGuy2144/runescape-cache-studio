@@ -55,6 +55,8 @@ pub enum Command {
     Show { kind: String, id: u32 },
     /// List what uses something: items, npcs, objects, models, sprites, sounds, music and so on
     Used { kind: String, id: u32 },
+    /// List the places in the world of an item, npc, object or quest
+    Where { kind: String, id: u32 },
     /// Save a picture of the world map
     Map {
         out: PathBuf,
@@ -194,6 +196,16 @@ pub fn run(a: Args) -> Result<()> {
         Command::Show { kind: k, id } => {
             let k = kind(&k)?;
             println!("{}", serde_json::to_string_pretty(&c.readable(k, c.config(k, id)?))?);
+        }
+        Command::Where { kind: k, id } => {
+            let k = kind(&k)?;
+            if !crate::places::has(k) {
+                return Err(anyhow!("only items, npcs, objects and quests have places"));
+            }
+            let w = crate::places::Places::new(&c)?;
+            for p in w.of(&c, k, id)?.at {
+                println!("{},{},{}\t{}", p.0, p.1, p.2, w.name(p));
+            }
         }
         Command::Used { kind: k, id } => {
             let p = crate::gui::Page::parse(&k).ok_or_else(|| anyhow!("unknown kind {k:?}"))?;

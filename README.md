@@ -32,12 +32,14 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   and "Newest" shows what was added to the game last.
 - **World map:** every surface, cave and floor drawn from the game's map files, with the names and icons of the game.
   Move and zoom it, find places and objects by name, step through every place where an object stands, and click a
-  tile to see and open what is on it. Any part can be saved as a picture. People and monsters are not on it, because
-  the game's server decides where they are. A list of over 700 dungeons and other maps takes you to each of them, and
+  tile to see and open what is on it. Any part can be saved as a picture. People and monsters are not drawn on it, but can be searched for. A list of over 700 dungeons and other maps takes you to each of them, and
   one button switches between the surface and the caves below it, and a click on the icon of an entrance
   goes through it. The icons of transport, such as ships, fairy rings, lodestones and gliders, open a menu of the places
   they lead to. The game does not store most of those routes, so they come from a list made with the RuneScape Wiki. With another you see the detailed map of the
   [RuneScape Wiki](https://runescape.wiki/w/RuneScape:Map) instead (CC BY-NC-SA 3.0, needs a connection the first time).
+- **On the map:** items, NPCs, objects and quests have a list of every known place where they are, and each is a link to
+  the map. Objects and quests come from the game's files. The game stores only few places of NPCs, so most of those, and
+  the items on the ground, are from the [RuneScape Wiki](https://runescape.wiki) (`src/places.txt`, CC BY-NC-SA 3.0).
 - **Interfaces:** the game's windows, menus and bars put together from their parts, in the game's own fonts. Search for any
   text in them, and click a part to see its sprite, model or text. Things the game fills in while it runs are missing.
 - **Used by:** what uses an item, model, sprite, sound and so on, from quests to interfaces.
@@ -63,7 +65,7 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   is part of the program; guesses are marked.
 - **Save models** as GLB (Blender, also with bones and one or all of its animations), STL (3D printing), a
   picture or a looping GIF. The gear next to the save menu, or the settings, have the file type (PNG, WebP or JPG), shape, size up to 5000 pixels and background of
-  pictures, and the frames per second, size, quality, speed, turning (the camera or the model) and transparent background of GIFs. Sparks, smoke and glows of models are shown too, and can be switched off.
+  pictures, and the frames per second, size, quality, speed, turning (the camera or the model) and transparent background of GIFs. Sparks, smoke and glows of models are shown too, and can be switched off. Trails of auras stay behind on the ground when the character walks or runs.
   The quality of the view can be set from fast to best. The graphics card draws it (OpenGL 3.3 or
   OpenGL ES 3); without a suitable one the processor draws the same pictures, only slower.
 - **Music:** all titled tracks with a player and your own playlists. Save as OGG, FLAC or WAV with tags.

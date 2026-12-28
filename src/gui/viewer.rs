@@ -296,12 +296,19 @@ impl Viewer {
         // Where the feet are hard to read, the name helps.
         let name = self.own.iter().find(|x| x.1 == anim.id).map_or("", |x| x.0.as_str());
         let feet = match name {
+            // Only what is worn is seen, without any feet.
+            "" if self.look > 0 && anim.id == 819 => Pace::Walk.speed([0.0; 2]),
+            "" if self.look > 0 && anim.id == 824 => Pace::Run.speed([0.0; 2]),
             n if n.starts_with("Stand") => [0.0; 2],
             "Walk" if feet == [0.0; 2] => Pace::Walk.speed(feet),
             "Run" if feet == [0.0; 2] => Pace::Run.speed(feet),
             _ => feet,
         };
         pace.speed(feet)
+    }
+    /// The same for what it leaves behind, also while it runs on the spot.
+    fn drift(&self, settings: &Settings) -> [f32; 2] {
+        self.speed(if self.travel == Travel::Spot { Pace::Feet } else { settings.pace })
     }
     #[cfg(test)]
     pub fn pace_now(&self) -> [f32; 2] {
@@ -323,7 +330,8 @@ impl Viewer {
             (self.travel, self.gone, self.along) = (to, [0.0; 2], f32::MIN);
         }
         (view.cam.aim, view.cam.ground, view.cam.wide) = ([0.0; 2], [0.0; 2], false);
-        if to == Travel::Spot || self.act.is_some() {
+        let trails = settings.particles && !s.scene.sparks.is_empty();
+        if (to == Travel::Spot && !trails) || self.act.is_some() {
             return;
         }
         if let Some(r) = take(&mut self.feet_task) {
@@ -336,7 +344,7 @@ impl Viewer {
             self.feet_task = Some(Task::new(ui.ctx(), move || Ok((key, travel::feet(&s.scene, &s.rest, &*a)))));
         }
         let v = self.speed(settings.pace);
-        if v == [0.0; 2] {
+        if v == [0.0; 2] || to == Travel::Spot {
             return;
         }
         if to == Travel::Across {
@@ -345,7 +353,7 @@ impl Viewer {
             self.gone = [0, 1].map(|i| (self.gone[i] + v[i] * time).rem_euclid(unit));
             view.cam.ground = self.gone;
         } else {
-            let p = Path::new(&s.scene, &view.cam, wide, v);
+            let p = Path::new(&s.scene, &view.cam, wide, v).trailing(if trails { v[0].hypot(v[1]) * s.scene.trail() } else { 0.0 });
             self.along += v[0].hypot(v[1]) * time;
             if self.along > p.to {
                 self.along = p.from;
@@ -374,6 +382,7 @@ impl Viewer {
         let step = if self.playing { dt * self.speed } else { 0.0 } + std::mem::take(&mut self.pulled);
         self.go_on(ui, c, page, &s, view, ui.available_width() / height.max(1.0), step, stage, settings);
         let lively = settings.particles && !s.scene.sparks.is_empty();
+        view.drift = self.drift(settings);
         if lively && pose.is_none() {
             self.clock = (self.clock + dt) % crate::particles::LOOP;
         }
@@ -624,7 +633,8 @@ impl Viewer {
         let pose = move |s: &Shown| anim.as_ref().map(|a| a.pose(&s.scene.model, &s.rest, time));
         let motion = self.motion();
         let (particles, look) = (set.particles, set.picture);
-        let gif = export::GifLook { go: (self.travel, self.speed(set.pace)), ..set.gif };
+        let gif = export::GifLook { go: (self.travel, self.drift(set)), ..set.gif };
+        let drift = self.drift(set);
         // As they are at this moment.
         let still = self.motion();
         let clock = if still.is_some() { self.time } else { self.clock };
@@ -661,7 +671,7 @@ impl Viewer {
             Save::Picture => (
                 look.kind.ext(),
                 Box::new(move |_| {
-                    let dots = if particles { Cloud::new(&s.scene, still.as_deref().map(|a| (a, &*s.rest))).at(clock) } else { vec![] };
+                    let dots = if particles { Cloud::new(&s.scene, still.as_deref().map(|a| (a, &*s.rest))).at(clock, drift) } else { vec![] };
                     export::picture(&s.scene, pose(&s).as_deref(), &dots, &cam, look, back, &around)
                 }),
             ),

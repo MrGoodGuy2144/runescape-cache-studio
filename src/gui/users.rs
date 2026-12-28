@@ -68,14 +68,20 @@ impl App {
             return;
         }
         self.users.update(ui.ctx(), cache);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let n = match (&self.users.all, &self.users.models) {
                 (_, m) if page == Page::Textures => m.as_ref().and_then(|m| m.as_ref().ok()).map(|m| m.get(&id).map_or(0, Vec::len)),
                 (Some(Ok(u)), _) => Some(u.of(page, id).len()),
                 _ => None,
             };
-            ui.selectable_value(&mut self.users.open, false, "Properties");
-            ui.selectable_value(&mut self.users.open, true, n.map_or("Used by".into(), |n| format!("Used by {n}"))).on_hover_text("Everything in the game data that points at this");
+            let mine = self.spots.open && super::spots::Spots::has(page);
+            if ui.selectable_label(!self.users.open && !mine, "Properties").clicked() {
+                (self.users.open, self.spots.open) = (false, false);
+            }
+            if ui.selectable_label(self.users.open && !mine, n.map_or("Used by".into(), |n| format!("Used by {n}"))).on_hover_text("Everything in the game data that points at this").clicked() {
+                (self.users.open, self.spots.open) = (true, false);
+            }
+            self.spots_tab(ui, page, id, cache);
         });
     }
 
