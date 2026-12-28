@@ -73,6 +73,12 @@ impl Img {
                             o.px[i + c] = (s[c] / s[3]) as u8;
                         }
                         o.px[i + 3] = (s[3] / 4) as u8;
+                    } else {
+                        // Not seen, but mixed into what is next to it when drawn: black would give that a dark edge.
+                        for c in 0..3 {
+                            let at = |dx, dy| self.px[((y * 2 + dy) * self.w + x * 2 + dx) * 4 + c] as u32;
+                            o.px[i + c] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4) as u8;
+                        }
                     }
                 }
             }
@@ -266,5 +272,13 @@ mod tests {
         let c = bc_colours(&[0, 0xf8, 0x1f, 0], true);
         assert_eq!((c[0], c[1]), ([255, 0, 0, 255], [0, 0, 255, 255]));
         assert_eq!(bc_alpha(&[200, 100, 1, 0, 0, 0, 0, 0])[..2], [100, 200]);
+    }
+    #[test]
+    fn half_keeps_the_colour_of_what_is_not_seen() {
+        let mut i = Img::new(4, 2);
+        i.px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| *p = [90, 120, 40, 0]);
+        i.px[3] = 200;
+        let h = i.half();
+        assert_eq!((h.w, h.h, h.px), (2, 1, vec![90, 120, 40, 50, 90, 120, 40, 0]));
     }
 }

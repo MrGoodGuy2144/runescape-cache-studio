@@ -3,9 +3,10 @@ use super::{Program, Target, Tex, cube, upload};
 use crate::backdrop::Sky;
 use crate::image2d::Img;
 use crate::raster::Surface;
-use crate::world::{Air, Block, Corner, Form, How, Mesh, Spot, TILE, World};
+use crate::world::{Air, Block, Corner, Form, How, Mat, Mesh, Show, Skin, Spot, TILE, World};
 use anyhow::{Result, anyhow};
 use eframe::glow::{self, Context, HasContext, PixelUnpackData};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,8 +17,7 @@ use std::time::{Duration, Instant};
 pub struct Look {
     pub world: Arc<World>,
     pub blocks: Vec<Arc<Block>>,
-    /// Show people and monsters as well.
-    pub people: bool,
+    pub show: Show,
     pub eye: [f32; 3],
     /// From north to east, and up.
     pub yaw: f32,
@@ -31,13 +31,19 @@ pub struct Look {
     pub size: [usize; 2],
     pub samples: i32,
     pub shadows: bool,
+    /// What the shadows are drawn around, the eye unless that is high above.
+    pub mid: [f32; 3],
+    /// How far away things still have a shadow.
+    pub shade: f32,
+    /// People and things move.
+    pub idle: bool,
     pub seconds: f32,
     /// The picture is wanted as an image as well.
     pub keep: bool,
 }
 impl Look {
     fn spots(&self) -> impl Iterator<Item = &Spot> {
-        self.blocks.iter().flat_map(|b| b.spots.iter().chain(b.people.iter().filter(|_| self.people)))
+        self.blocks.iter().flat_map(|b| b.spots(self.show))
     }
     /// Ahead, to the right and up.
     pub fn axes(yaw: f32, pitch: f32) -> [[f32; 3]; 3] {
@@ -120,7 +126,7 @@ impl Street {
 /// A mesh on the card.
 struct Held {
     vao: glow::VertexArray,
-    buffers: [glow::Buffer; 2],
+    buffers: Vec<glow::Buffer>,
 }
 struct State {
     model: Program,
@@ -137,7 +143,10 @@ struct State {
     surfaces: HashMap<i32, Option<Arc<Surface>>>,
     heaven: Option<(Arc<Sky>, Tex)>,
     target: Option<Target>,
-    shadow: Option<Shadow>,
+    /// Fine ones close by, and coarse ones as far as wanted.
+    shadows: [Option<Shadow>; 2],
+    /// Where the bones of all that moves are, four numbers in each point.
+    bones: Tex,
     max_samples: i32,
     smooth: f32,
 }
@@ -145,23 +154,63 @@ unsafe impl Send for State {}
 struct Shadow {
     frame: glow::Framebuffer,
     texture: Tex,
-    /// Where it was drawn, and for how many things.
-    at: Option<([i32; 3], usize, bool, [f32; 3])>,
+    /// Where it was drawn, for how many things, and how far.
+    at: Option<([i32; 3], usize, [bool; 3], [f32; 3], u32)>,
     rows: [[f32; 4]; 3],
+    /// Only what stands still, when something moves.
+    still: Option<(glow::Framebuffer, Tex)>,
 }
 /// Pixels along a side of the picture of the shadows, and how far they reach.
 const DARK: i32 = 4096;
 /// Small plants are left out behind this.
 const DETAIL: f32 = TILE * 80.0;
-const REACH: f32 = TILE * 28.0;
+pub const REACH: f32 = TILE * 28.0;
+/// Nobody sees farther away whether something moves.
+const LIVELY: f32 = TILE * 45.0;
+/// Bones in a row of their picture.
+const ROW: usize = 340;
+/// People of one kind do not all do the same at the same time.
+const BEATS: u32 = 6;
+fn beat(s: &Spot) -> u32 {
+    if !s.form.mesh.alive {
+        return 0;
+    }
+    ((s.mat[0][3] / TILE) as u32).wrapping_mul(7).wrapping_add((s.mat[2][3] / TILE) as u32 * 13) % BEATS
+}
+/// Where the bones of something begin.
+type Lively = HashMap<(*const Form, u32), f32>;
+/// An empty picture of depths.
+unsafe fn depths(gl: &Context) -> Result<(glow::Framebuffer, Tex)> {
+    unsafe {
+        let (frame, texture) = (gl.create_framebuffer().map_err(|e| anyhow!(e))?, gl.create_texture().map_err(|e| anyhow!(e))?);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, DARK, DARK, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, PixelUnpackData::Slice(None));
+        for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE), (glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE), (glow::TEXTURE_COMPARE_FUNC, glow::LEQUAL)] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+        }
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(frame));
+        gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(texture), 0);
+        gl.draw_buffers(&[glow::NONE]);
+        gl.read_buffer(glow::NONE);
+        if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+            return Err(anyhow!("no picture for the shadows"));
+        }
+        Ok((frame, texture))
+    }
+}
 
 /// All places of one form.
 struct Many<'a> {
     form: &'a Arc<Form>,
-    mats: Vec<&'a crate::world::Mat>,
+    /// And where the bones of each of them begin, or -1.
+    mats: Vec<(&'a Mat, f32)>,
     near: f32,
 }
-fn gather<'a>(spots: impl Iterator<Item = &'a Spot>, seen: impl Fn(&Spot) -> Option<f32>) -> Vec<Many<'a>> {
+fn base(lively: &Lively, s: &Spot) -> f32 {
+    if s.form.moves.is_none() || lively.is_empty() { -1.0 } else { lively.get(&(Arc::as_ptr(&s.form), beat(s))).copied().unwrap_or(-1.0) }
+}
+fn gather<'a>(spots: impl Iterator<Item = &'a Spot>, lively: &Lively, seen: impl Fn(&Spot) -> Option<f32>) -> Vec<Many<'a>> {
     let mut at: HashMap<*const Form, usize> = HashMap::new();
     let mut out: Vec<Many> = vec![];
     for s in spots {
@@ -170,7 +219,7 @@ fn gather<'a>(spots: impl Iterator<Item = &'a Spot>, seen: impl Fn(&Spot) -> Opt
             out.push(Many { form: &s.form, mats: vec![], near: f32::MAX });
             out.len() - 1
         });
-        out[i].mats.push(&s.mat);
+        out[i].mats.push((&s.mat, base(lively, s)));
         out[i].near = out[i].near.min(d);
     }
     out
@@ -180,10 +229,10 @@ impl State {
     unsafe fn new(gl: &Context) -> Result<Self> {
         unsafe {
             let smooth = if gl.supported_extensions().iter().any(|e| e.ends_with("texture_filter_anisotropic")) { gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT).clamp(1.0, 8.0) } else { 1.0 };
-            let inputs = ["pos", "normal", "uv", "colour", "m0", "m1", "m2"];
+            let inputs = ["pos", "normal", "uv", "colour", "m0", "m1", "m2", "base", "rest", "rest_side", "bones", "share"];
             Ok(Self {
-                model: Program::new(gl, VERTEX, MODEL, &inputs, &["eye", "ahead", "right", "up", "lens", "range", "sun", "around", "way", "fog", "reach", "textured", "tinted", "see_through", "cutoff", "cover", "kind", "seconds", "tex", "dark", "s0", "s1", "s2", "shaded"])?,
-                dark: Program::new(gl, DARK_VERTEX, DARK_PIXEL, &inputs, &["s0", "s1", "s2", "tex", "cutoff"])?,
+                model: Program::new(gl, &[BEND, VERTEX].concat(), MODEL, &inputs, &["eye", "ahead", "right", "up", "lens", "range", "sun", "around", "way", "fog", "reach", "textured", "tinted", "see_through", "cutoff", "cover", "kind", "seconds", "tex", "dark", "s0", "s1", "s2", "shaded", "glow", "light", "f0", "f1", "f2", "wide", "darker", "skeletons"])?,
+                dark: Program::new(gl, &[BEND, DARK_VERTEX].concat(), DARK_PIXEL, &inputs, &["s0", "s1", "s2", "tex", "cutoff", "skeletons"])?,
                 sky: Program::new(gl, super::LAST_VERTEX, SKY, &[], &["sky_tex", "has", "ahead", "right", "up", "lens", "fog"])?,
                 show: Program::new(gl, super::LAST_VERTEX, SHOW, &[], &["picture"])?,
                 empty: gl.create_vertex_array().map_err(|e| anyhow!(e))?,
@@ -195,7 +244,8 @@ impl State {
                 surfaces: HashMap::new(),
                 heaven: None,
                 target: None,
-                shadow: None,
+                shadows: [None, None],
+                bones: gl.create_texture().map_err(|e| anyhow!(e))?,
                 max_samples: gl.get_parameter_i32(glow::MAX_SAMPLES).max(1),
                 smooth,
             })
@@ -230,7 +280,7 @@ impl State {
                 let k = meshes.contains(m);
                 if !k {
                     gl.delete_vertex_array(h.vao);
-                    h.buffers.into_iter().for_each(|b| gl.delete_buffer(b));
+                    h.buffers.iter().for_each(|b| gl.delete_buffer(*b));
                 }
                 k
             });
@@ -264,7 +314,7 @@ impl State {
         unsafe {
             let new = || gl.create_buffer().map_err(|e| anyhow!(e));
             let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
-            let buffers = [new()?, new()?];
+            let mut buffers = vec![new()?, new()?];
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffers[0]));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, std::slice::from_raw_parts(m.corners.as_ptr().cast(), size_of_val(&m.corners[..])), glow::STATIC_DRAW);
@@ -275,6 +325,16 @@ impl State {
                 gl.enable_vertex_attrib_array(i);
                 gl.vertex_attrib_pointer_f32(i, n, kind, norm, each, at);
             }
+            if !m.skin.is_empty() {
+                let b = new()?;
+                buffers.push(b);
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(b));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, std::slice::from_raw_parts(m.skin.as_ptr().cast(), size_of_val(&m.skin[..])), glow::STATIC_DRAW);
+                for (i, n, kind, norm, at) in [(8, 3, glow::FLOAT, false, 0), (9, 4, glow::BYTE, true, 12), (10, 4, glow::UNSIGNED_SHORT, false, 16), (11, 4, glow::UNSIGNED_BYTE, true, 24)] {
+                    gl.enable_vertex_attrib_array(i);
+                    gl.vertex_attrib_pointer_f32(i, n, kind, norm, size_of::<Skin>() as i32, at);
+                }
+            }
             self.held.insert(m, Held { vao, buffers });
         }
         Ok(true)
@@ -284,14 +344,23 @@ impl State {
         let Some(h) = self.held.get(&(m as *const Mesh)) else { return false };
         unsafe {
             gl.bind_vertex_array(Some(h.vao));
+            match first {
+                Some(n) => {
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.places));
+                    gl.enable_vertex_attrib_array(7);
+                    gl.vertex_attrib_pointer_f32(7, 1, glow::FLOAT, false, 52, (n * 52 + 48) as i32);
+                    gl.vertex_attrib_divisor(7, 1);
+                }
+                None => {
+                    gl.disable_vertex_attrib_array(7);
+                    gl.vertex_attrib_1_f32(7, -1.0);
+                }
+            }
             for i in 0..3u32 {
                 match first {
                     Some(n) => {
-                        if i == 0 {
-                            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.places));
-                        }
                         gl.enable_vertex_attrib_array(4 + i);
-                        gl.vertex_attrib_pointer_f32(4 + i, 4, glow::FLOAT, false, 48, (n * 48 + i as usize * 16) as i32);
+                        gl.vertex_attrib_pointer_f32(4 + i, 4, glow::FLOAT, false, 52, (n * 52 + i as usize * 16) as i32);
                         gl.vertex_attrib_divisor(4 + i, 1);
                     }
                     None => {
@@ -308,8 +377,11 @@ impl State {
         let mut firsts = vec![];
         let mut data: Vec<f32> = vec![];
         for m in all {
-            firsts.push(data.len() / 12);
-            m.mats.iter().for_each(|m| data.extend(m.as_flattened()));
+            firsts.push(data.len() / 13);
+            for (m, base) in &m.mats {
+                data.extend(m.as_flattened());
+                data.push(*base);
+            }
         }
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.places));
@@ -318,12 +390,48 @@ impl State {
         firsts
     }
 
-    /// The world from the sun. Drawn again only after some steps.
-    unsafe fn shade(&mut self, gl: &Context, l: &Look, until: Instant) -> Result<bool> {
+    /// Brings the bones of everything close by to the card.
+    unsafe fn enliven(&mut self, gl: &Context, l: &Look) -> Lively {
         let step = TILE * 4.0;
-        let at = l.eye.map(|v| (v / step).round() as i32);
-        let count = l.blocks.len();
-        if self.shadow.as_ref().is_some_and(|s| s.at == Some((at, count, l.people, l.air.way))) {
+        let mid = l.mid.map(|v| (v / step).round() * step);
+        let mut seen = HashSet::new();
+        let list: Vec<(&Arc<Form>, u32)> = l.spots().filter(|s| s.form.moves.is_some()).filter(|s| {
+            let d: [f32; 3] = std::array::from_fn(|i| s.centre[i] - mid[i]);
+            dot(d, d) < (LIVELY + s.radius).powi(2)
+        }).map(|s| (&s.form, beat(s))).filter(|(f, b)| seen.insert((Arc::as_ptr(f), *b))).collect();
+        let bones: Vec<Vec<Mat>> = list.par_iter().map(|(f, b)| f.moves.as_ref().map_or(vec![], |m| m.bones(l.seconds, *b as f32 / BEATS as f32))).collect();
+        let (mut at, mut data) = (Lively::new(), Vec::<f32>::new());
+        for ((f, b), all) in list.iter().zip(&bones) {
+            let first = data.len() / 12;
+            if first + all.len() > ROW * 2000 {
+                break;
+            }
+            data.extend(all.as_flattened().as_flattened());
+            at.insert((Arc::as_ptr(f), *b), first as f32);
+        }
+        if data.is_empty() {
+            return at;
+        }
+        let rows = data.len().div_ceil(ROW * 12);
+        data.resize(rows * ROW * 12, 0.0);
+        unsafe {
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.bones));
+            for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+            }
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA32F as i32, ROW as i32 * 3, rows as i32, 0, glow::RGBA, glow::FLOAT, PixelUnpackData::Slice(Some(super::bytes(&data))));
+        }
+        at
+    }
+
+    /// The world from the sun. What stands still is drawn again only after some steps.
+    unsafe fn shade(&mut self, gl: &Context, l: &Look, until: Instant, wide: bool, lively: &Lively) -> Result<bool> {
+        let (reach, step, least, deep) = if wide { (l.shade, TILE * 16.0, 250.0, l.shade * 1.3 + TILE * 30.0) } else { (REACH, TILE * 4.0, 40.0, TILE * 60.0) };
+        let at = l.mid.map(|v| (v / step).round() as i32);
+        let key = (at, l.blocks.len(), [l.show.people, l.show.quest, !lively.is_empty()], l.air.way, reach as u32);
+        let known = self.shadows[wide as usize].as_ref().is_some_and(|s| s.at == Some(key));
+        if known && lively.is_empty() {
             return Ok(true);
         }
         let mid = at.map(|v| v as f32 * step);
@@ -335,54 +443,69 @@ impl State {
         };
         let right = unit(cross(if ahead[1].abs() > 0.95 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }, ahead));
         let up = cross(ahead, right);
-        let deep = TILE * 60.0;
         let row = |a: [f32; 3], r: f32| [a[0] / r, a[1] / r, a[2] / r, -dot(a, mid) / r];
-        let rows = [row(right, REACH), row(up, REACH), row(ahead, deep)];
-        let spots = l.spots();
+        let rows = [row(right, reach), row(up, reach), row(ahead, deep)];
         let close = |c: [f32; 3], r: f32| {
             let d = std::array::from_fn(|i| c[i] - mid[i]);
-            dot(d, right).abs() < REACH + r && dot(d, up).abs() < REACH + r && dot(d, ahead).abs() < deep
+            dot(d, right).abs() < reach + r && dot(d, up).abs() < reach + r && dot(d, ahead).abs() < deep
         };
-        let many = gather(spots, |s| (close(s.centre, s.radius) && s.radius > 40.0).then_some(0.0));
-        let meshes: Vec<&Mesh> = l.blocks.iter().flat_map(|b| &b.meshes).filter(|m| close(std::array::from_fn(|i| (m.low[i] + m.high[i]) / 2.0), (0..3).map(|i| m.high[i] - m.low[i]).fold(0.0, f32::max))).collect();
-        let mut all = true;
+        let near = |s: &Spot| (close(s.centre, s.radius) && s.radius > least).then_some(0.0);
         unsafe {
-            for m in meshes.iter().copied().chain(many.iter().map(|m| &m.form.mesh)) {
-                all &= self.hold(gl, m, until)?;
+            if self.shadows[wide as usize].is_none() {
+                let (frame, texture) = depths(gl)?;
+                self.shadows[wide as usize] = Some(Shadow { frame, texture, at: None, rows, still: None });
             }
-            if self.shadow.is_none() {
-                let (frame, texture) = (gl.create_framebuffer().map_err(|e| anyhow!(e))?, gl.create_texture().map_err(|e| anyhow!(e))?);
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, DARK, DARK, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, PixelUnpackData::Slice(None));
-                for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE), (glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE), (glow::TEXTURE_COMPARE_FUNC, glow::LEQUAL)] {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+            let mut all = true;
+            if !known {
+                let many = gather(l.spots(), lively, |s| near(s).filter(|_| base(lively, s) < 0.0));
+                let meshes: Vec<&Mesh> = l.blocks.iter().flat_map(|b| b.meshes(l.show)).filter(|m| !(wide && m.small)).filter(|m| close(std::array::from_fn(|i| (m.low[i] + m.high[i]) / 2.0), (0..3).map(|i| m.high[i] - m.low[i]).fold(0.0, f32::max))).collect();
+                for m in meshes.iter().copied().chain(many.iter().map(|m| &m.form.mesh)) {
+                    all &= self.hold(gl, m, until)?;
                 }
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(frame));
-                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(texture), 0);
-                gl.draw_buffers(&[glow::NONE]);
-                gl.read_buffer(glow::NONE);
-                self.shadow = Some(Shadow { frame, texture, at: None, rows });
-                if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
-                    return Err(anyhow!("no picture for the shadows"));
+                let s = self.shadows[wide as usize].as_mut().ok_or_else(|| anyhow!("no shadows"))?;
+                (s.rows, s.at) = (rows, all.then_some(key));
+                if !lively.is_empty() && s.still.is_none() {
+                    s.still = Some(depths(gl)?);
+                }
+                let into = s.still.as_ref().filter(|_| !lively.is_empty()).map_or(s.frame, |s| s.0);
+                self.cast(gl, into, true, &rows, &meshes, &many);
+            }
+            if !lively.is_empty() {
+                let many = gather(l.spots(), lively, |s| near(s).filter(|_| base(lively, s) >= 0.0));
+                for m in &many {
+                    self.hold(gl, &m.form.mesh, until)?;
+                }
+                if let Some((from, into)) = self.shadows[wide as usize].as_ref().and_then(|s| Some((s.still.as_ref()?.0, s.frame))) {
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(from));
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(into));
+                    gl.blit_framebuffer(0, 0, DARK, DARK, 0, 0, DARK, DARK, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+                    self.cast(gl, into, false, &rows, &[], &many);
                 }
             }
-            let firsts = self.places(gl, &many);
-            let s = self.shadow.as_mut().ok_or_else(|| anyhow!("no shadows"))?;
-            (s.rows, s.at) = (rows, all.then_some((at, count, l.people, l.air.way)));
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(s.frame));
+            Ok(all)
+        }
+    }
+    unsafe fn cast(&self, gl: &Context, into: glow::Framebuffer, new: bool, rows: &[[f32; 4]; 3], meshes: &[&Mesh], many: &[Many]) {
+        unsafe {
+            let firsts = self.places(gl, many);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(into));
             gl.viewport(0, 0, DARK, DARK);
             gl.depth_mask(true);
-            gl.clear(glow::DEPTH_BUFFER_BIT);
+            if new {
+                gl.clear_depth_f32(1.0);
+                gl.clear(glow::DEPTH_BUFFER_BIT);
+            }
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LESS);
             gl.enable(glow::POLYGON_OFFSET_FILL);
             gl.polygon_offset(2.0, 4.0);
             let p = &self.dark;
             gl.use_program(Some(p.id));
-            for (n, r) in ["s0", "s1", "s2"].into_iter().zip(&rows) {
+            for (n, r) in ["s0", "s1", "s2"].into_iter().zip(rows) {
                 gl.uniform_4_f32_slice(p.at(n), r);
             }
             gl.uniform_1_i32(p.at("tex"), 0);
+            gl.uniform_1_i32(p.at("skeletons"), 3);
             gl.active_texture(glow::TEXTURE0);
             for (m, first, n) in meshes.iter().map(|m| (*m, None, 1)).chain(many.iter().zip(&firsts).map(|(m, f)| (&m.form.mesh, Some(*f), m.mats.len()))) {
                 if !self.take(gl, m, first) {
@@ -391,7 +514,7 @@ impl State {
                 for q in m.patches.iter().filter(|q| q.how == How::Solid) {
                     let s = self.surfaces.get(&q.material).and_then(|s| s.as_ref());
                     let cut = s.filter(|s| s.material.alpha == 1).and_then(|s| Some((s, self.textures.get(&Arc::as_ptr(s))?)));
-                    gl.uniform_1_f32(self.dark.at("cutoff"), cut.map_or(-1.0, |c| c.0.material.cutoff as f32 / 255.0));
+                    gl.uniform_1_f32(p.at("cutoff"), cut.map_or(-1.0, |c| c.0.material.cutoff as f32 / 255.0));
                     if let Some((_, t)) = cut {
                         gl.bind_texture(glow::TEXTURE_2D, Some(*t));
                     }
@@ -400,7 +523,6 @@ impl State {
             }
             gl.disable(glow::POLYGON_OFFSET_FILL);
         }
-        Ok(all)
     }
 
     /// Whether something is still missing.
@@ -425,9 +547,10 @@ impl State {
                 (z > -r && z < l.far + r && (x.abs() * lens[0] - z) / sx < r && (y.abs() * lens[1] - z) / sy < r).then_some(z)
             };
             let spots = l.spots();
-            let mut many = gather(spots, |s| seen(s.centre, s.radius).filter(|z| s.radius / z.max(1.0) > l.wide * if *z < DETAIL { 0.0022 } else { 0.006 }));
+            let lively = if l.idle { self.enliven(gl, l) } else { Lively::new() };
+            let mut many = gather(spots, &lively, |s| seen(s.centre, s.radius).filter(|z| s.radius / z.max(1.0) > l.wide * if *z < DETAIL { 0.0022 } else { 0.006 }));
             many.sort_by(|a, b| a.near.total_cmp(&b.near));
-            let mut meshes: Vec<(f32, &Mesh)> = l.blocks.iter().flat_map(|b| &b.meshes).filter_map(|m| {
+            let mut meshes: Vec<(f32, &Mesh)> = l.blocks.iter().flat_map(|b| b.meshes(l.show)).filter_map(|m| {
                 let c = std::array::from_fn(|i| (m.low[i] + m.high[i]) / 2.0);
                 let r = (0..3).map(|i| (m.high[i] - m.low[i]).powi(2)).sum::<f32>().sqrt() / 2.0;
                 seen(c, r).filter(|z| !m.small || z - r < DETAIL).map(|z| (z, m))
@@ -437,8 +560,15 @@ impl State {
             for m in meshes.iter().map(|m| m.1).chain(many.iter().map(|m| &m.form.mesh)) {
                 more |= !self.hold(gl, m, until)?;
             }
+            let wide = l.shadows && l.shade > REACH;
             if l.shadows {
-                more |= !self.shade(gl, l, until)?;
+                more |= !self.shade(gl, l, until, false, &lively)?;
+            }
+            if wide {
+                more |= !self.shade(gl, l, until, true, &Lively::new())?;
+            } else if let Some(s) = self.shadows[1].take() {
+                gl.delete_framebuffer(s.frame);
+                gl.delete_texture(s.texture);
             }
             let samples = l.samples.clamp(1, self.max_samples);
             let size = l.size.map(|v| v as i32);
@@ -481,11 +611,16 @@ impl State {
             gl.uniform_1_i32(p.at("tex"), 0);
             gl.uniform_1_i32(p.at("dark"), 1);
             gl.uniform_1_i32(p.at("shaded"), l.shadows as i32);
-            gl.active_texture(glow::TEXTURE1);
-            if let Some(s) = self.shadow.as_ref().filter(|_| l.shadows) {
-                gl.bind_texture(glow::TEXTURE_2D, Some(s.texture));
-                for (n, r) in ["s0", "s1", "s2"].into_iter().zip(&s.rows) {
-                    gl.uniform_4_f32_slice(p.at(n), r);
+            gl.uniform_1_i32(p.at("wide"), wide as i32);
+            gl.uniform_1_i32(p.at("skeletons"), 3);
+            gl.uniform_1_i32(p.at("darker"), 4);
+            for (s, unit, names) in [(&self.shadows[0], glow::TEXTURE1, ["s0", "s1", "s2"]), (&self.shadows[1], glow::TEXTURE4, ["f0", "f1", "f2"])] {
+                if let Some(s) = s.as_ref().filter(|_| l.shadows) {
+                    gl.active_texture(unit);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(s.texture));
+                    for (n, r) in names.into_iter().zip(&s.rows) {
+                        gl.uniform_4_f32_slice(p.at(n), r);
+                    }
                 }
             }
             gl.active_texture(glow::TEXTURE0);
@@ -504,6 +639,7 @@ impl State {
                         gl.bind_texture(glow::TEXTURE_2D, Some(t.copied().unwrap_or(self.white)));
                         gl.uniform_1_i32(p.at("textured"), t.is_some() as i32);
                         gl.uniform_1_f32(p.at("tinted"), s.map_or(0.0, |s| if mesh.alive { s.material.tint } else { s.material.still }));
+                        gl.uniform_1_i32(p.at("glow"), m.is_some_and(|m| m.glow) as i32);
                         gl.uniform_1_i32(p.at("see_through"), m.is_some_and(|m| m.alpha == 2) as i32);
                         gl.uniform_1_f32(p.at("cutoff"), cut.map_or(-1.0, |m| m.cutoff as f32 / 255.0));
                         gl.uniform_1_i32(p.at("kind"), match q.how { How::Solid => 0, How::Fading => 1, How::Glass => 2, How::Water => 3 });
@@ -512,7 +648,16 @@ impl State {
                         if smooth {
                             gl.enable(glow::SAMPLE_ALPHA_TO_COVERAGE);
                         }
+                        // Light comes on top of what is behind it and hides nothing.
+                        let light = q.how == How::Glass && m.is_some_and(|m| m.adds);
+                        if light {
+                            gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE, glow::ZERO, glow::ONE);
+                        }
+                        gl.uniform_1_i32(p.at("light"), light as i32);
                         gl.draw_elements_instanced(glow::TRIANGLES, q.count as i32, glow::UNSIGNED_INT, q.first as i32 * 4, *n as i32);
+                        if light {
+                            gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ZERO, glow::ONE);
+                        }
                         if smooth {
                             gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE);
                         }
@@ -580,36 +725,68 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// Moves a corner with its bones, for everything that has some.
+const BEND: &str = "
+in float base; in vec3 rest; in vec4 rest_side; in vec4 bones; in vec4 share;
+uniform sampler2D skeletons;
+void bend(inout vec4 p, inout vec3 n) {
+    vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0);
+    for (int i = 0; i < 4; i++) if (share[i] > 0.0) {
+        int k = int(base + bones[i] + 0.5);
+        ivec2 at = ivec2(k % 340 * 3, k / 340);
+        a += texelFetch(skeletons, at, 0) * share[i];
+        b += texelFetch(skeletons, at + ivec2(1, 0), 0) * share[i];
+        c += texelFetch(skeletons, at + ivec2(2, 0), 0) * share[i];
+    }
+    vec4 r = vec4(rest, 1.0);
+    p = vec4(dot(a, r), dot(b, r), dot(c, r), 1.0);
+    n = vec3(dot(a.xyz, rest_side.xyz), dot(b.xyz, rest_side.xyz), dot(c.xyz, rest_side.xyz));
+}";
 const VERTEX: &str = "
 in vec3 pos; in vec4 normal; in vec2 uv; in vec4 colour; in vec4 m0; in vec4 m1; in vec4 m2;
-uniform vec3 eye, ahead, right, up; uniform vec2 lens, range; uniform vec4 s0, s1, s2;
-out vec2 at; out vec4 tint; out vec3 side; out vec3 place; out vec3 shadow; out float ground;
+uniform vec3 eye, ahead, right, up; uniform vec2 lens, range; uniform vec4 s0, s1, s2, f0, f1, f2;
+out vec2 at; out vec4 tint; out vec3 side; out vec3 place; out vec3 shadow; out vec3 wider; out float ground;
 void main() {
     vec4 p = vec4(pos, 1.0);
+    vec3 n = normal.xyz;
+    if (base >= 0.0) bend(p, n);
     vec3 q = vec3(dot(m0, p), dot(m1, p), dot(m2, p));
-    side = vec3(dot(m0.xyz, normal.xyz), dot(m1.xyz, normal.xyz), dot(m2.xyz, normal.xyz));
+    side = vec3(dot(m0.xyz, n), dot(m1.xyz, n), dot(m2.xyz, n));
     place = q - eye;
     float z = dot(place, ahead);
     gl_Position = vec4(dot(place, right) * lens.x, dot(place, up) * lens.y, (z * (range.y + range.x) - 2.0 * range.x * range.y) / (range.y - range.x), z);
     shadow = vec3(dot(s0, vec4(q, 1.0)), dot(s1, vec4(q, 1.0)), dot(s2, vec4(q, 1.0)));
+    wider = vec3(dot(f0, vec4(q, 1.0)), dot(f1, vec4(q, 1.0)), dot(f2, vec4(q, 1.0)));
     at = uv; tint = colour; ground = normal.w;
 }";
 const MODEL: &str = "
-in vec2 at; in vec4 tint; in vec3 side; in vec3 place; in vec3 shadow; in float ground;
-uniform sampler2D tex; uniform highp sampler2DShadow dark;
-uniform float tinted; uniform int textured, see_through, cover, kind, shaded; uniform float cutoff, seconds;
+in vec2 at; in vec4 tint; in vec3 side; in vec3 place; in vec3 shadow; in vec3 wider; in float ground;
+uniform sampler2D tex; uniform highp sampler2DShadow dark, darker; uniform int wide;
+uniform float tinted; uniform int glow, textured, see_through, cover, kind, shaded, light; uniform float cutoff, seconds;
 uniform vec3 sun, around, way, fog; uniform vec2 reach;
 out vec4 result;
+float soft(highp sampler2DShadow map, vec3 at) {
+    vec3 p = at * 0.5 + 0.5;
+    float s = 0.0;
+    for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) s += texture(map, vec3(p.xy + vec2(x, y) * 0.0003, p.z - 0.0004));
+    return s / 9.0;
+}
+// How much of one picture of the shadows counts here: it ends softly.
+float part(vec3 at) {
+    return abs(at.z) > 0.999 ? 0.0 : 1.0 - clamp((max(abs(at.x), abs(at.y)) - 0.85) / 0.13, 0.0, 1.0);
+}
 float lit() {
     if (shaded == 0) return 1.0;
-    float edge = max(abs(shadow.x), abs(shadow.y));
-    if (edge > 0.98 || abs(shadow.z) > 0.999) return 1.0;
-    vec3 p = shadow * 0.5 + 0.5;
-    float s = 0.0;
-    for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) s += texture(dark, vec3(p.xy + vec2(x, y) * 0.0003, p.z - 0.0004));
-    return mix(s / 9.0, 1.0, clamp((edge - 0.85) / 0.13, 0.0, 1.0));
+    float near = part(shadow), s = 1.0;
+    if (near < 1.0 && wide == 1) {
+        float far = part(wider);
+        if (far > 0.0) s = mix(1.0, soft(darker, wider), far);
+    }
+    return near > 0.0 ? mix(s, soft(dark, shadow), near) : s;
 }
 void main() {
+    // Sheets that face straight down have no back: the game puts them where only a click should find something.
+    if (kind == 0 && cutoff < 0.0 && ground < 0.25 && place.y < 0.0 && normalize(side + vec3(0.0, 1e-5, 0.0)).y < -0.99) discard;
     vec4 c = tint;
     vec2 q = at;
     // Before anything is left out, after which the neighbours are not known.
@@ -617,14 +794,8 @@ void main() {
     if (kind == 3) q += vec2(sin(seconds * 0.6 + at.y * 5.0), cos(seconds * 0.5 + at.x * 5.0)) * 0.03 + seconds * 0.01;
     if (textured == 1) {
         vec4 t = texture(tex, q);
-        // The ground: half its own colour with the texture for light and dark, half the hue of the texture.
-        vec3 mean = max(textureLod(tex, q, 16.0).rgb, vec3(0.02));
-        if (ground > 0.25) {
-            const vec3 eye = vec3(0.3, 0.59, 0.11);
-            vec3 own = c.rgb * clamp(t.rgb / mean, 0.0, 2.5);
-            c.rgb = mix(own, t.rgb * dot(c.rgb, eye) / dot(mean, eye), 0.5);
-        }
-        else c.rgb = mix(vec3(1.0), c.rgb, tinted) * t.rgb;
+        // Old grey textures get their colour from the ground or model, finished ones are shown as they are.
+        c.rgb = mix(vec3(1.0), c.rgb, tinted) * t.rgb;
         if (cutoff >= 0.0) {
             if (cover == 1) {
                 float k = clamp((t.a - cutoff) / max(fwidth(t.a), 0.001) + 0.5, 0.0, 1.0);
@@ -645,15 +816,29 @@ void main() {
     float d = max(dot(n, -way), 0.0);
     // Leaves let part of it through and shade each other.
     if (cutoff >= 0.0) d = 0.12 + d * 0.5;
+    // So do single blades of grass, which are a see-through texture on something narrow.
+    else if (see_through == 1 && kind == 2) d = 0.3 + d * 0.5;
     // Added up as real light, then brought back to what a screen shows.
-    vec3 light = (vec3(0.5) + around) * (0.85 + 0.25 * n.y) + sun * 2.3 * d * (d > 0.0 ? lit() : 0.0);
+    // Older things say how bright they are in the shade, from 64 up.
+    float shade = pow(1.0 + max(-ground, 0.0) * 127.0 / 64.0, 2.2 * (textured == 1 ? tinted : 0.0));
+    vec3 light = (vec3(0.5) + around) * shade * (0.85 + 0.25 * n.y) + sun * 2.3 * d * (d > 0.0 ? lit() : 0.0);
     vec3 col = pow(clamp(c.rgb, 0.0, 1.0), vec3(2.2)) * light;
     col = col * (1.0 + col / 6.0) / (1.0 + col * 0.8);
     col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
-    // The game shows walls, wood and the like in richer and slightly deeper colours than their textures have.
-    if (ground < 0.25 && cutoff < 0.0 && kind == 0) {
-        col = clamp(mix(vec3(dot(col, vec3(0.3, 0.59, 0.11))), col, 1.3), 0.0, 1.0);
-        col = pow(col, vec3(1.0, 1.08, 1.16));
+    // The game shows the ground, walls, wood and the like in richer and slightly deeper colours than their textures have.
+    if (ground > 0.25 || cutoff < 0.0 && kind == 0) {
+        float grey = dot(col, vec3(0.3, 0.59, 0.11));
+        vec3 rich = clamp(mix(vec3(grey), col, 1.3), 0.0, 1.0);
+        // What is dark already, such as soil, would only turn black: it stays as bright as it was.
+        rich = pow(rich, vec3(1.0, 1.08, 1.16));
+        rich *= mix(grey / max(dot(rich, vec3(0.3, 0.59, 0.11)), 0.001), 1.0, smoothstep(0.08, 0.3, grey));
+        col = clamp(rich, 0.0, 1.0);
+    }
+    if (glow == 1 && kind != 3) {
+        // Its own light, and what is too bright for its colour gets paler.
+        col = pow(c.rgb, vec3(1.6)) * 3.0;
+        float over = max(max(col.r, col.g), col.b) - 1.0;
+        col = mix(min(col, 1.0), vec3(1.0), clamp(over * 0.25, 0.0, 0.35));
     }
     float far = length(place);
     if (kind == 3) {
@@ -663,7 +848,9 @@ void main() {
         c.a = tint.a * (0.75 + 0.25 * f);
     }
     float k = clamp((far - reach.x) / (reach.y - reach.x), 0.0, 1.0);
-    result = vec4(mix(col, fog, k * k * (3.0 - 2.0 * k)), c.a);
+    k = k * k * (3.0 - 2.0 * k);
+    // Added light gets lost in the distance, instead of adding the mist once more.
+    result = light == 1 ? vec4(col, c.a * (1.0 - k)) : vec4(mix(col, fog, k), c.a);
 }";
 const DARK_VERTEX: &str = "
 in vec3 pos; in vec4 normal; in vec2 uv; in vec4 colour; in vec4 m0; in vec4 m1; in vec4 m2;
@@ -671,6 +858,8 @@ uniform vec4 s0, s1, s2;
 out vec2 at;
 void main() {
     vec4 p = vec4(pos, 1.0);
+    vec3 n = normal.xyz;
+    if (base >= 0.0) bend(p, n);
     vec4 q = vec4(dot(m0, p), dot(m1, p), dot(m2, p), 1.0);
     gl_Position = vec4(dot(s0, q), dot(s1, q), dot(s2, q), 1.0);
     at = uv;
@@ -708,7 +897,6 @@ void main() { result = vec4(texture(picture, at).rgb, 1.0); }";
 mod tests {
     use super::*;
     use crate::cache::Cache;
-    use rayon::prelude::*;
     /// RSCT_CACHE=folder RSCT_OUT=folder RSCT_FAR=1 RSCT_AT="name,x,y,floor,yaw,pitch;…" cargo test -- --ignored
     #[test]
     #[ignore]
@@ -732,14 +920,14 @@ mod tests {
             let read = t.elapsed();
             let air = blocks.iter().find(|b| b.at == (at[0] as u8, at[1] as u8)).map(|b| b.air).unwrap_or_default();
             let sky = air.sky.and_then(|s| world.sky(s, 512));
-            let look = Look { world: world.clone(), blocks, people: true, eye: [x, world.stand(n(3) as u8, x, z) + n(6) * TILE + 900.0, z], yaw: n(4).to_radians(), pitch: n(5).to_radians(), wide: 0.6, air, sky: sky.clone(), far: 64.0 * r as f32 * TILE, size, samples: 4, shadows: true, seconds: 0.0, keep: true };
+            let look = Look { world: world.clone(), blocks, show: Show { people: true, quest: std::env::var_os("RSCT_QUEST").is_some() }, eye: [x, world.stand(n(3) as u8, x, z) + n(6) * TILE + 900.0, z], yaw: n(4).to_radians(), pitch: n(5).to_radians(), wide: 0.6, air, sky: sky.clone(), far: 64.0 * r as f32 * TILE, size, samples: 4, shadows: true, mid: [x, world.stand(n(3) as u8, x, z) + n(6) * TILE + 900.0, z], seconds: std::env::var("RSCT_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), shade: std::env::var("RSCT_SHADE").ok().and_then(|v| v.parse().ok()).unwrap_or(28.0) * TILE, idle: std::env::var_os("RSCT_TIME").is_some(), keep: true };
             let t = Instant::now();
             street.try_paint(&gl, &look, [0, 0, size[0] as i32, size[1] as i32], Duration::from_secs(60)).unwrap();
             let first = t.elapsed();
             let img = street.picture.lock().unwrap().take().expect("a picture");
             let t = Instant::now();
             for i in 0..20 {
-                street.try_paint(&gl, &Look { yaw: look.yaw + i as f32 * 0.3, keep: false, ..look.clone() }, [0, 0, size[0] as i32, size[1] as i32], Duration::from_secs(1)).unwrap();
+                street.try_paint(&gl, &Look { yaw: look.yaw + i as f32 * 0.3, seconds: look.seconds + i as f32 / 60.0, keep: false, ..look.clone() }, [0, 0, size[0] as i32, size[1] as i32], Duration::from_secs(1)).unwrap();
                 unsafe { gl.finish() };
             }
             println!("{}: read {read:?}, first picture {first:?}, others {:?}, sky {:?} {}", v[0], t.elapsed() / 20, air.sky, sky.is_some());

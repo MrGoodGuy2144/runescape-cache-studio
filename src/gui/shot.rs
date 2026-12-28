@@ -435,15 +435,23 @@ mod tests {
     #[ignore]
     #[cfg(target_os = "linux")]
     fn street_view() {
-        in_street(false);
+        in_street("walk");
     }
     #[test]
     #[ignore]
     #[cfg(target_os = "linux")]
     fn street_locks_and_full_screen() {
-        in_street(true);
+        in_street("lock");
     }
-    fn in_street(locks: bool) {
+    /// From the map into the world and back without a jump.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn street_flight() {
+        in_street("fly");
+    }
+    #[cfg(target_os = "linux")]
+    fn in_street(what: &str) {
         use eframe::{egui_glow, glow::{self, HasContext}};
         let size = [1280u32, 800];
         let (gl, _keep) = crate::gpu::offscreen::context(size.map(|v| v as i32)).expect("a graphics card");
@@ -507,7 +515,119 @@ mod tests {
         };
         app.go(Page::Map, Some(crate::gui::map::pack(3222, 3218, 0)));
         settle(&mut app, &mut frame);
-        if locks {
+        if what == "fly" {
+            let at = |app: &App| app.map.flight.as_ref().map(|f| f.at);
+            // Frames of a flight, and pictures when it passes these places.
+            let watch = |app: &mut App, frame: Frame, name: &str, marks: &[f32]| {
+                let (t, mut last, mut n, mut i, mut most) = (Instant::now(), at(app).unwrap(), 0, 0, 0.0f32);
+                while let Some(now) = at(app) {
+                    if marks.get(i).is_some_and(|m| (now - m) * (marks[marks.len() - 1] - marks[0]).signum() >= 0.0) {
+                        shot(&format!("{name}-{i}.png"));
+                        i += 1;
+                    }
+                    most = most.max((now - last).abs());
+                    (last, n) = (now, n + 1);
+                    frame(app, vec![]);
+                    std::thread::sleep(Duration::from_millis(3));
+                    assert!(t.elapsed() < Duration::from_secs(30), "stuck at {now}");
+                }
+                println!("{name}: {n} frames in {:?}, longest step {most}, {i} pictures", t.elapsed());
+                assert!(i == marks.len() && most < 0.2);
+            };
+            let down = [0.0, 0.6, 0.99, 1.04, 1.12, 1.18, 1.3, 1.5, 1.7, 1.9];
+            let up = [1.9, 1.7, 1.5, 1.3, 1.18, 1.12, 1.04, 0.9, 0.5];
+            let zoom = app.map.zoom;
+            // Chosen with the mouse, somewhat away from the middle.
+            app.map.drop = true;
+            click(&mut app, &mut frame, 700.0, 300.0, PointerButton::Primary);
+            frame(&mut app, vec![Event::PointerGone]);
+            let to = app.map.mid;
+            watch(&mut app, &mut frame, "down", &down);
+            assert!(app.map.street.is_some() && (app.map.mid[0] - to[0]).hypot(app.map.mid[1] - to[1]) < 9.0);
+            shot("down-10.png");
+            settle(&mut app, &mut frame);
+            shot("down-11.png");
+            // Back up while looking somewhere else.
+            let s = app.map.street.as_mut().unwrap();
+            (s.yaw, s.pitch) = (2.2, -0.1);
+            settle(&mut app, &mut frame);
+            shot("up-9.png");
+            let place = app.map.mid;
+            app.map.leave();
+            watch(&mut app, &mut frame, "up", &up);
+            assert!(app.map.street.is_none() && app.map.zoom == zoom && (app.map.mid[0] - place[0]).hypot(app.map.mid[1] - place[1]) < 0.1, "{place:?} {:?}", app.map.mid);
+            settle(&mut app, &mut frame);
+            shot("up-10.png");
+            // The same place again is still there, another one is built below the resting mouse.
+            app.map.stand(to[0] as u32, to[1] as u32);
+            assert!(!app.map.street.as_ref().unwrap().blocks.is_empty());
+            watch(&mut app, &mut frame, "again", &[0.0, 1.05, 1.12, 1.3]);
+            app.map.leave();
+            settle(&mut app, &mut frame);
+            app.map.look_for_test((2964, 3380, 0));
+            app.map.drop = true;
+            settle(&mut app, &mut frame);
+            frame(&mut app, vec![Event::PointerMoved(pos2(600.0, 400.0))]);
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(2000) {
+                frame(&mut app, vec![]);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            assert!(!app.map.rest.as_ref().unwrap().0.blocks.is_empty());
+            click(&mut app, &mut frame, 600.0, 400.0, PointerButton::Primary);
+            watch(&mut app, &mut frame, "warm", &[0.0, 1.02, 1.05, 1.08, 1.12, 1.16, 1.2, 1.3, 1.5, 1.7]);
+            settle(&mut app, &mut frame);
+            app.map.leave();
+            settle(&mut app, &mut frame);
+            // Turned around on the way, both ways.
+            app.map.stand(3213, 3424);
+            while at(&app).unwrap() < 1.4 {
+                frame(&mut app, vec![]);
+            }
+            app.map.leave();
+            while at(&app).unwrap() > 1.1 {
+                frame(&mut app, vec![]);
+            }
+            app.map.leave();
+            settle(&mut app, &mut frame);
+            assert!(app.map.street.is_some());
+            // A click skips the rest, also before the world is there.
+            app.map.leave();
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(600) {
+                frame(&mut app, vec![]);
+            }
+            assert!(app.map.flight.is_some());
+            click(&mut app, &mut frame, 600.0, 400.0, PointerButton::Primary);
+            assert!(app.map.flight.is_none() && app.map.street.is_none());
+            // On the whole screen, and below ground.
+            app.fill_screen(true);
+            app.map.stand(3213, 3424);
+            watch(&mut app, &mut frame, "full-down", &[0.0, 1.05, 1.12, 1.3, 1.6]);
+            settle(&mut app, &mut frame);
+            app.fill_screen(false);
+            app.map.leave();
+            settle(&mut app, &mut frame);
+            app.map.look_for_test((3209, 9620, 0));
+            settle(&mut app, &mut frame);
+            app.map.stand(3209, 9620);
+            watch(&mut app, &mut frame, "cave", &[0.0, 1.05, 1.12, 1.3, 1.6]);
+            settle(&mut app, &mut frame);
+            shot("cave-5.png");
+            app.map.leave();
+            settle(&mut app, &mut frame);
+            // Without it at once.
+            app.settings.street.glide = false;
+            frame(&mut app, vec![]);
+            app.map.stand(3213, 3424);
+            assert!(app.map.flight.is_none());
+            settle(&mut app, &mut frame);
+            app.map.leave();
+            assert!(app.map.street.is_none());
+            println!("slowest frame {slow:?}");
+            return;
+        }
+        if what == "lock" {
             app.map.stand(3213, 3424);
             settle(&mut app, &mut frame);
             // Locked on to somebody, with the keyboard and the mouse.
@@ -615,8 +735,20 @@ mod tests {
             assert!(off(&app, &lock).0 > 0.99);
             settle(&mut app, &mut frame);
             shot("lock-pad.png");
+            // The right stick comes closer, and letting go brings the view back.
+            let wide = |app: &App| app.map.street.as_ref().unwrap().wide;
+            let before = wide(&app);
+            hold(&mut app, &mut frame, Now { right: [0.0, 1.0], ..Default::default() });
+            println!("zoom {before} to {}", wide(&app));
+            assert!(wide(&app) < before * 0.3 && off(&app, &lock).0 > 0.9999);
+            settle(&mut app, &mut frame);
+            shot("lock-zoom.png");
+            hold(&mut app, &mut frame, Now { right: [0.0, -0.5], ..Default::default() });
+            assert!(wide(&app) > before * 0.3 && wide(&app) < before * 0.7);
             push(&mut app, &mut frame, Button::RightThumb);
             assert!(app.map.street.as_ref().unwrap().lock.is_none());
+            stay(&mut app, &mut frame, None);
+            assert_eq!(wide(&app), before);
             push(&mut app, &mut frame, Button::RightThumb);
             assert!(app.map.street.as_ref().unwrap().lock.is_some());
             push(&mut app, &mut frame, Button::Start);
@@ -644,10 +776,50 @@ mod tests {
             app.map.stand(3213, 3424);
             settle(&mut app, &mut frame);
             shot("street-bar.png");
-            // The last two buttons.
-            click(&mut app, &mut frame, 1110.0, 27.0, PointerButton::Primary);
+            // The second button of the second row.
+            click(&mut app, &mut frame, 273.0, 59.0, PointerButton::Primary);
             (0..20).for_each(|_| frame(&mut app, vec![]));
             shot("view-menu.png");
+            tap(&mut app, &mut frame, Key::Escape);
+            // Nothing moves until it is wanted.
+            let seen = || {
+                let mut px = vec![0u8; 1280 * 800 * 4];
+                unsafe { gl.read_pixels(0, 0, 1280, 800, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px))) };
+                px
+            };
+            let moved = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 24)).count();
+            app.pad.on = false;
+            app.settings.street.hud = false;
+            // In front of the stalls, as water moves without that.
+            app.map.look_for_test((3214, 3434, 0));
+            settle(&mut app, &mut frame);
+            app.map.street.as_mut().unwrap().yaw = 0.8;
+            for idle in [false, true] {
+                app.settings.street.idle = idle;
+                settle(&mut app, &mut frame);
+                app.message = None;
+                frame(&mut app, vec![]);
+                let first = seen();
+                stay(&mut app, &mut frame, None);
+                let n = moved(&first, &seen());
+                println!("idle {idle}: {n} points changed");
+                assert!(if idle { n > 150 } else { n < 20 });
+            }
+            shot("idle.png");
+            // Shadows farther away.
+            app.settings.street.idle = false;
+            app.settings.street.fly = true;
+            let s = app.map.street.as_mut().unwrap();
+            s.feet[1] += 7000.0;
+            s.pitch = -0.4;
+            settle(&mut app, &mut frame);
+            let first = seen();
+            app.settings.street.shade = 100;
+            settle(&mut app, &mut frame);
+            let n = moved(&first, &seen());
+            println!("shadows: {n} points changed");
+            shot("shade.png");
+            assert!(n > 500 && app.map.street.as_ref().unwrap().card.works());
             return;
         }
         // The next click on the map is where to stand.
@@ -704,6 +876,41 @@ mod tests {
         assert!((app.map.mid[1] - s.feet[2] / 512.0).abs() < 0.01);
         assert!(n > 40);
         shot("street-2.png");
+        // With real steps: slower, up and down, and calm again afterwards.
+        app.settings.street.steps = true;
+        let stood = app.map.street.as_ref().unwrap().feet;
+        for (shift, tiles) in [(false, 10.0 / 6.0), (true, 20.0 / 6.0)] {
+            let from = app.map.street.as_ref().unwrap().feet;
+            let modifiers = Modifiers { shift, ..Modifiers::NONE };
+            let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            frame(&mut app, vec![Event::ModifiersChanged(modifiers), key(Key::S, true)]);
+            let (t, mut high, mut turns, mut up) = (Instant::now(), vec![], 0, true);
+            while t.elapsed() < Duration::from_secs(3) {
+                frame(&mut app, vec![]);
+                let s = app.map.street.as_ref().unwrap();
+                high.push(s.eye()[1] - s.feet[1]);
+                if let [.., a, b] = high[..] {
+                    turns += (a != b && (b > a) != up) as u32;
+                    up = if a == b { up } else { b > a };
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            frame(&mut app, vec![key(Key::S, false), Event::ModifiersChanged(Modifiers::NONE)]);
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(1200) {
+                frame(&mut app, vec![]);
+            }
+            settle(&mut app, &mut frame);
+            let s = app.map.street.as_ref().unwrap();
+            let way = (s.feet[2] - from[2]).abs() / 512.0;
+            let range = high.iter().fold(f32::MIN, |a, b| a.max(*b)) - high.iter().fold(f32::MAX, |a, b| a.min(*b));
+            println!("steps, running {shift}: {way} tiles, eyes move by {range}, {turns} turns");
+            assert!((way / tiles / 3.0 - 1.0).abs() < 0.15 && range > 20.0 && turns >= 8);
+            assert!((s.eye()[1] - s.feet[1] - 860.0).abs() < 0.01 && s.eye()[0] == s.feet[0]);
+        }
+        app.settings.street.steps = false;
+        app.map.street.as_mut().unwrap().feet = stood;
+        settle(&mut app, &mut frame);
         // Turned with the mouse, then a click on the ground.
         frame(&mut app, vec![Event::PointerMoved(pos2(700.0, 300.0)), button(700.0, 300.0, PointerButton::Primary, true)]);
         for i in 0..20 {
@@ -777,8 +984,8 @@ mod tests {
         assert!(!app.settings.street.fly);
         // To the map, over it, closer, and back into the world.
         push(&mut app, &mut frame, Button::North);
-        assert!(app.map.street.is_none());
         settle(&mut app, &mut frame);
+        assert!(app.map.street.is_none());
         let (mid, zoom) = (app.map.mid, app.map.zoom);
         hold(&mut app, &mut frame, Now { left: [1.0, 0.0], ..Default::default() });
         assert!(app.map.mid[0] > mid[0] + 20.0 && app.map.mid[1] == mid[1]);

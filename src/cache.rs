@@ -869,14 +869,9 @@ impl Cache {
                     }
                 }
             }
-            let (list, none) = if kind == Kind::Npc { ("npcs", 0xffff) } else { ("objects", 0x7fff_ffff) };
-            for k in ["variants", "variants_2", "variants_old", "variants_2_old"] {
-                for f in numbers(m.get(k).and_then(|v| v.get(list))) {
-                    if f != none && f != id {
-                        if let Ok(x) = self.config_model_depth(kind, f, depth + 1) {
-                            return Ok(x);
-                        }
-                    }
+            for f in crate::stages::forms(kind, &m).into_iter().filter(|f| *f != id) {
+                if let Ok(x) = self.config_model_depth(kind, f, depth + 1) {
+                    return Ok(x);
                 }
             }
         }

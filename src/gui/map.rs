@@ -97,6 +97,14 @@ pub struct MapView {
     pub drop: bool,
     /// Was alone on the screen the last time.
     full: bool,
+    /// On the way from the map into the world or back.
+    pub flight: Option<super::street::Flight>,
+    /// Whether there is such a way, or only a jump.
+    pub glide: bool,
+    /// The world of the last visit, or what is built while a place is chosen, and since when.
+    pub rest: Option<(Street, f64)>,
+    /// Squares that show the map until their world is there, on the way.
+    pub holes: Vec<((u8, u8), f32)>,
 }
 /// The places an icon leads to, to choose from.
 pub struct Menu {
@@ -135,12 +143,16 @@ impl Default for MapView {
             street: None,
             drop: false,
             full: false,
+            flight: None,
+            glide: true,
+            rest: None,
+            holes: vec![],
         }
     }
 }
 impl MapView {
     pub fn busy(&self) -> bool {
-        self.street.as_ref().is_some_and(|s| s.busy()) || self.task.is_some() || self.wiki_task.is_some() || self.wiki.as_ref().is_some_and(|w| w.as_ref().is_ok_and(|w| w.tiles.busy())) || self.pin_task.is_some() || self.tiles.as_ref().is_some_and(|t| t.busy())
+        self.flight.is_some() || self.street.as_ref().is_some_and(|s| s.busy()) || self.task.is_some() || self.wiki_task.is_some() || self.wiki.as_ref().is_some_and(|w| w.as_ref().is_ok_and(|w| w.tiles.busy())) || self.pin_task.is_some() || self.tiles.as_ref().is_some_and(|t| t.busy())
     }
     pub fn map(&self) -> Option<&Arc<Map>> {
         self.loaded.as_ref()?.as_ref().ok().map(|l| &l.map)
@@ -186,10 +198,29 @@ impl MapView {
     }
     /// Leaves the map and stands on this tile.
     pub fn stand(&mut self, x: u32, y: u32) {
-        self.mid = [x as f32 + 0.5, y as f32 + 0.5];
+        let to = [x as f32 + 0.5, y as f32 + 0.5];
+        self.flight = (self.glide && self.street.is_none()).then(|| super::street::Flight::down(self.mid, to, self.zoom));
+        self.mid = to;
         (self.menu, self.picked) = (None, None);
         self.drop = false;
-        self.street.get_or_insert_default().goto = true;
+        if self.street.is_none() {
+            self.street = Some(self.rest.take().map(|r| r.0.again()).unwrap_or_default());
+        }
+        self.street.iter_mut().for_each(|s| s.goto = true);
+    }
+    /// Back from the world to the map.
+    pub fn leave(&mut self) {
+        match (&mut self.flight, &mut self.street) {
+            (Some(f), Some(_)) => f.turn(),
+            (None, Some(s)) if self.glide && s.stands() => {
+                s.lock = None;
+                self.flight = Some(super::street::Flight::up(self.mid));
+            }
+            _ => {
+                self.flight = None;
+                self.rest = self.street.take().filter(|s| s.stands()).map(|s| (s, f64::MAX));
+            }
+        }
     }
     fn nearest(&self) -> Option<usize> {
         let far = |p: &(u32, u32, u8)| ((p.0 as f32 - self.mid[0]).powi(2) + (p.1 as f32 - self.mid[1]).powi(2)) as u64;
@@ -359,6 +390,7 @@ impl App {
                 m.look_at(unpack(at), m.zoom.max(4.0));
             }
         }
+        m.glide = self.settings.street.glide;
         self.map_pad(&mut m);
         let mut save = false;
         let full = self.full.is_some();
@@ -373,7 +405,7 @@ impl App {
             let tip = if on { "Back to the map" } else { "Stand anywhere in the world and look around: click this and then a place on the map" };
             if ui.add_enabled(m.map().is_some(), egui::Button::selectable(on || m.drop, "Street view")).on_hover_text(tip).clicked() {
                 if on {
-                    m.street = None;
+                    m.leave();
                 } else {
                     m.drop = !m.drop;
                 }
@@ -499,7 +531,7 @@ impl App {
                 self.settings.street.fly ^= true;
             }
             if pad.hit(Button::North) || pad.hit(Button::East) {
-                m.street = None;
+                m.leave();
             }
         } else if pad.hit(Button::North) {
             m.stand(m.mid[0] as u32, m.mid[1] as u32);
@@ -649,12 +681,18 @@ impl App {
     fn map_view(&mut self, ui: &mut egui::Ui, m: &mut MapView, open: &mut Option<(Page, u32)>) -> egui::Vec2 {
         let (r, resp) = ui.allocate_exact_size(ui.available_size().max(vec2(50.0, 50.0)), Sense::click_and_drag());
         m.size = r.size();
-        let Some(map) = m.map().cloned() else { return r.size() };
-        if resp.dragged() {
+        self.map_paint(ui, r, resp, m, open, None);
+        r.size()
+    }
+    /// With `ghost` only a picture, as strong as that says.
+    pub(super) fn map_paint(&mut self, ui: &mut egui::Ui, r: Rect, resp: egui::Response, m: &mut MapView, open: &mut Option<(Page, u32)>, ghost: Option<f32>) {
+        let Some(map) = m.map().cloned() else { return };
+        let live = ghost.is_none();
+        if live && resp.dragged() {
             let d = resp.drag_delta() / m.zoom;
             m.mid = [m.mid[0] - d.x, m.mid[1] + d.y];
         }
-        if let Some(p) = resp.hover_pos() {
+        if let Some(p) = resp.hover_pos().filter(|_| live) {
             let (wheel, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
             let by = (wheel * 0.005).exp() * pinch;
             if by != 1.0 {
@@ -668,9 +706,9 @@ impl App {
         // With a controller the middle is what the mouse is otherwise.
         let pad = self.pad.now.clone();
         let aim = self.pad.on.then(|| r.center());
-        let hover = aim.or(resp.hover_pos());
+        let hover = aim.or(resp.hover_pos()).filter(|_| live);
         let press = pad.hit(Button::South) && m.menu.is_none();
-        if m.menu.is_none() {
+        if live && m.menu.is_none() {
             let dt = ui.input(|i| i.stable_dt.min(0.1));
             let zoom = (pad.triggers[1] - pad.triggers[0] + pad.right[1]).clamp(-1.0, 1.0);
             if zoom != 0.0 || pad.left != [0.0; 2] {
@@ -682,11 +720,12 @@ impl App {
         }
         m.mid = [0, 1].map(|i| m.mid[i].clamp(0.0, WORLD[i]));
         let (mid, z) = (m.mid, m.zoom);
-        let paint = ui.painter_at(r);
+        let mut paint = ui.painter_at(r);
+        paint.set_opacity(ghost.unwrap_or(1.0));
         paint.rect_filled(r, 0.0, Color32::from_rgb(12, 14, 18));
         // Whole pixels, so that no gaps show between the squares.
         let step = 1.0 / ui.ctx().pixels_per_point();
-        let snap = |v: f32| (v / step).round() * step;
+        let snap = |v: f32| if live { (v / step).round() * step } else { v };
         let to = |x: f32, y: f32| pos2(snap(r.center().x + (x - mid[0]) * z), snap(r.center().y - (y - mid[1]) * z));
         let from = |p: egui::Pos2| [(mid[0] + (p.x - r.center().x) / z), (mid[1] - (p.y - r.center().y) / z)];
         let (a, b) = (from(r.left_bottom()), from(r.right_top()));
@@ -695,6 +734,21 @@ impl App {
         let size = SIZES.iter().position(|s| *s as f32 >= pixels * 0.75).unwrap_or(SIZES.len() - 1) as u8;
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let wiki = self.settings.wiki_map;
+        // Once more where there is no world yet.
+        let holes: Vec<(Rect, egui::Painter)> = m.holes.iter().filter(|h| !live && h.1 > 0.0).map(|((x, y), strong)| {
+            let (x, y) = (*x as f32 * side, *y as f32 * side);
+            let at = Rect::from_two_pos(to(x, y), to(x + side, y + side)).intersect(r);
+            let mut p = ui.painter_at(at);
+            p.set_opacity(*strong);
+            p.rect_filled(at, 0.0, Color32::from_rgb(12, 14, 18));
+            (at, p)
+        }).collect();
+        let put = |id: egui::TextureId, at: Rect, uv: Rect, tint: Color32| {
+            paint.image(id, at, uv, tint);
+            holes.iter().filter(|h| h.0.intersects(at)).for_each(|h| {
+                h.1.image(id, at, uv, tint);
+            });
+        };
         if let (true, Some(Ok(w))) = (wiki, &mut m.wiki) {
             use wikimap::{Key, ZOOMS, span, zoom_for};
             let zoom = zoom_for(z / step * 0.75);
@@ -705,7 +759,7 @@ impl App {
                     let at = Rect::from_two_pos(to(x as f32 * s, y as f32 * s), to((x as f32 + 1.0) * s, (y as f32 + 1.0) * s));
                     let k = Key { zoom, level: m.level, x, y };
                     if let Some(Some(t)) = w.tiles.get(k) {
-                        paint.image(t.id(), at, uv, Color32::WHITE);
+                        put(t.id(), at, uv, Color32::WHITE);
                         continue;
                     }
                     // Until it is there, a part of one from farther away does.
@@ -713,7 +767,7 @@ impl App {
                         let n = 1u16 << (zoom - z);
                         if let Some(Some(t)) = w.tiles.peek(Key { zoom: z, x: x / n, y: y / n, ..k }) {
                             let (u, v, e) = ((x % n) as f32 / n as f32, 1.0 - ((y % n) + 1) as f32 / n as f32, 1.0 / n as f32);
-                            paint.image(t.id(), at, Rect::from_min_size(pos2(u, v), vec2(e, e)), Color32::WHITE);
+                            put(t.id(), at, Rect::from_min_size(pos2(u, v), vec2(e, e)), Color32::WHITE);
                             break;
                         }
                     }
@@ -734,7 +788,7 @@ impl App {
                         // Until it is ready, one of another size does.
                         let t = tiles.get((x, y, level, size)).unwrap_or_else(|| (0..SIZES.len() as u8).rev().find_map(|s| tiles.peek((x, y, level, s)).flatten()));
                         if let Some(t) = t {
-                            paint.image(t.id(), at, uv, tint);
+                            put(t.id(), at, uv, tint);
                         }
                     }
                 }
@@ -810,6 +864,9 @@ impl App {
                 paint.circle(at, if i == m.pin { 7.0 } else { 4.0 }, c, egui::Stroke::new(1.5, Color32::BLACK));
             }
         }
+        if !live {
+            return;
+        }
         let tile = |x: u32, y: u32| Rect::from_two_pos(to(x as f32, y as f32), to(x as f32 + 1.0, y as f32 + 1.0));
         if let Some((x, y, _)) = &m.picked {
             paint.rect_stroke(tile(*x, *y).expand(1.0), 0.0, egui::Stroke::new(2.0, accent(ui)), egui::StrokeKind::Outside);
@@ -874,6 +931,7 @@ impl App {
             let [x, y] = from(p).map(|v| v.max(0.0) as u32);
             resp.clone().on_hover_cursor(egui::CursorIcon::None);
             super::street::figure(&paint, p);
+            self.warm(ui, m, [x, y]);
             if resp.clicked() || press {
                 m.stand(x, y);
                 m.went = ui.input(|i| i.time);
@@ -936,7 +994,6 @@ impl App {
             *open = Some((Page::Map, pack(to.0, to.1, to.2)));
             m.went = ui.input(|i| i.time);
         }
-        r.size()
     }
 }
 

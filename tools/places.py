@@ -127,4 +127,5 @@ def main():
     print(dict(count), {k: sum(q[0] == k for q in out) for k in ("npc", "item")}, sum(map(len, out.values())), "places")
 
 
-main()
+if __name__ == "__main__":
+    main()

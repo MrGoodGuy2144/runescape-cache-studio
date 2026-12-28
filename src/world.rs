@@ -8,6 +8,7 @@ use crate::model::Model;
 use crate::places::Places;
 use crate::raster::{MipMap, Surface};
 use crate::routes::Place;
+use crate::stages::Stages;
 use crate::anim::{Animation, Rest};
 use crate::transmog::size_of;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -173,16 +174,67 @@ pub struct Patch {
     pub first: u32,
     pub count: u32,
 }
+/// A corner of something that moves: where it is at rest, and up to four bones with their shares.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Skin {
+    pub pos: [f32; 3],
+    pub normal: [i8; 4],
+    pub bones: [u16; 4],
+    pub share: [u8; 4],
+}
+/// How something moves while nobody touches it.
+pub struct Moving {
+    animation: Animation,
+    rest: Rest,
+    scale: Mat,
+}
+impl Moving {
+    /// Nothing for models without its bones, or when nothing moves.
+    fn new(m: &Model, animation: Animation, scale: [f32; 3]) -> Option<(Self, Vec<Skin>)> {
+        if animation.length.is_nan() || animation.length < 0.1 || !animation.fits(m) {
+            return None;
+        }
+        let rest = Rest::new(m);
+        let [a, b, c] = [0.0, 0.37, 0.71].map(|k| animation.bones(&rest, animation.length * k));
+        let same = |a: &[Mat], b: &[Mat]| a.iter().flatten().flatten().zip(b.iter().flatten().flatten()).all(|(a, b)| (a - b).abs() < 1e-3);
+        if same(&a, &b) && same(&a, &c) || a.len() > 2000 {
+            return None;
+        }
+        let none = a.len() as u16;
+        let skin = m.verts.iter().map(|v| {
+            let (mut bones, mut share) = ([none; 4], [255, 0, 0, 0]);
+            if !animation.is_skeletal() {
+                bones[0] = v.bone.min(none);
+            } else if v.skin[0].1 > 0 {
+                (bones, share) = (v.skin.map(|s| s.0.min(none)), v.skin.map(|s| s.1));
+            }
+            Skin { pos: v.pos, normal: byte(v.normal), bones, share }
+        }).collect();
+        Some((Self { animation, rest, scale: scaling(scale) }, skin))
+    }
+    /// Every bone at this time, and one that does not move. `shift` from 0 to 1 is where it begins.
+    pub fn bones(&self, seconds: f32, shift: f32) -> Vec<Mat> {
+        let mut all = self.animation.bones(&self.rest, seconds % self.animation.length + shift * self.animation.length);
+        all.push(scaling([1.0; 3]));
+        all.iter_mut().for_each(|m| *m = times(&self.scale, m));
+        all
+    }
+}
 /// Triangles that are drawn together.
 #[derive(Default)]
 pub struct Mesh {
     pub corners: Vec<Corner>,
     pub index: Vec<u32>,
     pub patches: Vec<Patch>,
+    /// For each corner, when it can move.
+    pub skin: Vec<Skin>,
     /// A person or monster.
     pub alive: bool,
     /// Only small things, which cannot be seen from far away.
     pub small: bool,
+    /// Only there during quests.
+    pub quest: bool,
     pub low: [f32; 3],
     pub high: [f32; 3],
 }
@@ -258,6 +310,7 @@ pub struct Form {
     pub mesh: Mesh,
     pub centre: [f32; 3],
     pub radius: f32,
+    pub moves: Option<Moving>,
 }
 /// One of these places.
 pub struct Spot {
@@ -268,6 +321,15 @@ pub struct Spot {
     pub radius: f32,
     /// Number of the object or person.
     pub id: u32,
+    /// Only there during a quest, an event or the like.
+    pub quest: bool,
+}
+/// What is wanted besides the world as it always is.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Show {
+    pub people: bool,
+    /// Those who are only there during quests and the like, and such things.
+    pub quest: bool,
 }
 /// A square of the map, ready to be drawn.
 pub struct Block {
@@ -280,16 +342,30 @@ pub struct Block {
     pub people: Vec<Spot>,
     pub air: Air,
 }
+impl Block {
+    pub fn spots(&self, show: Show) -> impl Iterator<Item = &Spot> {
+        self.spots.iter().chain(self.people.iter().filter(move |_| show.people)).filter(move |s| show.quest || !s.quest)
+    }
+    pub fn meshes(&self, show: Show) -> impl Iterator<Item = &Mesh> {
+        self.meshes.iter().filter(move |m| show.quest || !m.quest)
+    }
+    pub fn named(&self, show: Show) -> impl Iterator<Item = &Named> {
+        self.named.iter().filter(move |n| show.quest || !n.quest)
+    }
+}
 /// An object of a square: which, and the middle and size of what is seen of it.
 #[derive(Clone, Copy, Debug)]
 pub struct Named {
     pub id: u32,
     pub centre: [f32; 3],
     pub radius: f32,
+    pub quest: bool,
 }
 
 /// What the settings of an object say about how it is drawn.
 struct Thing {
+    /// Only there during a quest.
+    quest: bool,
     size: [u8; 2],
     groups: Vec<(u8, Vec<u32>)>,
     recolour: Vec<(u16, u16)>,
@@ -301,6 +377,8 @@ struct Thing {
     wall: f32,
     follow: Follow,
     animation: Option<u32>,
+    /// How much brighter it is where the sun does not reach.
+    ambient: i8,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Follow {
@@ -318,6 +396,8 @@ struct Look {
     material: i32,
     colour: Option<[f32; 3]>,
     size: f32,
+    /// A path that fades into what lies around it, not one with an edge.
+    soft: bool,
 }
 const HOLE: [f32; 3] = [1.0, 0.0, 1.0];
 const SEA: [f32; 3] = [0.25, 0.4, 0.45];
@@ -335,6 +415,7 @@ pub struct World {
     bodies: Mutex<HashMap<u32, Option<Arc<Form>>>>,
     /// Who is where, for each square.
     folk: HashMap<(u8, u8), Vec<(u32, Place)>>,
+    stages: Stages,
     /// Longest side of a texture.
     fine: usize,
 }
@@ -381,7 +462,7 @@ fn faces(shape: u8) -> impl Iterator<Item = (bool, [[f32; 2]; 3])> {
 
 fn look(d: &[u8], over: bool) -> Result<Look> {
     let mut r = Reader::new(d);
-    let mut l = Look { material: -1, colour: None, size: TILE };
+    let mut l = Look { material: -1, colour: None, size: TILE, soft: false };
     let colour = |r: &mut Reader| -> Result<[f32; 3]> { Ok([r.u8()?, r.u8()?, r.u8()?].map(|v| v as f32 / 255.0)) };
     loop {
         match (r.u8()?, over) {
@@ -392,7 +473,8 @@ fn look(d: &[u8], over: bool) -> Result<Look> {
             (20 | 22, true) => drop(r.u16()?),
             (7 | 13, true) => drop(r.take(3)?),
             (2 | 11 | 14 | 16 | 21, true) => drop(r.u8()?),
-            (4 | 5, false) | (5 | 8 | 10 | 12, true) => {}
+            (12, true) => l.soft = true,
+            (4 | 5, false) | (5 | 8 | 10, true) => {}
             (o, _) => return Err(anyhow!("unknown field {o}")),
         }
     }
@@ -406,9 +488,10 @@ impl World {
         for (id, at) in places.people(&c) {
             folk.entry(((at.0 / 64) as u8, (at.1 / 64) as u8)).or_default().push((id, at));
         }
+        let stages = Stages::new(&c)?;
         let list = |archive: u32, over: bool| -> Result<HashMap<u32, Look>> { Ok(c.entries(idx::CONFIG, archive)?.iter().filter_map(|(id, d)| Some((*id, look(d, over).ok()?))).collect()) };
         let (under, over) = (list(1, false)?, list(4, true)?);
-        Ok(Self { c, under, over, grounds: Default::default(), things: Default::default(), forms: Default::default(), surfaces: Default::default(), bodies: Default::default(), folk, fine })
+        Ok(Self { c, under, over, grounds: Default::default(), things: Default::default(), forms: Default::default(), surfaces: Default::default(), bodies: Default::default(), folk, stages, fine })
     }
 
     pub fn ground(&self, at: (u8, u8)) -> Option<Arc<Ground>> {
@@ -506,14 +589,12 @@ impl World {
         let get = |k: &str| num(&m, k);
         let near = |k: &str| m.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as f32;
         let groups: Vec<(u8, Vec<u32>)> = m.get("models").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|g| Some((g["shape"].as_u64()? as u8, g["models"].as_array()?.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()))).collect();
+        let size = [get("width").unwrap_or(1).clamp(1, 64) as u8, get("length").unwrap_or(1).clamp(1, 64) as u8];
         if groups.is_empty() && depth < 3 {
             // Things that change look as they do for someone new to the game.
-            for k in ["variants", "variants_2", "variants_old", "variants_2_old"] {
-                if let Some(v) = m.get(k) {
-                    let first = v["objects"].as_array().and_then(|l| l.first()).and_then(|x| x.as_u64())?;
-                    return if first == id as u64 { None } else { self.load(first as u32, depth + 1) };
-                }
-            }
+            let (first, quest) = self.stages.look(Kind::Object, id, &m).filter(|f| f.0 != id)?;
+            // They stand where the whole of it is, no matter how large they are themselves.
+            return self.load(first, depth + 1).map(|t| Thing { size, quest: quest || t.quest, ..t });
         }
         if groups.is_empty() {
             return None;
@@ -521,7 +602,8 @@ impl World {
         let pairs = |k: &str| -> Vec<(u16, u16)> { m.get(k).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|p| Some((p["from"].as_u64()? as u16, p["to"].as_u64()? as u16))).collect() };
         let scale = |k: &str| get(k).map_or(1.0, |v| v as f32 / 128.0);
         Some(Thing {
-            size: [get("width").unwrap_or(1).clamp(1, 64) as u8, get("length").unwrap_or(1).clamp(1, 64) as u8],
+            quest: false,
+            size,
             groups,
             recolour: pairs("recolour"),
             retexture: pairs("retexture"),
@@ -532,6 +614,7 @@ impl World {
             wall: get("wall_offset").map_or(64.0, |v| v as f32 * 4.0),
             follow: if m.contains_key("follows_ground") { Follow::All } else if m.contains_key("tilt") { Follow::Lean } else { get("unknown_81").map_or(Follow::No, |v| Follow::Up(v as f32 / 256.0)) },
             animation: self.c.own_animations(Kind::Object, id).first().map(|a| a.1),
+            ambient: near("ambient").clamp(0.0, 40.0) as i8,
         })
     }
     fn form(&self, id: u32, t: &Thing, group: u8) -> Option<Arc<Form>> {
@@ -548,11 +631,21 @@ impl World {
             whole.merge(self.c.model(*m).ok()?);
         }
         // As at the beginning of its movement: some are built in another pose.
+        let mut moves = None;
         if let Some(a) = t.animation.and_then(|a| self.c.animation(a).ok()).filter(|a| a.fits(&whole)) {
+            let still = whole.clone();
             pose(&mut whole, &a);
+            // What leans with the ground becomes a part of it and stays as it is.
+            moves = if t.follow == Follow::No { Moving::new(&still, a, [1.0; 3]) } else { None };
         }
         whole.recolour(&t.recolour, &t.retexture);
-        self.mesh(&whole)
+        let mut form = self.mesh(&whole)?;
+        // Below nothing, as what is above tells the ground and plants apart.
+        form.mesh.corners.iter_mut().for_each(|c| c.normal[3] = -t.ambient);
+        if let Some((m, skin)) = moves {
+            (form.moves, form.mesh.skin) = (Some(m), skin);
+        }
+        Some(form)
     }
     pub fn mesh(&self, m: &Model) -> Option<Form> {
         let mut heap = Heap { corners: m.verts.iter().map(|v| {
@@ -564,6 +657,14 @@ impl World {
             for t in p.index.as_chunks::<3>().0 {
                 let a = m.verts[t[0] as usize].alpha;
                 if p.material < 0 && m.verts[t[0] as usize].hsl == UNSET {
+                    continue;
+                }
+                // Black sheets that face the ground are there to be clicked. The game shows no backs.
+                if p.material < 0 && t.iter().all(|i| m.verts[*i as usize].hsl == 0 && m.verts[*i as usize].normal[1] < -0.99) {
+                    continue;
+                }
+                // Light that is black adds nothing: the middle of wisps, which one sees through.
+                if p.material >= 0 && t.iter().all(|i| m.verts[*i as usize].hsl & 127 == 0) && self.surface(p.material).is_some_and(|s| s.material.glow && s.material.tint >= 1.0 && s.material.alpha == 0) {
                     continue;
                 }
                 // Not seen at all: only there for sources of particles and the like.
@@ -578,7 +679,7 @@ impl World {
         let (lo, hi) = m.bounds();
         let centre = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
         let radius = (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f32>().sqrt() / 2.0;
-        Some(Form { mesh: heap.done(), centre, radius })
+        Some(Form { mesh: heap.done(), centre, radius, moves: None })
     }
 
     /// Everything of a square. Takes a moment, longer the first time.
@@ -593,21 +694,21 @@ impl World {
         let kinds: std::collections::BTreeSet<u32> = list.iter().map(|l| l.0.id).collect();
         kinds.into_par_iter().for_each(|id| drop(self.thing(id)));
         let made: Vec<_> = list.par_iter().flat_map_iter(|(l, nudge)| self.put(at, l, nudge.as_ref()).into_iter().map(|p| (*l, p))).collect();
-        // Small plants on their own, one after the other for each piece.
-        heaps.extend((0..n * n).map(|_| Heap::default()));
+        // Small plants on their own, and what belongs to quests, one after the other for each piece.
+        heaps.extend((0..n * n * 2).map(|_| Heap::default()));
         let mut spots = vec![];
         let mut named = vec![];
         for (l, (spot, follow)) in made {
             if follow == Follow::No {
                 spots.push(spot);
             } else {
-                let k = (l.x as usize / PIECE) * n + l.y as usize / PIECE + if spot.radius < 800.0 { n * n } else { 0 };
+                let k = (l.x as usize / PIECE) * n + l.y as usize / PIECE + if spot.quest { n * n * 2 } else if spot.radius < 800.0 { n * n } else { 0 };
                 self.bake(&mut heaps[k], &spot, follow, l.level as usize);
-                named.push(Named { id: l.id, centre: spot.centre, radius: spot.radius });
+                named.push(Named { id: l.id, centre: spot.centre, radius: spot.radius, quest: spot.quest });
             }
         }
         let people = self.folk.get(&at).into_par_iter().flatten().filter_map(|(id, p)| self.person(*id, *p)).collect();
-        Ok(Block { at, meshes: heaps.into_iter().enumerate().map(|(i, h)| Mesh { small: i >= n * n, ..h.done() }).filter(|m| !m.index.is_empty()).collect(), spots, named, people, air: g.air })
+        Ok(Block { at, meshes: heaps.into_iter().enumerate().map(|(i, h)| Mesh { small: i / (n * n) == 1, quest: i / (n * n) == 2, ..h.done() }).filter(|m| !m.index.is_empty()).collect(), spots, named, people, air: g.air })
     }
     /// Where the models of an object stand.
     fn put(&self, at: (u8, u8), l: &Loc, nudge: Option<&Nudge>) -> Vec<(Spot, Follow)> {
@@ -656,11 +757,13 @@ impl World {
             }
             m = times(&shift([mid[0] + off[0], high, mid[1] + off[1]]), &m);
             let grow = (0..3).map(|j| (0..3).map(|i| m[i][j] * m[i][j]).sum::<f32>()).fold(0.0, f32::max).sqrt();
-            Some((Spot { centre: point(&m, form.centre), radius: form.radius * grow, form, mat: m, id: l.id }, t.follow))
+            Some((Spot { centre: point(&m, form.centre), radius: form.radius * grow, form, mat: m, id: l.id, quest: t.quest }, t.follow))
         }).collect()
     }
     /// Someone as they stand around.
     fn person(&self, id: u32, (x, y, level): Place) -> Option<Spot> {
+        // Who changes is somebody with a number of their own at each time.
+        let (id, quest) = self.stages.look(Kind::Npc, id, &self.c.config(Kind::Npc, id).ok()?)?;
         let known = lock(&self.bodies).get(&id).cloned();
         let form = known.unwrap_or_else(|| {
             let f = self.body(id).map(Arc::new);
@@ -672,21 +775,27 @@ impl World {
         // Not all of them face the same way.
         let turn = (id.wrapping_mul(7) ^ x.wrapping_mul(13) ^ y.wrapping_mul(31)) % 8;
         let mat = times(&shift([px, self.stand(level, px, pz), pz]), &eighths(turn as u8));
-        Some(Spot { centre: point(&mat, form.centre), radius: form.radius, form, mat, id })
+        Some(Spot { centre: point(&mat, form.centre), radius: form.radius, form, mat, id, quest })
     }
     fn body(&self, id: u32) -> Option<Form> {
         let mut model = self.c.config_model(Kind::Npc, id).ok()?;
         let own = self.c.own_animations(Kind::Npc, id);
         let idle = own.iter().find(|a| a.0 == "Stand").or(own.first()).and_then(|a| self.c.animation(a.1).ok()).filter(|a| a.fits(&model));
-        if let Some(a) = idle {
-            pose(&mut model, &a);
-        }
         let [wide, high] = size_of(&self.c.config(Kind::Npc, id).ok()?);
+        let mut moves = None;
+        if let Some(a) = idle {
+            let still = model.clone();
+            pose(&mut model, &a);
+            moves = Moving::new(&still, a, [wide, high, wide]);
+        }
         for v in &mut model.verts {
             v.pos = [v.pos[0] * wide, v.pos[1] * high, v.pos[2] * wide];
         }
         let mut form = self.mesh(&model)?;
         form.mesh.alive = true;
+        if let Some((m, skin)) = moves {
+            (form.moves, form.mesh.skin) = (Some(m), skin);
+        }
         Some(form)
     }
     /// The nearest tile with ground on this floor.
@@ -748,12 +857,13 @@ impl World {
             };
             let n = [c.normal[0] as f32, c.normal[1] as f32, c.normal[2] as f32];
             let n = std::array::from_fn(|i| (0..3).map(|k| m[i][k] * n[k]).sum::<f32>());
-            heap.corners.push(Corner { pos: p, normal: byte(n), ..*c });
+            let [x, y, z, _] = byte(n);
+            heap.corners.push(Corner { pos: p, normal: [x, y, z, c.normal[3]], ..*c });
         }
         for p in s.form.mesh.patches.iter().filter(|p| self.is_grass(p.material)) {
             for i in &s.form.mesh.index[p.first as usize..][..p.count as usize] {
                 let c = &mut heap.corners[(i + first) as usize];
-                if let Some(col) = self.soil(level, c.pos[0], c.pos[2]).filter(|_| c.normal[3] == 0) {
+                if let Some(col) = self.soil(level, c.pos[0], c.pos[2]).filter(|_| c.normal[3] <= 0) {
                     // Lit like the ground, or it would stand out again.
                     let n = c.normal.map(|v| v as f32 / 127.0);
                     c.normal = byte([n[0] * 0.35, n[1].abs() * 0.35 + 0.65, n[2] * 0.35]);
@@ -793,22 +903,29 @@ impl World {
                     };
                     let over = if c.over > 0 { self.over.get(&(c.over as u32 - 1)).filter(|o| o.colour != Some(HOLE) || o.material >= 0) } else { None };
                     let hole = c.over > 0 && over.is_none();
+                    // What the ground is at a corner: the soil, or a path without an edge.
+                    let path = |n: &Cell| if n.over > 0 { self.over.get(&(n.over as u32 - 1)).filter(|o| o.soft && o.material >= 0 && !self.is_water(o.material)) } else { None };
+                    let kind = |n: &Cell| path(n).or_else(|| self.under.get(&(n.under as u32).checked_sub(1)?)).copied();
+                    let same = |a: &Look, b: &Look| a.material == b.material && a.size == b.size;
+                    let soft = path(c).is_some();
+                    let ends = near.map(kind);
                     // The kinds of ground that meet here. The first covers all, the others fade in.
-                    let mut kinds: Vec<u16> = vec![];
-                    if c.under > 0 {
-                        kinds.push(c.under);
-                        for k in near.iter().map(|n| n.under).filter(|k| *k > 0) {
-                            let same = |a: u16, b: u16| self.under.get(&(a as u32 - 1)).map(|l| (l.material, l.size as i32)) == self.under.get(&(b as u32 - 1)).map(|l| (l.material, l.size as i32));
-                            if !kinds.iter().any(|o| same(*o, k)) {
-                                kinds.push(k);
+                    let mut kinds: Vec<Look> = vec![];
+                    if c.under > 0 || soft {
+                        for l in kind(c).into_iter().chain(ends.into_iter().flatten()) {
+                            if !kinds.iter().any(|o| same(o, &l)) {
+                                kinds.push(l);
                             }
                         }
                     }
-                    let tint: Vec<[f32; 3]> = near.iter().map(|n| tone(if n.under > 0 { n.colour } else { c.colour })).collect();
+                    let tint: Vec<[f32; 3]> = near.iter().map(|n| match path(n) {
+                        Some(o) => o.colour.filter(|c| *c != HOLE).unwrap_or([1.0; 3]),
+                        None => tone(if n.under > 0 { n.colour } else { c.colour }),
+                    }).collect();
                     // Straight tiles without anything on them need two triangles only.
-                    for (upper, t) in faces(if c.over > 0 { c.shape } else { 0 }) {
+                    for (upper, t) in faces(if c.over > 0 && !soft { c.shape } else { 0 }) {
                         // On a shore that is where the ground itself goes on below the water.
-                        let upper = upper && c.over > 0 && !(hole && c.water.is_some());
+                        let upper = upper && c.over > 0 && !soft && !(hole && c.water.is_some());
                         if upper {
                             if hole {
                                 continue;
@@ -824,21 +941,19 @@ impl World {
                             heap.by.entry((how, o.material)).or_default().extend([first, first + 1, first + 2]);
                             continue;
                         }
-                        for (n, k) in kinds.iter().enumerate() {
-                            let Some(l) = self.under.get(&(*k as u32 - 1)) else { continue };
+                        for (n, l) in kinds.iter().enumerate() {
                             let first = heap.corners.len() as u32;
                             heap.corners.extend(t.map(|p| {
                                 let (q, s) = (place(p), share(p));
                                 let col: [f32; 3] = std::array::from_fn(|c| (0..4).map(|i| tint[i][c] * s[i]).sum());
-                                let same = |b: u16| b > 0 && self.under.get(&(b as u32 - 1)).is_some_and(|x| x.material == l.material && x.size == l.size);
-                                let much = if n == 0 { 1.0 } else { (0..4).map(|i| if same(near[i].under) { s[i] } else { 0.0 }).sum() };
+                                let much = if n == 0 { 1.0 } else { (0..4).map(|i| if ends[i].is_some_and(|x| same(&x, l)) { s[i] } else { 0.0 }).sum() };
                                 Corner { pos: q, normal: slope(p), uv: [q[0] / l.size, q[2] / l.size].map(|v| v.rem_euclid(4096.0)), colour: [(col[0] * 255.0) as u8, (col[1] * 255.0) as u8, (col[2] * 255.0) as u8, (much * 255.0) as u8] }
                             }));
                             heap.by.entry((if n == 0 { How::Solid } else { How::Fading }, l.material)).or_default().extend([first, first + 1, first + 2]);
                         }
                     }
                     if let Some(kind) = c.water.filter(|_| near.iter().any(|n| n.deep > 0.0)) {
-                        let o = self.over.get(&(kind as u32).saturating_sub(1)).copied().unwrap_or(Look { material: -1, colour: None, size: TILE });
+                        let o = self.over.get(&(kind as u32).saturating_sub(1)).copied().unwrap_or(Look { material: -1, colour: None, size: TILE, soft: false });
                         let col = o.colour.filter(|c| *c != HOLE).unwrap_or(SEA).map(|v| (v * 255.0) as u8);
                         let first = heap.corners.len() as u32;
                         heap.corners.extend([(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| {
@@ -899,11 +1014,11 @@ pub enum What {
     Person(u32),
 }
 /// `firm`: only what one can stand on.
-pub fn hit<'a>(blocks: impl Iterator<Item = &'a Arc<Block>>, eye: [f32; 3], way: [f32; 3], most: f32, people: bool, firm: bool) -> Option<Hit> {
+pub fn hit<'a>(blocks: impl Iterator<Item = &'a Arc<Block>>, eye: [f32; 3], way: [f32; 3], most: f32, show: Show, firm: bool) -> Option<Hit> {
     let mut best: Option<Hit> = None;
     let far = |b: &Option<Hit>| b.map_or(most, |h| h.far);
     for b in blocks {
-        for m in &b.meshes {
+        for m in b.meshes(show) {
             // Between the walls of its box.
             let (mut a, mut z) = (0.0f32, far(&best));
             for i in 0..3 {
@@ -917,13 +1032,13 @@ pub fn hit<'a>(blocks: impl Iterator<Item = &'a Arc<Block>>, eye: [f32; 3], way:
             if let Some((t, n, ground)) = meet(m, eye, way, far(&best), firm) {
                 let p: [f32; 3] = std::array::from_fn(|i| eye[i] + way[i] * t);
                 let off = |n: &Named| (0..3).map(|i| (n.centre[i] - p[i]).powi(2)).sum::<f32>().sqrt() / n.radius.max(1.0);
-                let of = b.named.iter().filter(|_| !ground).min_by(|a, b| off(a).total_cmp(&off(b)));
+                let of = b.named(show).filter(|_| !ground).min_by(|a, b| off(a).total_cmp(&off(b)));
                 let (what, centre, radius) = of.map_or((What::Ground, p, 0.0), |n| (What::Object(n.id), n.centre, n.radius));
                 best = Some(Hit { far: t, normal: n, what, centre, radius });
             }
         }
-        let all = b.spots.iter().map(|s| (s, false)).chain(b.people.iter().filter(|_| people && !firm).map(|s| (s, true)));
-        for (s, person) in all {
+        for s in b.spots(Show { people: show.people && !firm, ..show }) {
+            let person = s.form.mesh.alive;
             // Nobody climbs on flowers and mugs.
             if firm && s.radius < 900.0 {
                 continue;
@@ -1014,6 +1129,12 @@ fn end(d: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     #[test]
+    fn paths_without_an_edge() {
+        // Loose slabs, and planks.
+        assert!(look(&[1, 54, 49, 43, 12, 3, 29, 151, 9, 2, 0, 10, 11, 81, 7, 61, 43, 11, 0], true).unwrap().soft);
+        assert!(!look(&[3, 20, 86, 1, 102, 70, 46, 11, 126, 0], true).unwrap().soft);
+    }
+    #[test]
     fn shapes_fill_the_tile() {
         for shape in 0..48u8 {
             let area = |t: &[[f32; 2]; 3]| ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1])).abs() / 2.0;
@@ -1057,19 +1178,20 @@ mod tests {
         let corner = |x: f32, z: f32| Corner { pos: [x, 0.0, z], normal: [0, 127, 0, 0], ..Default::default() };
         let mut heap = Heap { corners: vec![corner(-10.0, -10.0), corner(10.0, -10.0), corner(0.0, 10.0)], ..Default::default() };
         heap.by.insert((How::Solid, -1), vec![0, 1, 2]);
-        let form = Arc::new(Form { mesh: heap.done(), centre: [0.0; 3], radius: 15.0 });
+        let form = Arc::new(Form { mesh: heap.done(), centre: [0.0; 3], radius: 15.0, moves: None });
         let mat = times(&shift([100.0, 50.0, 0.0]), &times(&eighths(2), &scaling([2.0, 1.0, 2.0])));
-        let spot = Spot { form, mat, centre: [100.0, 50.0, 0.0], radius: 30.0, id: 7 };
+        let spot = Spot { form, mat, centre: [100.0, 50.0, 0.0], radius: 30.0, id: 7, quest: false };
+        let show = Show { people: true, quest: false };
         let b = Arc::new(Block { at: (0, 0), meshes: vec![], spots: vec![spot], named: vec![], people: vec![], air: Air::default() });
-        let h = hit([&b].into_iter(), [100.0, 90.0, 0.0], [0.0, -1.0, 0.0], 1e6, true, false).unwrap();
+        let h = hit([&b].into_iter(), [100.0, 90.0, 0.0], [0.0, -1.0, 0.0], 1e6, show, false).unwrap();
         assert!((h.far - 40.0).abs() < 1e-3 && h.normal[1] > 0.99 && h.what == What::Object(7), "{h:?}");
         // The tip looks to the east now.
-        assert!(hit([&b].into_iter(), [117.0, 90.0, 0.0], [0.0, -1.0, 0.0], 1e6, true, false).is_some());
-        assert!(hit([&b].into_iter(), [83.0, 90.0, 17.0], [0.0, -1.0, 0.0], 1e6, true, false).is_some());
-        assert!(hit([&b].into_iter(), [117.0, 90.0, 17.0], [0.0, -1.0, 0.0], 1e6, true, false).is_none());
-        assert!(hit([&b].into_iter(), [100.0, 90.0, 0.0], [0.0, -1.0, 0.0], 30.0, true, false).is_none());
+        assert!(hit([&b].into_iter(), [117.0, 90.0, 0.0], [0.0, -1.0, 0.0], 1e6, show, false).is_some());
+        assert!(hit([&b].into_iter(), [83.0, 90.0, 17.0], [0.0, -1.0, 0.0], 1e6, show, false).is_some());
+        assert!(hit([&b].into_iter(), [117.0, 90.0, 17.0], [0.0, -1.0, 0.0], 1e6, show, false).is_none());
+        assert!(hit([&b].into_iter(), [100.0, 90.0, 0.0], [0.0, -1.0, 0.0], 30.0, show, false).is_none());
         // Too small to stand on.
-        assert!(hit([&b].into_iter(), [100.0, 90.0, 0.0], [0.0, -1.0, 0.0], 1e6, true, true).is_none());
+        assert!(hit([&b].into_iter(), [100.0, 90.0, 0.0], [0.0, -1.0, 0.0], 1e6, show, true).is_none());
     }
     /// RSCT_CACHE=folder cargo test -- --ignored
     /// Pieces of a wall that are longer than a tile stand in the middle of their tiles. RSCT_CACHE=folder
@@ -1082,6 +1204,27 @@ mod tests {
         // The staff shop of Varrock: three tiles from 3432 to 3434, on the edge between 3204 and 3205.
         let there = |x: f32, y: f32| b.spots.iter().any(|s| s.id == 135311 && (s.centre[0] / TILE - x).abs() < 0.3 && (s.centre[2] / TILE - y).abs() < 0.1);
         assert!(there(3205.0, 3433.5) && there(3201.0, 3433.5));
+    }
+    #[test]
+    #[ignore]
+    fn wisps_are_light() {
+        let c = Cache::new(crate::source::open_dir(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").as_ref()).unwrap(), None);
+        let w = World::new(Arc::new(c), 64).unwrap();
+        // A bright wisp shines, and has nothing black inside.
+        let f = w.mesh(&w.c.config_model(Kind::Npc, 18153).unwrap()).unwrap();
+        assert!(f.mesh.patches.iter().any(|p| w.surface(p.material).is_some_and(|s| s.material.glow)));
+        assert!(f.mesh.index.iter().all(|i| f.mesh.corners[*i as usize].colour[..3] != [0; 3]));
+    }
+    #[test]
+    #[ignore]
+    fn weeds_grow_in_their_patch() {
+        let c = Cache::new(crate::source::open_dir(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").as_ref()).unwrap(), None);
+        let w = World::new(Arc::new(c), 64).unwrap();
+        // The herb patch at the farm of Ardougne: two by two tiles, though the weeds do not say so.
+        assert_eq!(w.thing(8152).unwrap().size, [2, 2]);
+        // And the black sheet below them, which can only be clicked, is left out.
+        let f = w.form(8152, &w.thing(8152).unwrap(), 10).unwrap();
+        assert!(!f.mesh.patches.is_empty() && f.mesh.patches.iter().all(|p| p.material >= 0));
     }
     #[test]
     #[ignore]

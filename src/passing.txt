@@ -1,0 +1,513 @@
+# People who are only there during a quest or an event (q), and others who come and go but belong to the world (-),
+# where the game's files do not say so. Made by tools/passing.py on 2026-12-28 with the RuneScape Wiki, CC BY-NC-SA 3.0.
+q42 Bill
+q43 Bill
+q219 Fisherman
+q251 King Arthur
+q321 Angelo
+q322 Clive
+q378 Drunken Dwarf
+q1740 H.A.M. guard
+q1741 H.A.M. guard
+q1744 H.A.M. agent Charles
+q1745 H.A.M. agent Sam
+q1746 H.A.M. agent Christopher
+q1747 H.A.M. agent Daniel
+q1748 H.A.M. agent Michael
+q1859 Arzinian Being of Bordanzan
+q1988 Priest
+q2329 Muncher
+-2381 Mysterious ghost
+-2385 Mysterious ghost
+-2387 Mysterious ghost
+-2388 Mysterious ghost
+-2389 Mysterious ghost
+-2390 Mysterious ghost
+-2391 Mysterious ghost
+-2392 Mysterious ghost
+-2393 Mysterious ghost
+-2504 Sharimika
+-2507 Mamma Bufetta
+-2510 Layleen
+-2513 Karaday
+-2516 Safta Doc
+-2519 Gabooty
+-2522 Fanellaman
+q2567 Wise Old Man
+q2921 Sand storm
+q2962 Guard
+q2963 Guard
+q2964 Guard
+q2965 Guard
+q2966 Guard
+q2967 Guard
+q2968 Guard
+q2969 Guard
+q2970 Guard
+q2971 Guard
+-3402 Teplin Macagan
+-3609 Rory
+q3681 Nigel
+q3779 Arthur
+-4422 Fairy
+-4423 Fairy
+q4501 Ethereal Man
+q4502 Ethereal Lady
+q4504 Ethereal Expert
+q4505 Ethereal Perceptive
+q4506 Ethereal Guide
+q4507 Ethereal Fluke
+-4732 Skaldrun
+q4861 Sarius Guile
+-5020 Jack
+-5021 Jill
+-5022 Jeff
+q5157 Easter Bunny
+q5158 Chad Berry
+q5159 Carmilla Caramel
+q5160 Angus Almond
+q5161 Chad Berry
+q5162 Chad Berry
+q5163 Carmilla Caramel
+q5168 Carmilla Caramel
+q5169 Angus Almond
+q5170 Angus Almond
+-5261 Stonemason
+-5267 Jamila
+-5269 Sophanem guard
+-5271 Sophanem guard
+-5273 Sophanem guard
+-5275 Sophanem guard
+-5574 Scout
+-5575 Scout
+-5576 Scout
+-5802 Zanik
+-5830 Movario
+q6187 Morgan Le Faye
+q6190 Guard
+q6390 Grim Reaper
+q6507 Knight of the Eight-Fold Seal
+q6508 Grand Chamberlain of the Web
+q6509 Marshall of the Teeming Horde
+q6536 Master Web-Spinner
+q6731 Queen of Snow
+q6740 Snow
+q6741 Snow
+-7065 Trader Crewmember
+-7066 Trader Crewmember
+-7102 Kringk
+q7206 Cockroach
+q7209 Snail
+q7413 Fluffy
+q7414 Beny
+q7415 Bubbles
+q7416 Big Ben
+q7423 Impling worker
+q7425 Impling manager
+q7426 Impling worker
+q7429 Easter Bunny Jr
+q7430 Easter Bunny Jr
+q7431 Easter Bunny Jr
+q7432 Easter Bunny Jr
+q7433 Easter Bunny Jr
+q7434 Easter Bunny Jr
+q7435 Easter Bird
+q7436 Easter impling
+q7437 Easter impling
+q7438 Easter impling
+q7439 Easter impling
+q7440 Easter impling
+q7441 Impling worker
+q7442 Impling worker
+q8014 Haluned
+q8146 Zemouregal
+q8148 Zemouregal
+q8154 Armoured zombie
+q8155 Armoured zombie
+q8156 Armoured zombie
+q8157 Armoured zombie
+-8468 Local thug
+-8482 Mazchna
+q8753 Black Guard
+-8942 Callia
+-8944 Adam Antite
+q8954 TRH89_INVIS_NPC
+q8959 Tortle
+q8972 Spider Courtier
+q8973 Royal Fly-Catcher
+q8974 Keeper of the Royal Eggs
+q8975 Spider Queen
+q8976 Spider herald
+q8977 Grim Reaper
+q8979 Spider
+q8983 Muncher
+q9044 Assassin
+q9376 Snow imp
+q9389 Partygoer
+q9392 Partygoer
+q9395 Betty
+q9398 Queen of Snow
+q9399 Santa Claus
+q9401 Tiny Thom
+q9403 Jack Frost
+q9406 Louis the Camel
+q9407 General Wartface
+q9411 General Bentnoze
+q9421 Tiny Thom
+q9688 Easta Buni
+q9695 Big Ben
+q9696 Easter Bird
+-9698 Sir Owen
+-9699 Sir Owen
+q9705 Impling manager
+-11319 K'Chunk
+-11415 Fairy
+-11416 Fairy
+-11417 Fairy
+-11418 Fairy
+-11419 Fairy
+-11420 Fairy
+-11421 Fairy
+-11422 Fairy
+-11468 Arresting officer
+q11490 Splatter
+q11491 Spinner
+q11492 Torcher
+q11569 Wise Old Man
+q11705 Suspicious Rabbit
+q12362 Odd Jackrabbit
+q12363 Loitering Hare
+q12365 Count Rivance
+q12376 Zabeth Corvid
+q12379 Grim Reaper
+q12380 Edgar
+q12381 Allan
+q12385 Greta
+q12389 Helga
+q12394 Minstrel Web
+q12396 Dancer
+q12397 Dancer
+q12398 Dancer
+q12399 Dancer
+q12400 Dancer
+q12411 INVISIBLE
+q12413 INVISIBLE
+q12414 INVISIBLE
+q12415 INVISIBLE
+q12416 INVISIBLE
+q12417 INVISIBLE
+q12423 Purple spider
+q12425 Red spider
+-13109 Common jadinko
+-13110 Common jadinko
+-13111 Common jadinko
+-13112 Common jadinko
+-13113 Common jadinko
+-13114 Common jadinko
+-13115 Common jadinko
+-13116 Common jadinko
+-13117 Common jadinko
+-13118 Common jadinko
+-13121 Amphibious jadinko
+-13122 Amphibious jadinko
+-13123 Amphibious jadinko
+-13124 Amphibious jadinko
+-13125 Amphibious jadinko
+-13126 Amphibious jadinko
+-13127 Amphibious jadinko
+-13128 Amphibious jadinko
+-13129 Amphibious jadinko
+-13133 Aquatic jadinko
+-13134 Aquatic jadinko
+-13135 Aquatic jadinko
+-13136 Aquatic jadinko
+-13137 Aquatic jadinko
+-13138 Aquatic jadinko
+-13139 Aquatic jadinko
+-13140 Aquatic jadinko
+-13141 Aquatic jadinko
+-13145 Carrion jadinko
+-13146 Carrion jadinko
+-13147 Carrion jadinko
+-13148 Carrion jadinko
+-13149 Carrion jadinko
+-13150 Carrion jadinko
+-13151 Carrion jadinko
+-13152 Carrion jadinko
+-13153 Carrion jadinko
+-13157 Saradomin jadinko
+-13158 Saradomin jadinko
+-13159 Saradomin jadinko
+-13160 Saradomin jadinko
+-13161 Saradomin jadinko
+-13162 Saradomin jadinko
+q13242 Monkey guard
+q13254 Snow angel statue
+q13255 Seal
+q13256 Seal
+q13257 Seal
+q13258 Seal
+q13259 Seal
+q13260 Seal
+q13261 Fishing spot
+q13262 Fishing spot
+q13263 Fishing spot
+q13264 Fishing spot
+q13265 Fishing spot
+q13266 Fishing spot
+q13267 Fishing spot
+q13268 Fishing spot
+q13269 Fishing spot
+q13270 Fishing spot
+q13271 Fishing spot
+q13272 Fishing spot
+q13278 General Wartface
+q13279 General Bentnoze
+q13280 Thok, Master of Dungeoneering
+q13281 Rewards trader
+q13283 Manni the Reveller
+q13284 Brundt the Chieftain
+q13285 Thorvald the Warrior
+q13286 Swensen the Navigator
+q13287 Olaf the Bard
+q13637 Snowman
+q13638 Rabbit
+q13639 Rabbit
+q13640 Rabbit
+q13641 Antipodean squirrel
+q13642 Queen of Snow
+q13645 Queen of Snow
+q13648 River spirit
+q13649 Cloud spirit
+q13650 Jack Frost
+q13651 Easter Bunny
+q13656 Snow imp
+-14055 Dean Vellio
+q14379 Beauty
+q14380 Infinity
+q14382 Dardar
+q14385 Death
+q14386 Death
+q14389 Muncher
+q14392 Fame
+q14393 Horses
+q14398 Crow
+q14711 Timmy
+q14713 Wizard Grayzag
+q14718 Wizard Mizgog
+q14723 Sedridor
+q14724 Kringle
+q14728 Kris
+q14732 Wizard Frumscone
+q14733 Zavistic Rarve
+q14744 Sedridor
+q14745 Zavistic Rarve
+q14746 Aubury
+q14747 Thormac
+q14748 Wizard Distentor
+q14750 Wizard Acantha
+q14751 Wizard Vief
+q14752 Wizard Korvak
+q14755 Wizard Sioncorn
+q14756 Wizard Shug
+q14758 Timmy
+q14760 Isidor
+q14763 Wizard Whitezag
+-15044 Rutmir Arnhold
+q15648 Reginald the Gielinor Guide
+q15801 Lady Keli
+q15876 Lady Keli
+q15886 Skulls mercenary
+q15887 Skulls mercenary
+q15889 Skulls mercenary
+q15890 Skulls mercenary
+q16633 Little 'Elper
+q16634 Little 'Elper
+q16635 Little 'Elper
+q16636 Little 'Elper
+q16887 Memstix
+-16898 Ghost legionary
+q17062 Runestax
+q17385 Pigzilla piglet
+q17386 Son of Pigzilla
+q17387 Pigzilla pig
+-17473 Ghost legionary
+-17474 Ghost legionary
+-17475 Ghost legionary
+-17476 Ghost legionary
+-19523 Adyna
+-19651 Vigr
+-19661 Red Axe cat
+-19758 Elen Anterth
+q20164 Death
+-20231 Junior
+-20232 Andy
+-20233 Joey
+-20234 Trouble
+-20235 Hingy
+-20236 Zolty
+-20237 Neil
+-20238 Yanny
+-20239 Matty
+-20240 Stace
+-20241 Damo
+-20242 Ian
+-20243 Xander
+-20244 Steve-o
+-20245 Jamie
+-20246 Stewie
+-20247 Johnny
+-20278 Madoc
+-20288 Gorajo hoardstalker
+q20401 Xenia
+-20862 Fluffs
+-20871 Catbot 9000
+-20875 Grumps
+-20876 Grumps
+-20879 'Fraidy cat
+q20939 Ringleader Vyvyan
+q20942 Imp
+q20947 Easter Bunny
+-20986 Blast Furnace Foreman
+q21544 Haluned
+q21831 Peck
+q21832 Lunch
+q21833 Tunks
+-21858 Kerrit
+-21859 Choloa
+-21860 Popoca
+-21861 Snuffle
+q21940 Amascut
+q22043 Santa Claus
+q22079 Master Chef
+q22382 Gilly Willikers
+q22386 Farmer Jimbo
+q22387 Farmer Jimbo
+q22388 Farmer Jimbo
+q22389 Farmer Jimbo
+q22390 Farmer Jimbo
+q22391 Farmer Jimbo
+q22392 Farmer Jimbo
+q22393 Farmer Jimbo
+q22394 Farmer Jimbo
+q22395 Farmer Jimbo
+q22396 Farmer Jimbo
+q22411 Wendy
+q22415 Easter Bunny
+-22708 The Iron Link
+-22944 Navigator Jemi
+-22966 Quartermaster Gully
+-22967 Navigator Jemi
+-22968 Navigator Jemi
+-23161 Princess
+q23296 Dragith Nurn
+q23325 The death of innocence
+q23326 The making of a monster
+q23327 The first master
+q23328 The first betrayal
+q23329 Confronting the necromancer
+q23507 Iron Doc
+q23508 Dr Fenkenbrain
+q23510 God construct
+q23514 Spare parts
+q23515 Former assistant.
+q23520 Rabbit
+q23521 Rabbit
+q23522 Rabbit
+q23772 INVISIBLE
+q23773 INVISIBLE
+q23774 INVISIBLE
+-24151 Velrak the explorer
+q24173 Easter Bunny
+-24777 Ka
+q25109 Menaphite Smuggler
+q25273 Reginald the Gielinor Guide
+q25274 Brynna the Survival Expert
+q25275 Lev the Master Chef
+q25276 Arthur the Quest Guide
+-25842 Jack the yak
+-25844 Malcolm
+q25895 Do not translate
+-26398 Spa owner
+-26407 General store assistant
+-26411 Armour store assistant
+-26413 Rune store assistant
+-26416 Gem store assistant
+-26418 Guard
+-26420 Guard
+-26422 Guard
+-26424 Guard
+q26798 Peter
+q26799 Peter
+q26800 Peter
+q26809 Eva
+-26821 Fayez the Guard
+-26975 Ghost legionary
+-26976 Ghost legionary
+-26977 Ghost legionary
+-26978 Ghost legionary
+-26979 Ghost legionary
+-26980 Ghost legionary
+-26981 Ghost praetorian
+-26982 Ghost praetorian
+-26994 Famine
+q27016 Easter Bunny
+q27018 Caelyn Kadaan
+q27020 Annette Kadaan
+q27021 Annette Kadaan
+q27310 Pestilence
+q27312 Ghost
+q27329 Death's dogwalker
+q27377 Taylor
+q27744 Regina
+q27748 Wannabe Cultist
+q27753 Thaerisk Cemphier
+q27754 Kaqemeex
+q27755 Athletix
+q27756 Wittelstix
+q28488 Greg
+q28492 Ed
+q28493 Luna
+q28495 Loba
+q28497 Greg
+q28499 Ed
+q28501 Morgan
+q28510 Ravenous skeleton
+q28654 Postie Pete
+q28655 Parcel Pete
+q28656 Santa's head elf
+q28868 Pondkeeper
+q28869 Craftmaster
+q28870 Pastkeeper
+q28963 Ayah
+q29166 Mystical wisp
+q29616 Anne Dimitri
+q29688 Khazard guard
+q29689 Khazard guard
+q29690 Khazard guard
+q29790 Postie Pete
+q29791 Parcel Pete
+q29792 Santa's head elf
+q29824 Aster
+q29960 Kilo Duck
+q30598 Pumpkin Pete
+q30839 Spring Picnic girl
+q30840 Bunny boy
+q30844 Cocoa Bunny
+q30889 Sir Tiffy Cashien
+q31375 Pestilence
+q31376 Famine
+q31377 War
+q31378 Death
+q31379 Frank
+q31388 Imp
+q31393 Suit of armour
+q31489 Maeve
+q31491 Shannon
+q31578 Lead Archaeologist Kerner
+q31683 Riding Tutor Fabio
+q31708 Maisa
+q32396 Guy
+q32398 Dolly
+q32667 'Shady' Sullivan
+q32920 Lady Grey

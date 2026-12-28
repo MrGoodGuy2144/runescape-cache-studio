@@ -396,6 +396,10 @@ pub struct Material {
     pub tint: f32,
     /// The same on scenery and skies, where the game whitens the colours of some.
     pub still: f32,
+    /// It shines by itself, whatever falls on it.
+    pub glow: bool,
+    /// And its light comes on top of what is behind it.
+    pub adds: bool,
     /// 0 solid, 1 cut-out, 2 see-through.
     pub alpha: u8,
     pub cutoff: u8,
@@ -413,6 +417,11 @@ impl Material {
             // Before the mean colour at the end: how much the colours are whitened.
             if let [.., white, _, _] = d {
                 m.still = 1.0 - *white as f32 / 255.0;
+            }
+            if let [.., effect, _, _, _, _, _, _, _, _, _, _, glow, _, _, _] = d {
+                // Lava, fire, magic and skies have the sixth effect.
+                m.glow = *effect == 6;
+                m.adds = m.glow && *glow == 255 && m.alpha == 2;
             }
             return Ok(m);
         }
@@ -443,7 +452,7 @@ impl Material {
         let alpha = r.u8()?;
         let cutoff = if alpha == 1 { r.u8()? } else { 128 };
         let tint = tint.clamp(0.0, 1.0);
-        Ok(Self { texture, tint, still: tint, alpha, cutoff })
+        Ok(Self { texture, tint, still: tint, glow: false, adds: false, alpha, cutoff })
     }
     fn parse_old(r: &mut Reader, id: u32) -> Result<Self> {
         r.take(3)?;
@@ -488,7 +497,7 @@ impl Material {
         }
         let alpha = r.u8()?;
         let cutoff = if alpha == 1 { r.u8()? } else { 128 };
-        Ok(Self { texture, tint: 1.0, still: 1.0, alpha, cutoff })
+        Ok(Self { texture, tint: 1.0, still: 1.0, glow: false, adds: false, alpha, cutoff })
     }
 }
 
@@ -510,6 +519,11 @@ mod tests {
         assert_eq!(old("000202000000030000449300004494090020000c3f4000000001000001000000000000000000000100ff0000").still, 0.0);
         let dark = old("00010100000001000031b0090020000c0001000001000000000000000002000100640c32");
         assert!((dark.still - 0.608).abs() < 0.001 && dark.tint == 1.0 && dark.texture == Some(0x31b0));
+        // Green light in a rift, water of magic, and stone.
+        let glow = |d: &[u8]| Material::parse(d, 5).map(|m| (m.glow, m.adds)).unwrap();
+        assert_eq!(glow(&[0, 0, 0, 0, 0, 0, 9, 0, 0, 63, 151, 0, 0, 63, 152, 9, 0, 32, 0, 13, 1, 1, 0, 0, 1, 6, 1, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 123]), (true, false));
+        assert_eq!(glow(&[0, 1, 1, 0, 0, 0, 9, 0, 0, 23, 57, 0, 0, 23, 58, 9, 0, 32, 0, 13, 1, 1, 2, 1, 64, 128, 1, 6, 1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 255, 0, 116, 118]), (true, true));
+        assert_eq!(glow(&[0, 1, 1, 0, 0, 0, 1, 0, 0, 61, 106, 9, 0, 32, 0, 12, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 74]), (false, false));
         assert_eq!(old("0001010000000100003eba090020000c0001000001000000000000000002000100000069").still, 1.0);
     }
     #[test]

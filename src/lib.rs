@@ -22,6 +22,7 @@ pub mod routes;
 pub mod schema;
 pub mod search;
 pub mod source;
+pub mod stages;
 pub mod transmog;
 pub mod update;
 pub mod used;

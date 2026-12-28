@@ -567,6 +567,16 @@ impl App {
     }
     /// Keys and buttons of the map that also work without its bar.
     fn map_keys(&mut self, ctx: &egui::Context, typing: bool) {
+        // A world nobody looks at is kept for a minute, but not with other settings.
+        let now = ctx.input(|i| i.time);
+        if let Some((_, since)) = &mut self.map.rest {
+            *since = since.min(now);
+            if now - *since > 60.0 || self.page == Page::Settings {
+                self.map.rest = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs(61));
+            }
+        }
         if self.page != Page::Map {
             self.fill_screen(false);
             return;
