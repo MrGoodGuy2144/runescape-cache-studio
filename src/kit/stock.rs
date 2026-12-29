@@ -949,7 +949,7 @@ mod tests {
         fn look(world: &Arc<World>, block: Vec<Arc<crate::world::Block>>, eye: [f32; 3], to: [f32; 3]) -> Look {
             let d: [f32; 3] = std::array::from_fn(|i| to[i] - eye[i]);
             let air = block[0].air;
-            Look { world: world.clone(), blocks: block, show: Show::default(), actors: vec![], sprites: vec![], eye, yaw: d[0].atan2(d[2]), pitch: d[1].atan2(d[0].hypot(d[2])), wide: 0.4, air, sky: None, far: 400.0 * TILE, size: SIZE, samples: 4, shadows: true, mid: to, shade: 28.0 * TILE, idle: false, seconds: 0.0, keep: true }
+            Look { world: world.clone(), blocks: block, ahead: vec![], show: Show::default(), without: None, actors: vec![], sprites: vec![], eye, yaw: d[0].atan2(d[2]), pitch: d[1].atan2(d[0].hypot(d[2])), wide: 0.4, air, sky: None, far: 400.0 * TILE, size: SIZE, samples: 4, shadows: true, mid: to, shade: 28.0 * TILE, idle: false, seconds: 0.0, keep: true }
         }
         fn draw(gl: &eframe::glow::Context, street: &Street, l: &Look) -> Img {
             street.try_paint(gl, l, [0, 0, SIZE[0] as i32, SIZE[1] as i32], Duration::from_secs(60)).unwrap();

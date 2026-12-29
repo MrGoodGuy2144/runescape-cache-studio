@@ -186,7 +186,7 @@ impl Stage {
 type Entry<'a> = (&'a str, u32, Option<[u8; 3]>);
 
 #[allow(clippy::too_many_arguments)]
-fn menu<T: Copy + PartialEq>(ui: &mut egui::Ui, title: &str, on: bool, find: &mut String, fixed: &[(&str, T)], rows: &[Entry], what: &str, value: &mut T, make: fn(u32) -> T, key: &str, fav: &mut Favorites) {
+pub(super) fn menu<T: Copy + PartialEq>(ui: &mut egui::Ui, title: &str, on: bool, find: &mut String, fixed: &[(&str, T)], rows: &[Entry], what: &str, value: &mut T, make: fn(u32) -> T, key: &str, fav: &mut Favorites) {
     let mut short: String = title.chars().take(30).collect();
     if short.len() < title.len() {
         short += "...";

@@ -735,11 +735,63 @@ mod tests {
             assert!(off(&app, &lock).0 > 0.99);
             settle(&mut app, &mut frame);
             shot("lock-pad.png");
+            // Its animations: open, down, play, and none of that does what these buttons do elsewhere.
+            let state = |app: &App| app.map.street.as_ref().unwrap().play.as_ref().map(|p| p.state());
+            push(&mut app, &mut frame, Button::LeftThumb);
+            let t = Instant::now();
+            while state(&app).is_some_and(|s| s.3) {
+                assert!(t.elapsed() < Duration::from_secs(40), "keeps loading");
+                frame(&mut app, vec![]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (own, all, now, _) = state(&app).expect("a menu");
+            println!("{own} animations of its own, {all} in all after {:?}", t.elapsed());
+            assert!(own > 0 && all > own && now.is_none() && app.map.street.as_ref().unwrap().asks());
+            let (level, page) = (app.map.level, app.page);
+            for _ in 0..4 {
+                push(&mut app, &mut frame, Button::DPadDown);
+            }
+            push(&mut app, &mut frame, Button::South);
+            stay(&mut app, &mut frame, None);
+            let playing = state(&app).unwrap().2.expect("it plays");
+            shot("act-1.png");
+            stay(&mut app, &mut frame, None);
+            shot("act-2.png");
+            assert!(app.map.level == level && app.page == page && app.map.flight.is_none());
+            push(&mut app, &mut frame, Button::RightTrigger);
+            push(&mut app, &mut frame, Button::East);
+            assert!(!app.map.street.as_ref().unwrap().asks() && app.map.flight.is_none() && state(&app).unwrap().2 == Some(playing));
+            stay(&mut app, &mut frame, None);
+            shot("act-3.png");
+            // As usual again.
+            push(&mut app, &mut frame, Button::LeftThumb);
+            for _ in 0..4 {
+                push(&mut app, &mut frame, Button::LeftTrigger);
+            }
+            push(&mut app, &mut frame, Button::South);
+            assert!(state(&app).unwrap().2.is_none());
+            tap(&mut app, &mut frame, Key::Escape);
+            assert!(!app.map.street.as_ref().unwrap().asks() && app.map.street.as_ref().unwrap().lock.is_some());
+            // The name of the place, and the same sky everywhere.
+            let sky = crate::backdrop::skies(app.cache.as_ref().unwrap()).unwrap().into_iter().find(|s| s.name.to_lowercase().contains("night")).expect("a sky at night");
+            println!("sky {}", sky.name);
+            app.settings.street.sky = Some(sky.model);
+            app.map.street.as_mut().unwrap().title_for_test();
+            stay(&mut app, &mut frame, None);
+            stay(&mut app, &mut frame, None);
+            shot("title.png");
+            app.settings.street.sky = None;
+            settle(&mut app, &mut frame);
             // The right stick comes closer, and letting go brings the view back.
             let wide = |app: &App| app.map.street.as_ref().unwrap().wide;
             let before = wide(&app);
             hold(&mut app, &mut frame, Now { right: [0.0, 1.0], ..Default::default() });
             println!("zoom {before} to {}", wide(&app));
+            // Sideways it does nothing.
+            let old = app.map.street.as_ref().map(|s| (s.feet, s.yaw, s.wide)).unwrap();
+            hold(&mut app, &mut frame, Now { right: [1.0, 0.0], ..Default::default() });
+            let new = app.map.street.as_ref().map(|s| (s.feet, s.yaw, s.wide)).unwrap();
+            assert!((new.1 - old.1).abs() < 0.001 && new.0 == old.0 && new.2 == old.2, "{old:?} {new:?}");
             assert!(wide(&app) < before * 0.3 && off(&app, &lock).0 > 0.9999);
             settle(&mut app, &mut frame);
             shot("lock-zoom.png");

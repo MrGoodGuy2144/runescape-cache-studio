@@ -196,6 +196,11 @@ impl MapView {
             _ => format!("{x}, {y}"),
         }
     }
+    /// The town or dungeon here. Nothing where the map has no name close by.
+    pub(super) fn place_here(&self) -> Option<&str> {
+        let Some(Ok(l)) = &self.loaded else { return None };
+        l.others.entered((self.mid[0] as u32, self.mid[1] as u32, self.level))
+    }
     /// Leaves the map and stands on this tile.
     pub fn stand(&mut self, x: u32, y: u32) {
         let to = [x as f32 + 0.5, y as f32 + 0.5];
@@ -445,6 +450,9 @@ impl App {
             }
             if on {
                 self.street_options(ui);
+                if let (Some(s), Some(c)) = (&mut m.street, &self.cache) {
+                    s.sky_menu(ui, c, &mut self.settings.street.sky, &mut self.settings.favorites);
+                }
             }
             for (sign, by, tip) in [("−", 0.5, "Farther away"), ("+", 2.0, "Closer")] {
                 if on {
@@ -513,7 +521,7 @@ impl App {
     /// Buttons of a controller, except the one that chooses.
     fn map_pad(&mut self, m: &mut MapView) {
         let pad = &self.pad.now;
-        if pad.pressed.is_empty() || m.map().is_none() || m.menu.is_some() {
+        if pad.pressed.is_empty() || m.map().is_none() || m.menu.is_some() || m.street.as_ref().is_some_and(|s| s.asks()) {
             return;
         }
         let floor = pad.hit(Button::DPadUp) as i32 - pad.hit(Button::DPadDown) as i32;

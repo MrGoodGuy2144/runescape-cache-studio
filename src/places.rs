@@ -94,17 +94,31 @@ impl Places {
     }
 
     /// The dungeon, or on the surface the nearest name on the map.
-    pub fn name(&self, (x, y, _): Place) -> &str {
+    pub fn name(&self, at: Place) -> &str {
+        self.place(at).unwrap_or(if self.areas.iter().any(|a| a.has(at.0, at.1)) { "Surface" } else { "Unnamed part of the world" })
+    }
+    /// What one enters: a dungeon, a town, or outside of those a smaller place. No kingdoms, as they
+    /// would be named on every road between two towns.
+    pub fn entered(&self, (x, y, level): Place) -> Option<&str> {
+        if self.areas.iter().filter(|a| a.has(x, y)).min_by_key(|a| a.tiles()).is_some_and(|a| a.name != "RuneScape Surface") {
+            return self.place((x, y, level));
+        }
+        let far = |t: &&(String, u8, u32, u32)| t.2.abs_diff(x).max(t.3.abs_diff(y));
+        let near = |size: u8, most: u32| self.towns.iter().filter(|t| t.1.min(2) == size && far(t) <= most && !t.0.starts_with("Kingdom of ")).min_by_key(far);
+        near(1, 45).or_else(|| near(0, 25)).or_else(|| near(1, 70)).or_else(|| near(2, 160)).map(|t| &t.0[..])
+    }
+    /// The same as the name, or nothing without one close by.
+    pub fn place(&self, (x, y, _): Place) -> Option<&str> {
         let area = self.areas.iter().filter(|a| a.has(x, y)).min_by_key(|a| a.tiles());
         let surface = area.is_none_or(|a| a.name == "RuneScape Surface");
         if let Some(a) = area.filter(|_| !surface) {
-            return &a.name;
+            return Some(&a.name);
         }
         // A town reaches farther than a single building.
         let far = |t: &&(String, u8, u32, u32)| t.2.abs_diff(x).max(t.3.abs_diff(y));
         let size = |t: &&(String, u8, u32, u32)| t.1.min(2) as usize;
         let best = self.towns.iter().filter(|t| far(t) <= [30, 80, 160][size(t)]).min_by_key(|t| far(t) * [8, 4, 2][size(t)]);
-        best.map_or(if area.is_some() { "Surface" } else { "Unnamed part of the world" }, |t| &t.0)
+        best.map(|t| &t.0[..])
     }
 }
 
@@ -162,5 +176,29 @@ mod tests {
         let banker = p.of(&c, Kind::Npc, 496).unwrap();
         assert!(banker.at.iter().all(|a| p.name(*a) == "Al Kharid"), "{}", p.name(banker.at[0]));
         assert!(p.of(&c, Kind::Object, 782).unwrap().at.len() > 10);
+    }
+    /// The names one meets on the way, as street view writes them.
+    #[test]
+    #[ignore]
+    fn on_the_way() {
+        let c = Cache::new(crate::source::open_dir(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").as_ref()).unwrap(), None);
+        let p = Places::new(&c).unwrap();
+        let mut met: Vec<&str> = vec![];
+        let way = [(3213u32, 3424u32), (3213, 3380), (3230, 3300), (3222, 3218), (3105, 3250), (2965, 3380)];
+        for w in way.windows(2) {
+            for i in 0..=100u32 {
+                let at = |a: u32, b: u32| (a * (100 - i) + b * i) / 100;
+                let n = p.entered((at(w[0].0, w[1].0), at(w[0].1, w[1].1), 0)).unwrap_or("-");
+                if met.last() != Some(&n) {
+                    met.push(n);
+                }
+            }
+        }
+        println!("{met:?}");
+        assert!(["Varrock", "Lumbridge", "Draynor Village", "Falador"].iter().all(|n| met.iter().filter(|m| *m == n).count() == 1));
+        assert_eq!(p.name((3213, 3424, 0)), "Varrock");
+        for (at, name) in [((3112, 3155), "Wizards' Tower"), ((2928, 3286), "Crafting Guild"), ((3200, 3700), "Wilderness"), ((3165, 3490), "Grand Exchange"), ((3126, 3244), "Draynor Village"), ((2965, 3380), "Falador")] {
+            assert_eq!(p.entered((at.0, at.1, 0)), Some(name));
+        }
     }
 }

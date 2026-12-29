@@ -1,4 +1,5 @@
 //! The window.
+mod act;
 mod detail;
 mod dress;
 mod find;
@@ -600,7 +601,7 @@ impl App {
             _ => {}
         }
         let (mut full, mut hud, mut leave) = (self.pad.now.hit(gilrs::Button::Start), self.pad.now.hit(gilrs::Button::Select), false);
-        let used = self.map.drop || self.map.menu.is_some();
+        let used = self.map.drop || self.map.menu.is_some() || self.map.street.as_ref().is_some_and(|s| s.asks());
         ctx.input_mut(|i| {
             full |= i.consume_key(Modifiers::NONE, Key::F11);
             hud |= !typing && i.consume_key(Modifiers::NONE, Key::H);

@@ -288,10 +288,24 @@ unsafe fn upload<'a>(gl: &Context, levels: impl Iterator<Item = (usize, usize, s
 /// The six sides of a sky.
 unsafe fn cube(gl: &Context, faces: &[crate::image2d::Img; 6]) -> Result<Tex> {
     unsafe {
+        let t = cube_room(gl, faces)?;
+        (0..6).for_each(|i| cube_side(gl, t, i, &faces[i]));
+        Ok(t)
+    }
+}
+/// One of the sides.
+unsafe fn cube_side(gl: &Context, t: Tex, i: usize, f: &crate::image2d::Img) {
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(t));
+        gl.tex_sub_image_3d(glow::TEXTURE_2D_ARRAY, 0, 0, 0, i as i32, f.w as i32, f.h as i32, 1, glow::RGBA, glow::UNSIGNED_BYTE, PixelUnpackData::Slice(Some(&f.px)));
+    }
+}
+/// Room for them.
+unsafe fn cube_room(gl: &Context, faces: &[crate::image2d::Img; 6]) -> Result<Tex> {
+    unsafe {
         let t = gl.create_texture().map_err(|e| anyhow!(e))?;
         gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(t));
-        let all: Vec<u8> = faces.iter().flat_map(|i| i.px.iter().copied()).collect();
-        gl.tex_image_3d(glow::TEXTURE_2D_ARRAY, 0, glow::RGBA8 as i32, faces[0].w as i32, faces[0].h as i32, 6, 0, glow::RGBA, glow::UNSIGNED_BYTE, PixelUnpackData::Slice(Some(&all)));
+        gl.tex_image_3d(glow::TEXTURE_2D_ARRAY, 0, glow::RGBA8 as i32, faces[0].w as i32, faces[0].h as i32, 6, 0, glow::RGBA, glow::UNSIGNED_BYTE, PixelUnpackData::Slice(None));
         for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
             gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, k, v as i32);
         }

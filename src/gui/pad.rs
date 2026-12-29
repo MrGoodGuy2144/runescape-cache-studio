@@ -42,6 +42,8 @@ impl Now {
             (Button::Select, _) => "View",
             (Button::RightThumb, true) => "R3",
             (Button::RightThumb, _) => "RS",
+            (Button::LeftThumb, true) => "L3",
+            (Button::LeftThumb, _) => "LS",
             _ => "",
         }
     }

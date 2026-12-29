@@ -50,7 +50,9 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   stairs or fly. Right-click a thing or a person to open its page. People and monsters stand at their known places, most
   of them from the RuneScape Wiki. A small map shows where you are, what you see can be saved as a picture, and the draw distance can be changed. T locks on to
   the person or thing you point at: the view stays on it while you walk, and going sideways or dragging circles around it.
-  The mouse wheel or the right stick up and down zooms in on it. *Real steps* walks as on foot, at the pace of the game.
+  The mouse wheel or the right stick up and down zooms in on it. M opens a menu with its animations, and the one you choose
+  plays until you let go. *Sky* shows the same sky everywhere, and *View > Place names* writes the name of a town or dungeon
+  across the picture when you enter it. *Real steps* walks as on foot, at the pace of the game.
   People and things that are only there during a quest or an event are left out unless *Quest-only stuff* is on.
   The map flies down into it and back up. The *View* menu has idle animations for people, monsters and things, and how
   far away shadows are drawn. It needs a graphics card.
@@ -59,7 +61,7 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 - **Controller:** the world map and street view work with a game controller. On the map the left stick moves, the triggers
   zoom, A (Cross) chooses what is in the middle, Y (Triangle) stands there, X (Square) goes below ground, and the
   directional buttons change the floor or go through the places found. In street view the sticks walk and look, a shoulder
-  button is faster, A opens what you look at, pressing the right stick locks on to it (up and down then zooms), X flies and Y goes back to the map. Menu (Options)
+  button is faster, A opens what you look at, pressing the right stick locks on to it (it then only zooms, and the left one goes around), pressing the left stick then opens its animations, X flies and Y goes back to the map. Menu (Options)
   is full screen and View (Create) hides the HUD. B (Circle) goes back.
 - **On the map:** items, NPCs, objects and quests have a list of every known place where they are, and each is a link to
   the map. Objects and quests come from the game's files. The game stores only few places of NPCs, so most of those, and

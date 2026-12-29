@@ -1098,7 +1098,7 @@ impl App {
             s.land.load(&ctx, &world, eyes.eye, far, far + 32.0);
             // A film has a time of its own.
             let dt = s.film.as_mut().map_or(dt, |f| f.pause());
-            if s.land.weather(&ctx, &world, eyes.eye, dt) {
+            if s.land.weather(&ctx, &world, eyes.eye, None, dt) {
                 ctx.request_repaint();
             }
             (air, sky, blocks, ready) = (s.land.air.unwrap_or_default(), s.land.heaven(), s.land.list().cloned().collect(), !s.land.busy());
@@ -1122,10 +1122,13 @@ impl App {
         } else {
             ready && s.snap
         };
+        let ahead = if stage { vec![] } else { s.land.ahead().cloned().collect() };
         let frame = card::Look {
+            ahead,
             world,
             blocks,
             show: s.show(),
+            without: None,
             actors: s.actors.clone(),
             sprites: s.sprites.clone(),
             eye: eyes.eye,
@@ -1153,7 +1156,7 @@ impl App {
             }
             let v = info.viewport_in_pixels();
             card.paint(gl, &frame, [v.left_px, v.from_bottom_px, v.width_px, v.height_px]);
-            if card.unfinished() || !card.works() || frame.idle || frame.keep {
+            if card.unfinished() || card.preparing() || !card.works() || frame.idle || frame.keep {
                 c.request_repaint();
             }
         });

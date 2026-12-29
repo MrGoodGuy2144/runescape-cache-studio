@@ -120,18 +120,12 @@ pub fn unpack(raw: &[u8]) -> Result<Vec<u8>> {
         }
         2 => read_exact_size(flate2::read::GzDecoder::new(body), size).context("gzip"),
         3 => {
-            use lzma_rs::decompress::raw::{LzmaDecoder, LzmaParams, LzmaProperties};
             ensure!(body.len() > 5, "lzma data too short");
-            let p = body[0] as u32;
-            ensure!(p < 225, "bad lzma properties");
-            let props = LzmaProperties { lc: p % 9, lp: p / 9 % 5, pb: p / 45 };
-            let dict = u32::from_le_bytes(body[1..5].try_into().unwrap()).max(4096);
-            let mut out = Vec::with_capacity(size.min(64 << 20));
-            LzmaDecoder::new(LzmaParams::new(props, dict, Some(size as u64)), None)
-                .and_then(|mut d| d.decompress(&mut &body[5..], &mut out))
-                .map_err(|e| anyhow!("lzma: {e:?}"))?;
-            ensure!(out.len() == size, "lzma unpacked to {} bytes, expected {size}", out.len());
-            Ok(out)
+            ensure!(body[0] < 225, "bad lzma properties");
+            // Nothing refers to anything before the beginning, so more than its size is never needed.
+            let dict = u32::from_le_bytes(body[1..5].try_into().unwrap()).min(size as u32).max(4096);
+            let d = lzma_rust2::LzmaReader::new_with_props(&body[5..], size as u64, body[0], dict, None).map_err(|e| anyhow!("lzma: {e}"))?;
+            read_exact_size(d, size).context("lzma")
         }
         k => bail!("unknown compression type {k}"),
     }

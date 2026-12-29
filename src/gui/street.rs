@@ -1,12 +1,13 @@
 //! Street view: stands in the world of the game, looks around and walks through it.
+use super::act::Play;
 use super::map::{MapView, pack};
 use super::work::{Task, take};
 use super::{App, Page, accent};
-use crate::backdrop::Sky;
+use crate::backdrop::{Sky, SkyBox, skies};
 use crate::cache::{Cache, Kind};
 use crate::gpu::street as card;
 use crate::map::SIDE;
-use crate::world::{Air, Block, Show, Spot, TILE, What, World, hit};
+use crate::world::{Air, Block, Show, Spot, TILE, What, World, hit, horizon};
 use anyhow::Result;
 use gilrs::Button;
 use eframe::egui::{self, Align2, Color32, FontId, Key, PointerButton, Rect, Sense, pos2, vec2};
@@ -53,14 +54,24 @@ pub struct StreetLook {
     pub hud: bool,
     /// Fly from the map into the world and back.
     pub glide: bool,
+    /// Write the name of a town or dungeon across the picture when it is entered.
+    pub towns: bool,
+    /// Model number of a sky that is there everywhere.
+    pub sky: Option<u32>,
 }
 impl Default for StreetLook {
     fn default() -> Self {
-        Self { distance: 64, people: true, shadows: true, shade: *SHADE.start(), idle: false, fly: false, steps: false, quests: false, cross: true, hud: true, glide: true }
+        Self { distance: 64, people: true, shadows: true, shade: *SHADE.start(), idle: false, fly: false, steps: false, quests: false, cross: true, hud: true, glide: true, towns: true, sky: None }
     }
 }
 
 type At = (u8, u8);
+/// The number of a sky, or of the model of one that was chosen.
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    Own(u32),
+    Fixed(u32),
+}
 /// The way from the map into the world, or back: the map comes closer, becomes the world seen
 /// from straight above, and that goes down to the eyes.
 pub struct Flight {
@@ -213,6 +224,33 @@ impl Lock {
         self.at
     }
 }
+/// The name of a place that fades in and out once it is entered.
+#[derive(Default)]
+struct Title {
+    /// Where one is, and since when that has been written.
+    name: String,
+    begun: f64,
+    /// Where one may be now. Only passing by does not count.
+    next: String,
+    since: f64,
+}
+/// Seconds until it is there, until it goes, and until it is gone.
+const FADE: [f64; 3] = [0.8, 3.4, 5.0];
+impl Title {
+    fn enter(&mut self, name: &str, now: f64) {
+        if self.next != name {
+            (self.next, self.since) = (name.into(), now);
+        }
+        if self.name != self.next && now - self.since > 0.5 {
+            (self.name, self.begun) = (self.next.clone(), now);
+        }
+    }
+    /// How much of it is seen.
+    fn much(&self, now: f64) -> f32 {
+        let t = now - self.begun;
+        if self.name.is_empty() || t >= FADE[2] { 0.0 } else { smooth((t / FADE[0]).min((FADE[2] - t) / (FADE[2] - FADE[1])) as f32) }
+    }
+}
 /// The world around a place: what has been read of it, its light and its sky. Street view and the
 /// scene maker stand in it.
 #[derive(Default)]
@@ -220,13 +258,20 @@ pub struct Land {
     pub world: Option<Result<Arc<World>>>,
     world_task: Option<Task<Result<Arc<World>>>>,
     pub blocks: HashMap<At, Option<Arc<Block>>>,
+    /// Built, but out of sight: not yet reached, or left behind.
+    spare: HashMap<At, Option<Arc<Block>>>,
+    /// Those of them for the graphics card, which has less room.
+    brink: Vec<At>,
+    /// Where the feet were, and the way they go, in tiles per second.
+    drift: Option<([f32; 3], f64, [f32; 2])>,
     /// When each of them was ready.
     since: HashMap<At, f64>,
     tasks: Vec<(At, Task<Result<Block>>)>,
     pub missing: usize,
     pub air: Option<Air>,
-    sky: Option<(u32, Option<Arc<Sky>>)>,
-    sky_task: Option<(u32, Task<Result<Arc<Sky>>>)>,
+    /// The sky and its colour above the ground.
+    sky: Option<(Which, Option<(Arc<Sky>, [f32; 3])>)>,
+    sky_task: Option<(Which, Task<Result<(Arc<Sky>, [f32; 3])>>)>,
     /// Keeps it on the card.
     pub card: Arc<card::Street>,
 }
@@ -251,6 +296,13 @@ pub struct Street {
     /// What the mouse points at.
     under: Option<(egui::Pos2, What)>,
     pub lock: Option<Lock>,
+    /// An animation of that one.
+    pub play: Option<Play>,
+    title: Title,
+    /// The skies one can choose from.
+    skies: Option<Vec<SkyBox>>,
+    skies_task: Option<Task<Result<Vec<SkyBox>>>>,
+    find: String,
     /// How wide the view was before that.
     back: Option<f32>,
     show: Show,
@@ -263,6 +315,10 @@ pub struct Street {
     /// How much of the HUD has come back after a flight.
     veiled: f32,
 }
+/// Tiles beyond the last one in sight that are built as well, so that they are there in time.
+const AHEAD: f32 = 64.0;
+/// And that far they are brought to the graphics card.
+const BRINK: f32 = 40.0;
 /// The square of the map with this place.
 pub fn square(at: [f32; 3]) -> At {
     let n = |v: f32, most: f32| (v / TILE / SIDE as f32).clamp(0.0, most) as u8;
@@ -287,13 +343,17 @@ impl Land {
         self.world.as_ref()?.as_ref().ok()
     }
     pub fn busy(&self) -> bool {
-        self.world_task.is_some() || !self.tasks.is_empty() || self.sky_task.is_some() || self.missing > 0
+        self.world_task.is_some() || self.sky_task.is_some() || self.missing > 0
     }
     pub fn list(&self) -> impl Iterator<Item = &Arc<Block>> {
         self.blocks.values().flatten()
     }
+    /// What may be in sight soon.
+    pub fn ahead(&self) -> impl Iterator<Item = &Arc<Block>> {
+        self.brink.iter().filter_map(|at| self.spare.get(at)?.as_ref())
+    }
     pub fn heaven(&self) -> Option<Arc<Sky>> {
-        self.sky.as_ref().and_then(|x| x.1.clone())
+        self.sky.as_ref().and_then(|x| Some(x.1.as_ref()?.0.clone()))
     }
     /// Reads what comes into sight and forgets what is far away.
     pub fn load(&mut self, ctx: &egui::Context, world: &Arc<World>, feet: [f32; 3], far: f32, keep: f32) {
@@ -315,19 +375,46 @@ impl Land {
             let d = |v: f32, n: u8| (n as f32 * side - v).max(v - (n as f32 + 1.0) * side).max(0.0);
             d(feet[0], x).hypot(d(feet[2], y)) / TILE
         };
-        let before = self.blocks.len();
-        self.blocks.retain(|at, _| away(*at) < keep);
-        if self.blocks.len() < before {
-            self.since.retain(|at, _| self.blocks.contains_key(at));
+        // Out of sight and back again.
+        let (gone, back): (Vec<At>, Vec<At>) = (self.blocks.keys().filter(|at| away(**at) >= keep).copied().collect(), self.spare.keys().filter(|at| away(**at) < far).copied().collect());
+        for at in gone {
+            self.spare.extend(self.blocks.remove(&at).map(|b| (at, b)));
+        }
+        for at in back {
+            self.blocks.extend(self.spare.remove(&at).map(|b| (at, b)));
+        }
+        let lost: Vec<At> = self.spare.keys().filter(|at| away(**at) >= keep.max(far + AHEAD) + 16.0).copied().collect();
+        if !lost.is_empty() {
+            let old: Vec<_> = lost.iter().filter_map(|at| self.spare.remove(at)).collect();
+            self.since.retain(|at, _| self.blocks.contains_key(at) || self.spare.contains_key(at));
             let w = world.clone();
-            std::thread::spawn(move || w.tidy());
+            std::thread::spawn(move || {
+                drop(old);
+                w.tidy();
+            });
+        }
+        let mut brink: Vec<At> = self.spare.keys().filter(|at| away(**at) < far + BRINK + if self.brink.contains(at) { 8.0 } else { 0.0 }).copied().collect();
+        brink.sort();
+        self.brink = brink;
+        // Which way it goes, for what will be needed next.
+        let (was, then, mut way) = self.drift.unwrap_or((feet, now, [0.0; 2]));
+        let dt = (now - then) as f32;
+        if dt > 0.1 || self.drift.is_none() {
+            let v = [0, 2].map(|i| (feet[i] - was[i]) / TILE / dt.max(0.1));
+            way = if v[0].hypot(v[1]) > 200.0 { [0.0; 2] } else { [0, 1].map(|i| way[i] * 0.6 + v[i] * 0.4) };
+            self.drift = Some((feet, now, way));
         }
         let mid = square(feet);
-        let n = (far / SIDE as f32).ceil() as i32;
-        let mut want: Vec<At> = (-n..=n).flat_map(|i| (-n..=n).map(move |j| (mid.0 as i32 + i, mid.1 as i32 + j))).filter(|(x, y)| (0..128).contains(x) && (0..256).contains(y)).map(|(x, y)| (x as u8, y as u8)).filter(|at| away(*at) < far && !self.blocks.contains_key(at)).collect();
-        self.missing = want.len();
+        let n = ((far + AHEAD) / SIDE as f32).ceil() as i32;
+        let mut want: Vec<At> = (-n..=n).flat_map(|i| (-n..=n).map(move |j| (mid.0 as i32 + i, mid.1 as i32 + j))).filter(|(x, y)| (0..128).contains(x) && (0..256).contains(y)).map(|(x, y)| (x as u8, y as u8)).filter(|at| away(*at) < far + AHEAD && !self.blocks.contains_key(at) && !self.spare.contains_key(at)).collect();
+        self.missing = want.iter().filter(|at| away(**at) < far).count();
         want.retain(|at| !self.tasks.iter().any(|t| t.0 == *at));
-        want.sort_by(|a, b| away(*a).total_cmp(&away(*b)));
+        let soon = |at: At| {
+            let d = |v: f32, w: f32, n: u8| n as f32 * side + side / 2.0 - v - w.clamp(-32.0, 32.0) * 2.0 * TILE;
+            d(feet[0], way[0], at.0).hypot(d(feet[2], way[1], at.1)) / TILE
+        };
+        let rank = |at: At| if away(at) < far { away(at) } else { far + 1e4 + soon(at) };
+        want.sort_by(|a, b| rank(*a).total_cmp(&rank(*b)));
         // Each of them uses several threads already. The one below the feet has all of them.
         let most = if self.blocks.contains_key(&mid) { 2usize } else { 1 };
         for at in want.into_iter().take(most.saturating_sub(self.tasks.len())) {
@@ -336,9 +423,16 @@ impl Land {
         }
     }
     /// Light and sky of the place, changing slowly from one part of the world to the next.
-    pub fn weather(&mut self, ctx: &egui::Context, world: &Arc<World>, feet: [f32; 3], dt: f32) -> bool {
+    pub fn weather(&mut self, ctx: &egui::Context, world: &Arc<World>, feet: [f32; 3], fixed: Option<u32>, dt: f32) -> bool {
         // The sky is known before everything else.
         let Some(want) = self.blocks.get(&square(feet)).and_then(|b| b.as_ref()).map(|b| b.air).or_else(|| world.ground(square(feet)).map(|g| g.air)) else { return false };
+        // Far away the fog has the colour of that sky, or there would be an edge.
+        let mut want = want;
+        if let (Some(f), Some((Which::Fixed(s), Some((_, c))))) = (fixed, &self.sky) {
+            if f == *s {
+                want.fog = *c;
+            }
+        }
         let now = self.air.get_or_insert(want);
         let k = 1.0 - (-dt * 1.5f32).exp();
         let mix = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| if (a[i] - b[i]).abs() < 0.003 { b[i] } else { a[i] + (b[i] - a[i]) * k });
@@ -351,10 +445,17 @@ impl Land {
                 self.sky_task = None;
             }
         }
-        match want.sky {
+        match fixed.map(Which::Fixed).or(want.sky.map(Which::Own)) {
             Some(id) if self.sky.as_ref().is_none_or(|s| s.0 != id) && self.sky_task.is_none() => {
                 let w = world.clone();
-                self.sky_task = Some((id, Task::new(ctx, move || w.sky(id, 512).ok_or_else(|| anyhow::anyhow!("no sky")))));
+                self.sky_task = Some((id, Task::new(ctx, move || {
+                    let s = match id {
+                        Which::Own(id) => w.sky(id, 512).ok_or_else(|| anyhow::anyhow!("no sky"))?,
+                        Which::Fixed(m) => Arc::new(Sky::dome(&w.c, m, 512)?),
+                    };
+                    let c = horizon(&s);
+                    Ok((s, c))
+                })));
             }
             None => self.sky = None,
             _ => {}
@@ -378,9 +479,34 @@ impl Street {
     pub fn again(mut self) -> Self {
         (self.wide, self.pitch, self.yaw) = (0.62, -0.04, 0.0);
         (self.walk, self.lock, self.under, self.back) = (None, None, None, None);
+        (self.play, self.title) = (None, Title::default());
         self.stop();
         self.feet = [0.0; 3];
         self
+    }
+    #[cfg(test)]
+    pub fn title_for_test(&mut self) {
+        self.title = Title::default();
+    }
+    /// The menu with animations is open and takes the buttons.
+    pub fn asks(&self) -> bool {
+        self.lock.is_some() && self.play.as_ref().is_some_and(|p| p.open)
+    }
+    /// Which sky is there: that of the place, or always the same.
+    pub(super) fn sky_menu(&mut self, ui: &mut egui::Ui, c: &Arc<Cache>, sky: &mut Option<u32>, fav: &mut super::Favorites) {
+        if self.skies.is_none() && self.skies_task.is_none() {
+            let c = c.clone();
+            self.skies_task = Some(Task::new(ui.ctx(), move || skies(&c)));
+        }
+        if let Some(l) = take(&mut self.skies_task) {
+            self.skies = Some(l.unwrap_or_default());
+        }
+        let rows: Vec<_> = self.skies.iter().flatten().map(|s| (s.name.as_str(), s.model, None)).collect();
+        let title = match sky {
+            None => "Sky".into(),
+            Some(m) => format!("Sky: {}", rows.iter().find(|r| r.1 == *m).map_or("chosen", |r| r.0)),
+        };
+        super::stage::menu(ui, &title, sky.is_some(), &mut self.find, &[("As in the game", None)], &rows, "skies of the game", sky, Some, super::stage::SKIES, fav);
     }
     /// There is a world around the feet.
     pub fn stands(&self) -> bool {
@@ -555,6 +681,28 @@ fn target(c: &Cache, s: &Street, eye: [f32; 3], way: [f32; 3], most: f32) -> Opt
     straight.map(|l| Lock { name: match l.what { What::Person(id) => format!("Person {id}"), What::Object(id) => format!("Object {id}"), What::Ground => String::new() }, ..l })
 }
 
+/// The name of a place across the upper part of the picture.
+fn headline(p: &egui::Painter, r: Rect, name: &str, much: f32) {
+    let mut p = p.clone();
+    p.multiply_opacity(much);
+    let size = (r.height() * 0.075).clamp(24.0, 64.0);
+    let lay = |size: f32| p.layout_no_wrap(name.into(), FontId::proportional(size), Color32::WHITE);
+    let mut g = lay(size);
+    if g.size().x > r.width() * 0.9 {
+        g = lay(size * r.width() * 0.9 / g.size().x);
+    }
+    let at = Align2::CENTER_CENTER.anchor_size(r.center_top() + vec2(0.0, r.height() * 0.24), g.size());
+    // A soft edge, so that it can be read in front of anything.
+    for (d, dark) in [(3.0, 40), (1.5, 90)] {
+        for (x, y) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)] {
+            p.galley_with_override_text_color(at.min + vec2(x, y) * d, g.clone(), Color32::from_black_alpha(dark));
+        }
+    }
+    p.galley(at.min, g, Color32::WHITE);
+    let (c, half) = (at.center_bottom() + vec2(0.0, 6.0), (at.width() * 0.5).max(60.0));
+    p.line_segment([c - vec2(half, 0.0), c + vec2(half, 0.0)], egui::Stroke::new(3.0, Color32::from_black_alpha(120)));
+    p.line_segment([c - vec2(half, 0.0), c + vec2(half, 0.0)], egui::Stroke::new(1.5, Color32::from_rgb(255, 214, 120)));
+}
 /// The middle, for those without a mouse.
 pub fn cross(paint: &egui::Painter, c: egui::Pos2) {
     for (w, colour) in [(4.0, Color32::from_black_alpha(160)), (2.0, Color32::WHITE)] {
@@ -634,9 +782,10 @@ impl App {
             ui.checkbox(&mut s.hud, "HUD (H)").on_hover_text("Names, hints and the small map. H hides and shows all of it, the crosshair as well");
             ui.add_enabled(s.hud, egui::Checkbox::new(&mut s.cross, "Crosshair")).on_hover_text("The mark in the middle when a controller is used");
             ui.checkbox(&mut s.glide, "Fly in and out").on_hover_text("Fly from the map down into street view and back up. Without it the picture changes at once");
+            ui.checkbox(&mut s.towns, "Place names").on_hover_text("Write the name of a town or dungeon across the picture for a moment when you enter it, in street view");
             if street {
                 ui.separator();
-                ui.label(egui::RichText::new("T locks on to the person or thing you point at. T again lets go.").weak());
+                ui.label(egui::RichText::new("T locks on to the person or thing you point at. T again lets go. M shows its animations, L3 on a controller.").weak());
             }
         });
         if ui.button("⛶").on_hover_text("Full screen: only the map or the world on the whole screen. F11 does the same, and Esc leaves it").clicked() {
@@ -807,7 +956,7 @@ impl App {
                 s.back = s.back.filter(|_| s.lock.is_some());
             }
         }
-        let pad = if flight.is_some() { Default::default() } else { self.pad.now.clone() };
+        let mut pad = if flight.is_some() { Default::default() } else { self.pad.now.clone() };
         let aim = self.pad.on.then(|| r.center());
         let typing = flight.is_some() || ui.memory(|m| m.focused().is_some());
         let Steer { mut go, fast, mut spin, turning } = Steer::read(ui, &pad, !typing, dt);
@@ -822,7 +971,8 @@ impl App {
         // Slower when looking at something far away.
         let turn = dt * 2.6 * (s.wide / 0.62).min(1.0);
         if s.lock.is_some() {
-            orbit -= spin + pad.right[0] * dt * 2.6;
+            // The right stick only zooms: the left one goes around already.
+            orbit -= spin;
             s.wide = (s.wide * (-pad.right[1] * dt * 1.8).exp()).clamp(least, WIDE[2]);
         } else {
             spin += pad.right[0] * turn;
@@ -971,7 +1121,7 @@ impl App {
                 ctx.request_repaint();
             }
         }
-        let changing = s.land.weather(&ctx, &world, s.feet, dt);
+        let changing = s.land.weather(&ctx, &world, s.feet, look.sky, dt);
         let still = before == s.feet && s.high == s.feet[1] && s.walk.is_none() && !s.moving && !changing;
         let eye = s.eye();
         // Through this point of the picture.
@@ -981,6 +1131,28 @@ impl App {
         // The small map lies above the picture.
         let small = Rect::from_min_size(r.left_bottom() + vec2(10.0, -190.0), vec2(180.0, 180.0));
         let on_map = look.hud && resp.hover_pos().is_some_and(|p| small.contains(p));
+        // Animations of what one is locked on to.
+        s.play = s.play.take().filter(|p| s.lock.as_ref().is_some_and(|l| l.what == p.what && l.at == p.at));
+        if pad.hit(Button::LeftThumb) || !typing && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::M)) {
+            match (&s.lock, &mut s.play) {
+                (None, _) => self.say("Lock on to a person or a thing first, then choose one of its animations", false),
+                (_, Some(p)) => p.open ^= true,
+                (Some(l), None) => {
+                    let spot = s.land.list().flat_map(|b| b.spots(show)).find(|p| p.centre == l.at && matches!(l.what, What::Person(i) | What::Object(i) if i == p.id));
+                    s.play = Some(Play::new(&ctx, &world, spot, l.what, l.at, l.name.clone()));
+                }
+            }
+            ctx.request_repaint();
+        }
+        if let Some(p) = &mut s.play {
+            p.update(&ctx, cache, now);
+            if p.open {
+                p.ui(&ctx, cache, r, &pad, if aim.is_some() { pad.name(Button::LeftThumb) } else { "M" });
+                // They do nothing else then.
+                let used = [Button::South, Button::East, Button::LeftTrigger, Button::RightTrigger];
+                pad.pressed.retain(|b| !used.contains(b));
+            }
+        }
         let key = !typing && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::T));
         if key || pad.hit(Button::RightThumb) || resp.clicked_by(PointerButton::Middle) {
             let p = if key || resp.clicked_by(PointerButton::Middle) { aim.or(resp.hover_pos().filter(|_| !on_map)).unwrap_or(r.center()) } else { r.center() };
@@ -1042,9 +1214,15 @@ impl App {
             let (fast, best) = (self.settings.quality == super::detail::Quality::Fast, self.settings.quality == super::detail::Quality::Best);
             let px = ctx.pixels_per_point() * if fast { 0.6 } else { 1.0 };
             let keep = std::mem::take(&mut s.save) | save;
+            // Only while the place it stands in is there.
+            let actor = s.play.as_ref().filter(|p| s.blocks.get(&square(p.at)).is_some_and(|b| b.is_some())).and_then(|p| Some((p, p.actor(now)?)));
+            let without = actor.as_ref().and_then(|(p, _)| match p.what { What::Person(i) | What::Object(i) => Some((i, p.at)), What::Ground => None });
+            if without.is_some() {
+                ctx.request_repaint();
+            }
             let frame = card::Look {
                 world: world.clone(),
-                actors: vec![], sprites: vec![], blocks: s.list().cloned().collect(),
+                without, actors: actor.into_iter().map(|a| a.1).collect(), sprites: vec![], blocks: s.list().cloned().collect(), ahead: s.ahead().cloned().collect(),
                 show,
                 eye: eyes.eye,
                 yaw: eyes.yaw,
@@ -1068,7 +1246,7 @@ impl App {
             let callback = eframe::egui_glow::CallbackFn::new(move |info, painter| {
                 let v = info.viewport_in_pixels();
                 card.paint(painter.gl(), &frame, [v.left_px, v.from_bottom_px, v.width_px, v.height_px]);
-                if card.unfinished() || !card.works() || frame.idle {
+                if card.unfinished() || card.preparing() || !card.works() || frame.idle {
                     c.request_repaint();
                 }
             });
@@ -1107,6 +1285,14 @@ impl App {
         }
 
         let label = |at: egui::Pos2, align: Align2, text: String| _ = label(&paint, at, align, text);
+        s.title.enter(m.place_here().unwrap_or(""), now);
+        let much = s.title.much(now);
+        if s.title.name != s.title.next || much > 0.0 {
+            ctx.request_repaint();
+        }
+        if look.towns && look.hud && much > 0.0 {
+            headline(&paint, r, &s.title.name, much);
+        }
         if let Some(c) = aim.filter(|_| look.hud && look.cross && s.lock.is_none()) {
             cross(&paint, c);
         }
@@ -1128,7 +1314,8 @@ impl App {
             }
             let closer = s.back.map(|b| b / s.wide).filter(|z| (z - 1.0).abs() > 0.05).map_or(String::new(), |z| format!(", {z:.1}× zoom"));
             let by = if aim.is_some() { pad.name(Button::RightThumb) } else { "T" };
-            label(r.center_top() + vec2(0.0, 10.0), Align2::CENTER_TOP, format!("Locked on to {}, {:.0} tiles away{closer}. {by} lets go", l.name, (v[0].hypot(v[2]) / TILE)));
+            let more = if aim.is_some() { pad.name(Button::LeftThumb) } else { "M" };
+            label(r.center_top() + vec2(0.0, 10.0), Align2::CENTER_TOP, format!("Locked on to {}, {:.0} tiles away{closer}. {more} for animations, {by} lets go", l.name, (v[0].hypot(v[2]) / TILE)));
         }
         // What the mouse points at, looked up once it rests.
         let mut hint = None;
@@ -1146,7 +1333,9 @@ impl App {
                 _ => None,
             };
         }
-        if let (Some(c), Some(h)) = (aim, &hint) {
+        if s.asks() {
+            // The buttons belong to the menu.
+        } else if let (Some(c), Some(h)) = (aim, &hint) {
             let lock = if s.lock.is_some() { String::new() } else { format!(", {} locks on", pad.name(Button::RightThumb)) };
             label(c + vec2(0.0, 26.0), Align2::CENTER_TOP, format!("{h}: {} for more{lock}", pad.name(Button::South)));
         } else if let Some(h) = hint {
@@ -1234,8 +1423,8 @@ impl App {
         }
         let text = if aim.is_some() {
             let b = |b| pad.name(b);
-            let lock = if s.lock.is_some() { "Right stick around it and zoom, " } else { "" };
-            format!("{lock}{} {}, {} faster, {} opens, {} {}, {} full screen, {} hides this, {} map", pad.both(), if look.fly { "down and up" } else { "zoom" }, pad.shoulder(), b(Button::South), b(Button::West), if look.fly { "walk" } else { "fly" }, b(Button::Start), b(Button::Select), b(Button::North))
+            let rest = format!("{} full screen, {} hides this, {} map", b(Button::Start), b(Button::Select), b(Button::North));
+            if s.lock.is_some() { format!("Left stick around it, right stick zooms, {} opens, {rest}", b(Button::South)) } else { format!("{} {}, {} faster, {} opens, {} {}, {rest}", pad.both(), if look.fly { "down and up" } else { "zoom" }, pad.shoulder(), b(Button::South), b(Button::West), if look.fly { "walk" } else { "fly" }) }
         } else {
             let how = match (s.lock.is_some(), look.fly) {
                 (true, true) => "Drag or A and D to go around it, W and S closer and farther, E and Q up and down, wheel zooms",
@@ -1247,5 +1436,128 @@ impl App {
         };
         label(r.right_bottom() - vec2(10.0, 10.0), Align2::RIGHT_BOTTOM, text);
         m.street = Some(s);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod journey {
+    use super::*;
+    use std::time::{Duration, Instant};
+    /// Runs through the world at 60 pictures a second and measures every one of them.
+    /// RSCT_WAY="x,y;x,y;…" RSCT_PACE=tiles per second RSCT_DIST=tiles
+    #[test]
+    #[ignore]
+    fn long_run() {
+        let c = Arc::new(Cache::new(crate::source::open_dir(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").as_ref()).unwrap(), None));
+        let size = [1920usize, 1080];
+        let Some((gl, _keep)) = crate::gpu::offscreen::context(size.map(|v| v as i32)) else { return println!("no card here, nothing tested") };
+        let get = |k: &str, or: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(or);
+        let (pace, far) = (get("RSCT_PACE", 20.0), get("RSCT_DIST", 64.0));
+        let way: Vec<[f32; 2]> = std::env::var("RSCT_WAY").unwrap_or("3213,3424;2965,3380".into()).split(';').map(|p| { let mut v = p.split(',').map(|v| v.parse().unwrap()); [v.next().unwrap(), v.next().unwrap()] }).collect();
+        let ctx = egui::Context::default();
+        let mut land = Land::default();
+        let start = Instant::now();
+        while land.known().is_none() {
+            land.prepare(&ctx, &c, super::super::detail::Quality::High);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let world = land.known().unwrap().clone();
+        println!("tables {:.2} s", start.elapsed().as_secs_f32());
+        let mut at = way[0];
+        let feet = |a: [f32; 2]| [a[0] * TILE, world.stand(0, a[0] * TILE, a[1] * TILE), a[1] * TILE];
+        let t = Instant::now();
+        let (mut first, mut yaw) = (0.0, 0.0f32);
+        let mut leg = 1;
+        let mut all: Vec<(f32, [f32; 7], usize)> = vec![];
+        let mut near = vec![];
+        let run = Instant::now();
+        let mut slot = Instant::now();
+        let mut moving = false;
+        loop {
+            let a = Instant::now();
+            let here = feet(at);
+            let stand = a.elapsed().as_secs_f32() * 1e3;
+            land.load(&ctx, &world, here, far, far + 32.0);
+            land.weather(&ctx, &world, here, None, 1.0 / 60.0);
+            let load = a.elapsed().as_secs_f32() * 1e3 - stand;
+            let eye = [here[0], here[1] + EYES, here[2]];
+            let look = card::Look { world: world.clone(), blocks: { land.list().cloned().collect() }, ahead: land.ahead().cloned().collect(), show: Show { people: true, quest: false }, without: None, actors: vec![], sprites: vec![], eye, yaw, pitch: -0.04, wide: 0.62, air: land.air.unwrap_or_default(), sky: land.heaven(), far: far * TILE, size, samples: 4, shadows: true, mid: eye, shade: 28.0 * TILE, idle: false, seconds: 0.0, keep: false };
+            let b = Instant::now();
+            land.card.paint(&gl, &look, [0, 0, size[0] as i32, size[1] as i32]);
+            let paint = b.elapsed().as_secs_f32() * 1e3;
+            unsafe { eframe::glow::HasContext::finish(&*gl) };
+            let whole = a.elapsed().as_secs_f32() * 1e3;
+            if first == 0.0 && land.missing == 0 && !land.card.unfinished() {
+                first = t.elapsed().as_secs_f32();
+            }
+            if !moving {
+                if land.missing == 0 && land.tasks.is_empty() && !land.card.unfinished() && !land.card.preparing() {
+                    moving = true;
+                }
+            } else {
+                let [x, y, z, _] = land.card.took();
+                all.push((whole, [stand, load, x, y, z, paint, whole - load - paint - stand], look.blocks.len()));
+                // How far away the nearest hole in the world is.
+                let hole = (-2i32..=2).flat_map(|i| (-2i32..=2).map(move |j| (i, j))).filter_map(|(i, j)| {
+                    let q = ((at[0] as i32 / 64 + i) as u8, (at[1] as i32 / 64 + j) as u8);
+                    let d = |v: f32, n: u8| (n as f32 * 64.0 - v).max(v - (n as f32 + 1.0) * 64.0).max(0.0);
+                    (!land.blocks.contains_key(&q)).then(|| d(at[0], q.0).hypot(d(at[1], q.1)))
+                }).fold(far, f32::min);
+                near.push(hole);
+                let to = [way[leg][0] - at[0], way[leg][1] - at[1]];
+                let l = to[0].hypot(to[1]);
+                yaw = to[0].atan2(to[1]);
+                let step = pace / 60.0;
+                if l <= step {
+                    leg += 1;
+                    if leg == way.len() {
+                        break;
+                    }
+                } else {
+                    at = [at[0] + to[0] / l * step, at[1] + to[1] / l * step];
+                }
+            }
+            slot += Duration::from_micros(16_667);
+            match slot.checked_duration_since(Instant::now()) {
+                Some(d) => std::thread::sleep(d),
+                None => slot = Instant::now(),
+            }
+        }
+        let used = |f: &str, k: &str| std::fs::read_to_string(f).unwrap_or_default().lines().find(|l| l.starts_with(k)).map(|l| l.to_string()).unwrap_or_default();
+        println!("{}; {}; squares {} + {}", used("/proc/self/status", "VmHWM"), used("/proc/self/status", "VmRSS"), land.blocks.len(), land.spare.len());
+        let mut sorted: Vec<f32> = all.iter().map(|a| a.0).collect();
+        sorted.sort_by(f32::total_cmp);
+        let p = |k: f32| sorted[((sorted.len() - 1) as f32 * k) as usize];
+        println!("first place whole after {first:.2} s; {} pictures in {:.1} s", all.len(), run.elapsed().as_secs_f32());
+        println!("ms: middle {:.1}, 95% {:.1}, 99% {:.1}, slowest {:.1}; over 8.3 ms {}, over 16.7 ms {}, over 33 ms {}", p(0.5), p(0.95), p(0.99), p(1.0), sorted.iter().filter(|v| **v > 8.3).count(), sorted.iter().filter(|v| **v > 16.7).count(), sorted.iter().filter(|v| **v > 33.0).count());
+        let holes = near.iter().filter(|n| **n < far - 0.5).count();
+        println!("something missing in sight in {:.0}% of the pictures, nearest hole {:.0} tiles away", holes as f32 / near.len() as f32 * 100.0, near.iter().copied().fold(far, f32::min));
+        let mut worst: Vec<usize> = (0..all.len()).collect();
+        worst.sort_by(|a, b| all[*b].0.total_cmp(&all[*a].0));
+        assert!(near.iter().all(|n| *n > 20.0), "the world is not there in time");
+        println!("slowest: whole | stand, load, change, bring, shadows, paint, card");
+        for i in worst.into_iter().take(12) {
+            println!("  #{i} {:.1} | {}", all[i].0, all[i].1.map(|v| format!("{v:.1}")).join(", "));
+        }
+    }
+}
+#[cfg(test)]
+mod title {
+    use super::*;
+    #[test]
+    fn fades_in_and_out() {
+        let mut t = Title::default();
+        t.enter("Varrock", 1.0);
+        assert_eq!((t.much(1.4), &t.name[..]), (0.0, ""));
+        t.enter("Varrock", 2.0);
+        assert!(t.much(2.1) < 0.2 && t.much(4.0) == 1.0 && t.much(6.8) < 0.2 && t.much(7.1) == 0.0);
+        // Past the edge of another place and back.
+        t.enter("Lumbridge", 9.0);
+        t.enter("Varrock", 9.2);
+        t.enter("Varrock", 10.0);
+        assert!(t.name == "Varrock" && t.much(10.1) == 0.0);
+        t.enter("Lumbridge", 11.0);
+        t.enter("Lumbridge", 12.0);
+        assert!(t.name == "Lumbridge" && t.much(13.0) == 1.0);
     }
 }

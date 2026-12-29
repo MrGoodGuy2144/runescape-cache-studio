@@ -1,5 +1,5 @@
 //! Draws the world as seen from the ground: see `world`.
-use super::{Program, Target, Tex, cube, upload};
+use super::{Program, Target, Tex, cube_room, cube_side, upload};
 use crate::backdrop::Sky;
 use crate::image2d::Img;
 use crate::kit::Light;
@@ -43,7 +43,11 @@ struct Guest<'a> {
 pub struct Look {
     pub world: Arc<World>,
     pub blocks: Vec<Arc<Block>>,
+    /// Not in sight yet: brought to the card while there is nothing else to do.
+    pub ahead: Vec<Arc<Block>>,
     pub show: Show,
+    /// Number and middle of the one that an actor stands in for.
+    pub without: Option<(u32, [f32; 3])>,
     pub actors: Vec<Actor>,
     /// Particles, in the world.
     pub sprites: Vec<Sprite>,
@@ -72,7 +76,7 @@ pub struct Look {
 }
 impl Look {
     fn spots(&self) -> impl Iterator<Item = &Spot> {
-        self.blocks.iter().flat_map(|b| b.spots(self.show))
+        self.blocks.iter().flat_map(|b| b.spots(self.show)).filter(|s| self.without.is_none_or(|w| w != (s.id, s.centre)))
     }
     /// Ahead, to the right and up.
     pub fn axes(yaw: f32, pitch: f32) -> [[f32; 3]; 3] {
@@ -86,6 +90,10 @@ pub struct Street {
     broken: AtomicBool,
     /// Not everything is on the card yet.
     more: AtomicBool,
+    /// Nor is all that may soon be seen.
+    later: AtomicBool,
+    /// Where the last whole picture was made. In a new place nothing is there yet, and speed counts.
+    settled: Mutex<Option<[f32; 3]>>,
     state: Mutex<Option<State>>,
     pub picture: Mutex<Option<Img>>,
 }
@@ -97,12 +105,28 @@ impl Street {
     pub fn again(&self) {
         self.broken.store(false, Ordering::Relaxed);
     }
+    /// Milliseconds of the parts of the last picture, see `State`.
+    #[cfg(test)]
+    pub(crate) fn took(&self) -> [f32; 4] {
+        self.state.lock().unwrap().as_ref().map_or([0.0; 4], |s| s.took)
+    }
     /// Some things are not on the card yet: draw again.
     pub fn unfinished(&self) -> bool {
         self.more.load(Ordering::Relaxed)
     }
+    /// Something is still being brought to the card for later: go on drawing.
+    pub fn preparing(&self) -> bool {
+        self.later.load(Ordering::Relaxed)
+    }
     pub fn paint(&self, gl: &Context, l: &Look, place: [i32; 4]) {
-        if let Err(e) = self.try_paint(gl, l, place, Duration::from_millis(9)) {
+        let mut known = self.settled.lock().unwrap_or_else(|e| e.into_inner());
+        let new = known.is_none_or(|k| (0..3).any(|i| (k[i] - l.mid[i]).abs() > TILE * 64.0));
+        let done = self.try_paint(gl, l, place, Duration::from_millis(if new { 6 } else { 4 }));
+        if !new || !self.unfinished() {
+            *known = Some(l.mid);
+        }
+        drop(known);
+        if let Err(e) = done {
             eprintln!("The graphics card cannot draw the world: {e}");
             self.broken.store(true, Ordering::Relaxed);
         }
@@ -135,6 +159,7 @@ impl Street {
             gl.viewport(place[0], place[1], place[2], place[3]);
             if let (Ok(more), Some(t)) = (&done, &s.target) {
                 self.more.store(*more, Ordering::Relaxed);
+                self.later.store(!s.due.is_empty() || !s.old_meshes.is_empty() || !s.old_textures.is_empty(), Ordering::Relaxed);
                 gl.use_program(Some(s.show.id));
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(t.texture));
@@ -161,7 +186,15 @@ struct Held {
     vao: glow::VertexArray,
     buffers: Vec<glow::Buffer>,
 }
+/// Something for the card that is not needed yet.
+enum Due {
+    Own(Arc<Block>, usize),
+    Form(Arc<Form>),
+}
+/// Milliseconds of each picture for that.
+const SPARE: u64 = 2;
 struct State {
+    due: std::collections::VecDeque<Due>,
     model: Program,
     dark: Program,
     dots: Program,
@@ -179,11 +212,16 @@ struct State {
     places: glow::Buffer,
     held: HashMap<*const Mesh, Held>,
     textures: HashMap<*const Surface, Tex>,
+    /// No longer needed, and still on the card.
+    old_meshes: Vec<Held>,
+    old_textures: Vec<Tex>,
     white: Tex,
     /// Keep what the addresses above belong to.
     blocks: Vec<Arc<Block>>,
     surfaces: HashMap<i32, Option<Arc<Surface>>>,
     heaven: Option<(Arc<Sky>, Tex)>,
+    /// The next one, and how many of its sides are there.
+    dawn: Option<(Arc<Sky>, Tex, usize)>,
     target: Option<Target>,
     /// Fine ones close by, and coarse ones as far as wanted.
     shadows: [Option<Shadow>; 2],
@@ -191,13 +229,15 @@ struct State {
     bones: Tex,
     max_samples: i32,
     smooth: f32,
+    /// Milliseconds of the last picture: what went and came, bringing things to the card, shadows, the rest.
+    took: [f32; 4],
 }
 unsafe impl Send for State {}
 struct Shadow {
     frame: glow::Framebuffer,
     texture: Tex,
     /// Where it was drawn, for how many things, and how far.
-    at: Option<([i32; 3], usize, [bool; 3], [f32; 3], u32)>,
+    at: Option<([i32; 3], usize, [bool; 3], [f32; 3], u32, Option<(u32, [f32; 3])>)>,
     rows: [[f32; 4]; 3],
     /// Only what stands still, when something moves.
     still: Option<(glow::Framebuffer, Tex)>,
@@ -380,6 +420,7 @@ impl State {
             let smooth = if gl.supported_extensions().iter().any(|e| e.ends_with("texture_filter_anisotropic")) { gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT).clamp(1.0, 8.0) } else { 1.0 };
             let inputs = ["pos", "normal", "uv", "colour", "m0", "m1", "m2", "base", "rest", "rest_side", "bones", "share"];
             Ok(Self {
+                due: Default::default(),
                 model: Program::new(gl, &[BEND, VERTEX].concat(), MODEL, &inputs, &["eye", "ahead", "right", "up", "lens", "range", "sun", "around", "way", "fog", "reach", "textured", "tinted", "see_through", "cutoff", "cover", "kind", "seconds", "tex", "dark", "s0", "s1", "s2", "shaded", "glow", "light", "f0", "f1", "f2", "wide", "darker", "skeletons", "own", "from", "half"])?,
                 dark: Program::new(gl, &[BEND, DARK_VERTEX].concat(), DARK_PIXEL, &inputs, &["s0", "s1", "s2", "tex", "cutoff", "skeletons"])?,
                 dots: Program::new(gl, DOTS_VERTEX, DOTS, &["p", "x", "y", "tile", "tint", "level"], &["eye", "ahead", "right", "up", "lens", "range", "reach", "fog", "textured", "glow", "tex", "solid"])?,
@@ -395,28 +436,30 @@ impl State {
                 white: upload(gl, [(1, 1, vec![255u8; 4].into())].into_iter())?,
                 held: HashMap::new(),
                 textures: HashMap::new(),
+                old_meshes: vec![],
+                old_textures: vec![],
                 blocks: vec![],
                 surfaces: HashMap::new(),
                 heaven: None,
+                dawn: None,
                 target: None,
                 shadows: [None, None],
                 bones: gl.create_texture().map_err(|e| anyhow!(e))?,
                 max_samples: gl.get_parameter_i32(glow::MAX_SAMPLES).max(1),
                 smooth,
+                took: [0.0; 4],
             })
         }
     }
     /// Forgets what is no longer around.
     unsafe fn change(&mut self, gl: &Context, l: &Look) {
-        let mut same = self.blocks.len() == l.blocks.len() && self.blocks.iter().zip(&l.blocks).all(|(a, b)| Arc::ptr_eq(a, b));
+        let all = || l.blocks.iter().chain(&l.ahead);
+        let mut same = self.blocks.len() == all().count() && self.blocks.iter().zip(all()).all(|(a, b)| Arc::ptr_eq(a, b));
         let now = Instant::now();
         for a in &l.actors {
             match self.guests.get_mut(&Arc::as_ptr(&a.form)) {
                 Some(g) => g.1 = now,
                 None => {
-                    for p in &a.form.mesh.patches {
-                        self.surfaces.entry(p.material).or_insert_with(|| l.world.surface(p.material));
-                    }
                     self.guests.insert(Arc::as_ptr(&a.form), (a.form.clone(), now));
                 }
             }
@@ -437,35 +480,74 @@ impl State {
         if same {
             return;
         }
-        let spots = || l.blocks.iter().flat_map(|b| b.spots.iter().chain(&b.people));
-        let meshes: HashSet<*const Mesh> = l.blocks.iter().flat_map(|b| &b.meshes).map(|m| m as *const Mesh).chain(spots().map(|s| &s.form.mesh as *const Mesh)).chain(self.guests.values().map(|g| &g.0.mesh as *const Mesh)).collect();
-        let mut used = HashSet::new();
-        for p in l.blocks.iter().flat_map(|b| &b.meshes).chain(spots().map(|s| &s.form.mesh)).chain(self.guests.values().map(|g| &g.0.mesh)).flat_map(|m| &m.patches) {
-            used.insert(p.material);
+        let forms = || all().flat_map(|b| &b.forms).chain(self.guests.values().map(|g| &g.0));
+        let meshes: HashSet<*const Mesh> = all().flat_map(|b| &b.meshes).map(|m| m as *const Mesh).chain(forms().map(|f| &f.mesh as *const Mesh)).collect();
+        // All of them have been made already, that would take too long here.
+        let skins: HashMap<i32, &Option<Arc<Surface>>> = all().flat_map(|b| &b.skins).chain(self.guests.values().flat_map(|g| &g.0.skins)).map(|(m, s)| (*m, s)).collect();
+        self.surfaces.retain(|m, _| skins.contains_key(m));
+        for (m, s) in skins {
+            self.surfaces.entry(m).or_insert_with(|| s.clone());
         }
-        for m in &used {
-            self.surfaces.entry(*m).or_insert_with(|| l.world.surface(*m));
-        }
-        self.surfaces.retain(|m, _| used.contains(m));
         let keep: HashSet<*const Surface> = self.surfaces.values().flatten().map(Arc::as_ptr).collect();
-        unsafe {
-            self.textures.retain(|s, t| {
-                let k = keep.contains(s);
-                if !k {
-                    gl.delete_texture(*t);
+        // Clearing away thousands of them at once would hold up the picture.
+        let gone: Vec<*const Surface> = self.textures.keys().filter(|s| !keep.contains(*s)).copied().collect();
+        self.old_textures.extend(gone.iter().filter_map(|s| self.textures.remove(s)));
+        let gone: Vec<*const Mesh> = self.held.keys().filter(|m| !meshes.contains(*m)).copied().collect();
+        self.old_meshes.extend(gone.iter().filter_map(|m| self.held.remove(m)));
+        // The closest ones first.
+        let away = |b: &Block| (0..2).map(|i| ([b.at.0, b.at.1][i] as f32 + 0.5 - l.mid[i * 2] / TILE / 64.0).powi(2)).sum::<f32>();
+        let mut near: Vec<&Arc<Block>> = all().collect();
+        near.sort_by(|a, b| away(a).total_cmp(&away(b)));
+        let mut seen = HashSet::new();
+        self.due.clear();
+        for b in near {
+            for (i, m) in b.meshes.iter().enumerate() {
+                if !self.held.contains_key(&(m as *const Mesh)) {
+                    self.due.push_back(Due::Own(b.clone(), i));
                 }
-                k
-            });
-            self.held.retain(|m, h| {
-                let k = meshes.contains(m);
-                if !k {
+            }
+            for f in &b.forms {
+                if !self.held.contains_key(&(&f.mesh as *const Mesh)) && seen.insert(Arc::as_ptr(f)) {
+                    self.due.push_back(Due::Form(f.clone()));
+                }
+            }
+        }
+        let old = std::mem::replace(&mut self.blocks, all().cloned().collect());
+        // Clearing away a whole square takes a while as well.
+        if old.iter().any(|b| Arc::strong_count(b) == 1) {
+            std::thread::spawn(move || drop(old));
+        }
+    }
+    /// Takes some of what is no longer needed from the card.
+    unsafe fn clear(&mut self, gl: &Context, until: Instant) {
+        unsafe {
+            while Instant::now() < until {
+                for t in self.old_textures.pop().into_iter().chain(self.old_textures.pop()) {
+                    gl.delete_texture(t);
+                }
+                for h in self.old_meshes.split_off(self.old_meshes.len().saturating_sub(16)) {
                     gl.delete_vertex_array(h.vao);
                     h.buffers.iter().for_each(|b| gl.delete_buffer(*b));
                 }
-                k
-            });
+                if self.old_textures.is_empty() && self.old_meshes.is_empty() {
+                    break;
+                }
+            }
         }
-        self.blocks = l.blocks.clone();
+    }
+    /// Brings some of what may soon be seen to the card.
+    unsafe fn provide(&mut self, gl: &Context, until: Instant) -> Result<()> {
+        while let Some(d) = self.due.pop_front() {
+            let m = match &d {
+                Due::Own(b, i) => &b.meshes[*i],
+                Due::Form(f) => &f.mesh,
+            };
+            if !unsafe { self.hold(gl, m, until)? } {
+                self.due.push_front(d);
+                break;
+            }
+        }
+        Ok(())
     }
     /// Brings a mesh and its textures to the card, unless it is there or there is no time left.
     unsafe fn hold(&mut self, gl: &Context, m: &Mesh, until: Instant) -> Result<bool> {
@@ -620,7 +702,7 @@ impl State {
     unsafe fn shade(&mut self, gl: &Context, l: &Look, until: Instant, wide: bool, lively: &Lively, guests: &[Guest]) -> Result<bool> {
         let (reach, step, least, deep) = if wide { (l.shade, TILE * 16.0, 250.0, l.shade * 1.3 + TILE * 30.0) } else { (REACH, TILE * 4.0, 40.0, TILE * 60.0) };
         let at = l.mid.map(|v| (v / step).round() as i32);
-        let key = (at, l.blocks.len(), [l.show.people, l.show.quest, !lively.is_empty()], l.air.way, reach as u32);
+        let key = (at, l.blocks.len(), [l.show.people, l.show.quest, !lively.is_empty()], l.air.way, reach as u32, l.without);
         let known = self.shadows[wide as usize].as_ref().is_some_and(|s| s.at == Some(key));
         let pure = self.shadows[wide as usize].as_ref().is_some_and(|s| s.pure);
         if known && pure && lively.is_empty() && guests.is_empty() {
@@ -747,7 +829,11 @@ impl State {
             (0..3).for_each(|i| gl.bind_sampler(i, None));
             gl.disable(glow::CULL_FACE);
             gl.color_mask(true, true, true, true);
+            let mut clock = Instant::now();
+            let mut lap = || std::mem::replace(&mut clock, Instant::now()).elapsed().as_secs_f32() * 1e3;
             self.change(gl, l);
+            self.took[0] = lap();
+            self.clear(gl, Instant::now() + Duration::from_millis(1));
             let [ahead, right, up] = Look::axes(l.yaw, l.pitch);
             let (w, h) = (l.size[0] as f32, l.size[1] as f32);
             let lens = [h / w / l.wide, 1.0 / l.wide];
@@ -773,6 +859,10 @@ impl State {
             for m in meshes.iter().map(|m| m.1).chain(many.iter().map(|m| &m.form.mesh)) {
                 more |= !self.hold(gl, m, until)?;
             }
+            if !more && !l.keep {
+                self.provide(gl, until.min(Instant::now() + Duration::from_millis(SPARE)))?;
+            }
+            self.took[1] = lap();
             let wide = l.shadows && l.shade > REACH;
             if l.shadows {
                 more |= !self.shade(gl, l, until, false, &lively, &guests)?;
@@ -787,6 +877,7 @@ impl State {
                     gl.delete_texture(t);
                 }
             }
+            self.took[2] = lap();
             more |= !self.powder(gl, l, until)?;
             let samples = l.samples.clamp(1, self.max_samples);
             let size = l.size.map(|v| v as i32);
@@ -797,13 +888,31 @@ impl State {
             let (many_frame, one) = self.target.as_ref().map(|t| (t.many, t.one)).ok_or_else(|| anyhow!("no target"))?;
             gl.active_texture(glow::TEXTURE2);
             if let Some(sky) = &l.sky {
-                match &self.heaven {
-                    Some((s, _)) if Arc::ptr_eq(s, sky) => {}
-                    old => {
-                        if let Some((_, t)) = old {
-                            gl.delete_texture(*t);
+                if let Some((_, t, _)) = self.dawn.take_if(|d| !Arc::ptr_eq(&d.0, sky)) {
+                    gl.delete_texture(t);
+                }
+                if self.heaven.as_ref().is_none_or(|h| !Arc::ptr_eq(&h.0, sky)) {
+                    if let Sky::Cube(f) = &**sky {
+                        let (s, t, mut n) = match self.dawn.take() {
+                            Some(d) => d,
+                            None => (sky.clone(), cube_room(gl, f)?, 0),
+                        };
+                        // The old one stays until the new one is whole: one side in each picture.
+                        let most = if self.heaven.is_none() || l.keep { 6 } else { n + 1 };
+                        while n < most {
+                            cube_side(gl, t, n, &f[n]);
+                            n += 1;
                         }
-                        self.heaven = match &**sky { Sky::Cube(f) => Some((sky.clone(), cube(gl, f)?)), _ => None };
+                        if n == 6 {
+                            if let Some((_, old)) = self.heaven.replace((s, t)) {
+                                gl.delete_texture(old);
+                            }
+                        } else {
+                            self.dawn = Some((s, t, n));
+                            more = true;
+                        }
+                    } else if let Some((_, old)) = self.heaven.take() {
+                        gl.delete_texture(old);
                     }
                 }
             }
@@ -1153,7 +1262,13 @@ void main() {
     if (textured == 1) {
         vec4 t = texture(tex, q);
         // Old grey textures get their colour from the ground or model, finished ones are shown as they are.
-        c.rgb = mix(vec3(1.0), c.rgb, tinted) * t.rgb;
+        if (kind == 3) {
+            // The texture only has the waves. Clear and light where it is shallow, then blue.
+            float deep = c.a * c.a * 4000.0;
+            float wave = dot(t.rgb, vec3(1.0)) / max(dot(textureLod(tex, q, 20.0).rgb, vec3(1.0)), 0.05);
+            c.rgb = mix(sqrt(c.rgb) * vec3(0.9, 1.06, 0.94), c.rgb, 1.0 - exp(-deep / 900.0)) * mix(1.0, wave, 0.8);
+            c.a = 1.0 - exp(-deep / 500.0);
+        } else c.rgb = mix(vec3(1.0), c.rgb, tinted) * t.rgb;
         if (cutoff >= 0.0) {
             if (cover == 1) {
                 float k = clamp((t.a - cutoff) / max(fwidth(t.a), 0.001) + 0.5, 0.0, 1.0);
@@ -1209,7 +1324,7 @@ void main() {
         // Shows more of the sky the flatter one looks at it.
         float f = pow(1.0 - clamp(-place.y / far, 0.0, 1.0), 3.0);
         col = mix(col, fog, 0.15 + 0.5 * f);
-        c.a = tint.a * (0.75 + 0.25 * f);
+        c.a = mix(c.a, 1.0, 0.5 * f * c.a);
     }
     float k = clamp((far - reach.x) / (reach.y - reach.x), 0.0, 1.0);
     k = k * k * (3.0 - 2.0 * k);
@@ -1322,7 +1437,7 @@ mod tests {
             let read = t.elapsed();
             let air = blocks.iter().find(|b| b.at == (at[0] as u8, at[1] as u8)).map(|b| b.air).unwrap_or_default();
             let sky = air.sky.and_then(|s| world.sky(s, 512));
-            let look = Look { world: world.clone(), blocks, show: Show { people: true, quest: std::env::var_os("RSCT_QUEST").is_some() }, actors: vec![], sprites: vec![], eye: [x, world.stand(n(3) as u8, x, z) + n(6) * TILE + 900.0, z], yaw: n(4).to_radians(), pitch: n(5).to_radians(), wide: 0.6, air, sky: sky.clone(), far: 64.0 * r as f32 * TILE, size, samples: 4, shadows: true, mid: [x, world.stand(n(3) as u8, x, z) + n(6) * TILE + 900.0, z], seconds: std::env::var("RSCT_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), shade: std::env::var("RSCT_SHADE").ok().and_then(|v| v.parse().ok()).unwrap_or(28.0) * TILE, idle: std::env::var_os("RSCT_TIME").is_some(), keep: true };
+            let look = Look { world: world.clone(), blocks, show: Show { people: true, quest: std::env::var_os("RSCT_QUEST").is_some() }, without: None, actors: vec![], sprites: vec![], ahead: vec![], eye: [x, world.stand(n(3) as u8, x, z) + n(6) * TILE + 900.0, z], yaw: n(4).to_radians(), pitch: n(5).to_radians(), wide: 0.6, air, sky: sky.clone(), far: 64.0 * r as f32 * TILE, size, samples: 4, shadows: true, mid: [x, world.stand(n(3) as u8, x, z) + n(6) * TILE + 900.0, z], seconds: std::env::var("RSCT_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), shade: std::env::var("RSCT_SHADE").ok().and_then(|v| v.parse().ok()).unwrap_or(28.0) * TILE, idle: std::env::var_os("RSCT_TIME").is_some(), keep: true };
             let t = Instant::now();
             street.try_paint(&gl, &look, [0, 0, size[0] as i32, size[1] as i32], Duration::from_secs(60)).unwrap();
             let first = t.elapsed();
