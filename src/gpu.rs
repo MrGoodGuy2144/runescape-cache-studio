@@ -660,7 +660,10 @@ void main() {
         if (cover == 0) c.a = 1.0;
     } else if (c.a < 0.004 || (glass == 1) != (c.a > 0.5)) discard;
     // The game lights and tone-maps its scenes: lift the mid tones.
-    result = vec4(pow(clamp(c.rgb * shade, 0.0, 1.0), vec3(0.8)), c.a);
+    vec3 x = clamp(c.rgb * shade, 0.0, 1.0);
+    // Textures are as bright as they should be, only the colours of models are not.
+    if (textured == 1) x *= mix(sqrt(sqrt(x)), vec3(1.0), tinted);
+    result = vec4(pow(x, vec3(0.8)), c.a);
 }";
 const DOTS_VERTEX: &str = "
 in vec3 p; in vec3 x; in vec3 y; in vec4 tile; in vec4 tint; in float level;

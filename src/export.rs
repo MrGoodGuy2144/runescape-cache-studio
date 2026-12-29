@@ -783,8 +783,13 @@ impl GifLook {
     fn times(self, length: f32) -> Vec<u32> {
         let all = ((length * 100.0).round() as u32).max(2);
         let n = ((length * self.fps as f32).round() as u32).clamp(1, 1000).min(all / 2);
-        (0..n).map(|i| (all * (i + 1) + n / 2) / n - (all * i + n / 2) / n).collect()
+        (0..n as u64).map(|i| delay(all as u64, n as u64, i)).collect()
     }
+}
+/// How long the picture `i` of `n` is shown when all together take `all`: whole numbers without
+/// an error that grows.
+pub(crate) fn delay(all: u64, n: u64, i: u64) -> u32 {
+    ((all * (i + 1) + n / 2) / n - (all * i + n / 2) / n) as u32
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum GifQuality {
@@ -799,6 +804,45 @@ impl GifQuality {
         (Self::Normal, "Normal", "The same 256 colours for all of its pictures"),
         (Self::Best, "Best", "256 new colours for every picture and the smoothest edges; takes longer to save"),
     ];
+    /// How many colours a palette has. One more is needed for "as before".
+    pub(crate) fn colours(self) -> usize {
+        if self == GifQuality::Small { 63 } else { 255 }
+    }
+    /// Whether colours in between are mixed from two others.
+    pub(crate) fn mixes(self) -> bool {
+        self != GifQuality::Small
+    }
+}
+
+/// Writes one picture after the other into a GIF.
+pub(crate) struct GifWriter<W: std::io::Write> {
+    enc: gif::Encoder<W>,
+    transparent: bool,
+    /// What can be seen so far.
+    seen: Vec<[u8; 3]>,
+}
+impl<W: std::io::Write> GifWriter<W> {
+    /// `common` are the colours of all pictures that come without their own. When it is
+    /// transparent, points with an alpha of 0 are left out, otherwise alpha does not matter.
+    pub fn new(out: W, size: [u16; 2], common: Option<&Palette>, repeat: bool, transparent: bool) -> Result<Self> {
+        let common = common.map(|p| p.bytes()).unwrap_or_default();
+        let mut enc = gif::Encoder::new(out, size[0], size[1], &common)?;
+        if repeat {
+            enc.set_repeat(gif::Repeat::Infinite)?;
+        }
+        Ok(Self { enc, transparent, seen: vec![] })
+    }
+    /// `index` has the numbers of the colours in `p`, which are written with the picture when they
+    /// are its own. It is shown for so many hundredths of a second.
+    pub fn push(&mut self, img: &Img, p: &Palette, own: bool, index: Vec<u8>, delay: u32) -> Result<()> {
+        let mut f = if self.transparent { alone(img, p, index) } else { changes(&mut self.seen, img, p, own, index) };
+        f.delay = delay as u16;
+        f.palette = own.then(|| p.bytes());
+        Ok(self.enc.write_frame(&f)?)
+    }
+    pub fn finish(self) -> Result<W> {
+        Ok(self.enc.into_inner()?)
+    }
 }
 
 /// A looping picture of an animation, or of the model turning round once.
@@ -826,8 +870,7 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
     }
     let cloud = particles.then(|| Cloud::new(s, anim));
     let (size, best) = (how.size as usize, how.quality == GifQuality::Best);
-    // One is needed for "as before".
-    let colours = if how.quality == GifQuality::Small { 63 } else { 255 };
+    let colours = how.quality.colours();
     let times = how.times(length);
     let n = times.len();
     p.total.store(n, Relaxed);
@@ -865,14 +908,7 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
     let keep = (!how.transparent).then_some(back);
     let palette = (!best).then(|| Palette::new(&look, keep, colours));
     drop(look);
-    let mut out = vec![];
-    let common = palette.as_ref().map(|p| p.bytes()).unwrap_or_default();
-    let mut enc = gif::Encoder::new(&mut out, size as u16, size as u16, &common)?;
-    if how.repeat {
-        enc.set_repeat(gif::Repeat::Infinite)?;
-    }
-    // What can be seen so far.
-    let mut seen: Vec<[u8; 3]> = vec![];
+    let mut to = GifWriter::new(vec![], [size as u16; 2], palette.as_ref(), how.repeat, how.transparent)?;
     // A few at a time: drawing uses all cores, memory stays small.
     for part in (0..n).collect::<Vec<_>>().chunks(16) {
         let pictures: Vec<_> = part
@@ -883,7 +919,7 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
                 }
                 let img = draw(*i, size, if best { 3 } else { 2 });
                 let own = palette.is_none().then(|| Palette::new(std::slice::from_ref(&img), keep, colours));
-                let index = own.as_ref().or(palette.as_ref()).map(|p| p.index(&img, how.quality != GifQuality::Small)).unwrap_or_default();
+                let index = own.as_ref().or(palette.as_ref()).map(|p| p.index(&img, how.quality.mixes())).unwrap_or_default();
                 p.done.fetch_add(1, Relaxed);
                 Some((img, own, index))
             })
@@ -891,14 +927,10 @@ pub fn gif(s: &Scene, anim: Option<(&dyn Motion, &Rest)>, cam: &Camera, how: Gif
             .ok_or_else(|| anyhow!("stopped"))?;
         for (i, (img, own, index)) in part.iter().zip(pictures) {
             let c = own.as_ref().or(palette.as_ref()).ok_or_else(|| anyhow!("no colours"))?;
-            let mut f = if how.transparent { alone(&img, c, index) } else { changes(&mut seen, &img, c, own.is_some(), index) };
-            f.delay = times[*i] as u16;
-            f.palette = own.as_ref().map(|p| p.bytes());
-            enc.write_frame(&f)?;
+            to.push(&img, c, own.is_some(), index, times[*i])?;
         }
     }
-    drop(enc);
-    Ok(out)
+    to.finish()
 }
 /// A point of a GIF is there or not. The edges of the model become sharp; where something is
 /// see-through further away from them, such as smoke and glows, some of the points are left out.
@@ -1178,6 +1210,35 @@ mod tests {
                 assert!(f.buffer().dimensions() == (90, 90) && seen.len() <= most && seen.contains(&[9, 8, 7, 255]), "{quality:?} {}", seen.len());
             }
         }
+    }
+    /// The files are the same as those of version 1.23.0.
+    #[test]
+    fn gifs_as_ever() {
+        let v = |x: f32, y: f32, hsl| crate::model::Vertex { pos: [x, y, 0.0], normal: [0.3, 0.2, -1.0], hsl, alpha: 255, ..Default::default() };
+        let part = crate::model::Part { material: -1, index: vec![0, 1, 2] };
+        let s = Scene::new(Model { verts: vec![v(-50.0, 0.0, 960), v(50.0, 0.0, 22000), v(0.0, 90.0, 44000)], parts: vec![part], ..Default::default() }, Default::default());
+        let floor = Backdrop { floor: Some(std::sync::Arc::new(crate::backdrop::Floor::Plain([120, 110, 90]))), sky: None, grid: true };
+        // Another computer may round differently while it draws; then there is nothing to compare.
+        let drawn = (0..40).fold(0, |c, i| {
+            let cam = Camera { yaw: Camera::default().yaw + i as f32 / 40.0 * std::f32::consts::TAU, ..Default::default() };
+            let mut img = s.render(90, 90, &cam, 2);
+            floor.paint(&mut img, &s, &cam);
+            crc32fast::hash(&img.px) ^ u32::rotate_left(c, 1)
+        });
+        let mut all = vec![];
+        for (quality, _, _) in GifQuality::ALL {
+            for (transparent, repeat, fps) in [(false, true, 10), (true, true, 10), (false, false, 15)] {
+                let how = GifLook { fps, size: 90, quality, transparent, repeat, turn_seconds: 1.3, ..Default::default() };
+                all.push(crc32fast::hash(&gif(&s, None, &Camera::default(), how, [9, 8, 7], &floor, false, &Progress::default()).unwrap()));
+            }
+        }
+        const DRAWN: u32 = 0x7a67_1e69;
+        const FILES: [u32; 9] = [0xb70d_aa73, 0x66e8_6d7d, 0x72be_c8cf, 0x2fbb_424c, 0x7bf5_9502, 0x3be3_d414, 0xb62f_e07f, 0xbd29_0ce4, 0x4fd3_bf63];
+        if drawn != DRAWN {
+            println!("drawn differently here ({drawn:#x}), files are {all:#x?}");
+            return;
+        }
+        assert_eq!(all, FILES);
     }
     #[test]
     fn names_work_everywhere() {

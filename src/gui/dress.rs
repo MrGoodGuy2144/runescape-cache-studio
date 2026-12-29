@@ -145,6 +145,9 @@ impl App {
                 look.worn.clear();
                 d.last.clear();
             }
+            let n = if d.last.is_empty() { "Character" } else { &d.last };
+            let s = crate::kit::Source::Person(Box::new(self.settings.look.clone()));
+            self.kit_buttons(ui, &s, n);
             if !d.last.is_empty() {
                 ui.label(RichText::new(&d.last).strong());
             }

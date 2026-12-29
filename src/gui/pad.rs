@@ -170,7 +170,7 @@ mod tests {
     fn only_in_the_window_in_use() {
         let (ctx, mut p) = (egui::Context::default(), Pad::default());
         let see = |p: &mut Pad, focused, events| {
-            let _ = ctx.run_ui(egui::RawInput { focused, events, ..Default::default() }, |_| {});
+            ctx.run_ui(egui::RawInput { focused, events, ..Default::default() }, |_| {}).textures_delta.clear();
             p.read(&ctx, true);
         };
         let push = || Now { left: [1.0, 0.0], pressed: vec![Button::South], ..Default::default() };

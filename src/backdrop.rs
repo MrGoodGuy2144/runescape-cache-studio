@@ -115,7 +115,7 @@ impl Floor {
     pub fn ground(c: &Cache, g: &Ground) -> Result<Self> {
         let m = c.material(g.material)?;
         let t = m.texture.ok_or_else(|| anyhow!("this ground has no texture"))?;
-        let tint = (m.tint >= 0.5).then(|| g.colour.map(|c| c as f32 / 255.0));
+        let tint = (m.old || m.tint >= 0.5).then(|| g.colour.map(|c| c as f32 / 255.0));
         // Tint, light from above and the same lift as for models, worked out once.
         let table: [Vec<f32>; 3] = std::array::from_fn(|i| (0..256).map(|v| (v as f32 / 255.0 * tint.map_or(1.0, |t| t[i]) * 1.1).min(1.0).powf(0.8) * 255.0).collect());
         let map = MipMap::new(c.texture(t, 512)?.opaque());

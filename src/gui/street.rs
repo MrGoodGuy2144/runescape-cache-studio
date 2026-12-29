@@ -213,10 +213,26 @@ impl Lock {
         self.at
     }
 }
+/// The world around a place: what has been read of it, its light and its sky. Street view and the
+/// scene maker stand in it.
+#[derive(Default)]
+pub struct Land {
+    pub world: Option<Result<Arc<World>>>,
+    world_task: Option<Task<Result<Arc<World>>>>,
+    pub blocks: HashMap<At, Option<Arc<Block>>>,
+    /// When each of them was ready.
+    since: HashMap<At, f64>,
+    tasks: Vec<(At, Task<Result<Block>>)>,
+    pub missing: usize,
+    pub air: Option<Air>,
+    sky: Option<(u32, Option<Arc<Sky>>)>,
+    sky_task: Option<(u32, Task<Result<Arc<Sky>>>)>,
+    /// Keeps it on the card.
+    pub card: Arc<card::Street>,
+}
 #[derive(Default)]
 pub struct Street {
-    world: Option<Result<Arc<World>>>,
-    world_task: Option<Task<Result<Arc<World>>>>,
+    pub land: Land,
     /// The map says where to stand.
     pub goto: bool,
     /// Feet, in units, and where they are on their way to.
@@ -228,16 +244,6 @@ pub struct Street {
     pub pitch: f32,
     /// Half the height of the picture at distance one.
     pub wide: f32,
-    pub blocks: HashMap<At, Option<Arc<Block>>>,
-    /// When each of them was ready.
-    since: HashMap<At, f64>,
-    tasks: Vec<(At, Task<Result<Block>>)>,
-    missing: usize,
-    air: Option<Air>,
-    sky: Option<(u32, Option<Arc<Sky>>)>,
-    sky_task: Option<(u32, Task<Result<Arc<Sky>>>)>,
-    /// Keeps it on the card.
-    pub card: Arc<card::Street>,
     /// Just arrived: look for room once the place is there.
     fresh: bool,
     save: bool,
@@ -257,17 +263,115 @@ pub struct Street {
     /// How much of the HUD has come back after a flight.
     veiled: f32,
 }
-impl Street {
-    /// Begins to read what is needed for every place.
-    fn prepare(&mut self, ctx: &egui::Context, cache: &Arc<Cache>, quality: super::detail::Quality) {
-        if self.world.is_none() && self.world_task.is_none() {
+/// The square of the map with this place.
+pub fn square(at: [f32; 3]) -> At {
+    let n = |v: f32, most: f32| (v / TILE / SIDE as f32).clamp(0.0, most) as u8;
+    (n(at[0], 127.0), n(at[2], 255.0))
+}
+impl Land {
+    /// Begins to read what is needed for every place. Whether it began just now.
+    pub fn prepare(&mut self, ctx: &egui::Context, cache: &Arc<Cache>, quality: super::detail::Quality) -> bool {
+        let new = self.world.is_none() && self.world_task.is_none();
+        if new {
             let c = cache.clone();
             let fine = if quality == super::detail::Quality::Best { 512 } else { 256 };
             self.world_task = Some(Task::new(ctx, move || World::new(c, fine).map(Arc::new)));
-            (self.wide, self.pitch) = (0.62, -0.04);
         }
         if let Some(w) = take(&mut self.world_task) {
             self.world = Some(w);
+        }
+        new
+    }
+    /// The world, once it has been read.
+    pub fn known(&self) -> Option<&Arc<World>> {
+        self.world.as_ref()?.as_ref().ok()
+    }
+    pub fn busy(&self) -> bool {
+        self.world_task.is_some() || !self.tasks.is_empty() || self.sky_task.is_some() || self.missing > 0
+    }
+    pub fn list(&self) -> impl Iterator<Item = &Arc<Block>> {
+        self.blocks.values().flatten()
+    }
+    pub fn heaven(&self) -> Option<Arc<Sky>> {
+        self.sky.as_ref().and_then(|x| x.1.clone())
+    }
+    /// Reads what comes into sight and forgets what is far away.
+    pub fn load(&mut self, ctx: &egui::Context, world: &Arc<World>, feet: [f32; 3], far: f32, keep: f32) {
+        let now = ctx.input(|i| i.time);
+        let mut i = 0;
+        while i < self.tasks.len() {
+            match self.tasks[i].1.poll() {
+                None => i += 1,
+                Some(r) => {
+                    let (at, _) = self.tasks.swap_remove(i);
+                    self.since.insert(at, now);
+                    self.blocks.insert(at, r.ok().and_then(|r| r.ok()).map(Arc::new));
+                }
+            }
+        }
+        let side = SIDE as f32 * TILE;
+        // Tiles to the nearest edge of a square.
+        let away = |(x, y): At| {
+            let d = |v: f32, n: u8| (n as f32 * side - v).max(v - (n as f32 + 1.0) * side).max(0.0);
+            d(feet[0], x).hypot(d(feet[2], y)) / TILE
+        };
+        let before = self.blocks.len();
+        self.blocks.retain(|at, _| away(*at) < keep);
+        if self.blocks.len() < before {
+            self.since.retain(|at, _| self.blocks.contains_key(at));
+            let w = world.clone();
+            std::thread::spawn(move || w.tidy());
+        }
+        let mid = square(feet);
+        let n = (far / SIDE as f32).ceil() as i32;
+        let mut want: Vec<At> = (-n..=n).flat_map(|i| (-n..=n).map(move |j| (mid.0 as i32 + i, mid.1 as i32 + j))).filter(|(x, y)| (0..128).contains(x) && (0..256).contains(y)).map(|(x, y)| (x as u8, y as u8)).filter(|at| away(*at) < far && !self.blocks.contains_key(at)).collect();
+        self.missing = want.len();
+        want.retain(|at| !self.tasks.iter().any(|t| t.0 == *at));
+        want.sort_by(|a, b| away(*a).total_cmp(&away(*b)));
+        // Each of them uses several threads already. The one below the feet has all of them.
+        let most = if self.blocks.contains_key(&mid) { 2usize } else { 1 };
+        for at in want.into_iter().take(most.saturating_sub(self.tasks.len())) {
+            let w = world.clone();
+            self.tasks.push((at, Task::new(ctx, move || w.block(at))));
+        }
+    }
+    /// Light and sky of the place, changing slowly from one part of the world to the next.
+    pub fn weather(&mut self, ctx: &egui::Context, world: &Arc<World>, feet: [f32; 3], dt: f32) -> bool {
+        // The sky is known before everything else.
+        let Some(want) = self.blocks.get(&square(feet)).and_then(|b| b.as_ref()).map(|b| b.air).or_else(|| world.ground(square(feet)).map(|g| g.air)) else { return false };
+        let now = self.air.get_or_insert(want);
+        let k = 1.0 - (-dt * 1.5f32).exp();
+        let mix = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| if (a[i] - b[i]).abs() < 0.003 { b[i] } else { a[i] + (b[i] - a[i]) * k });
+        let next = Air { sun: mix(now.sun, want.sun), fog: mix(now.fog, want.fog), ..want };
+        let changed = next != *now;
+        *now = next;
+        if let Some((id, t)) = &self.sky_task {
+            if let Some(r) = t.poll() {
+                self.sky = Some((*id, r.ok().and_then(|r| r.ok())));
+                self.sky_task = None;
+            }
+        }
+        match want.sky {
+            Some(id) if self.sky.as_ref().is_none_or(|s| s.0 != id) && self.sky_task.is_none() => {
+                let w = world.clone();
+                self.sky_task = Some((id, Task::new(ctx, move || w.sky(id, 512).ok_or_else(|| anyhow::anyhow!("no sky")))));
+            }
+            None => self.sky = None,
+            _ => {}
+        }
+        changed
+    }
+}
+impl std::ops::Deref for Street {
+    type Target = Land;
+    fn deref(&self) -> &Land {
+        &self.land
+    }
+}
+impl Street {
+    fn prepare(&mut self, ctx: &egui::Context, cache: &Arc<Cache>, quality: super::detail::Quality) {
+        if self.land.prepare(ctx, cache, quality) {
+            (self.wide, self.pitch) = (0.62, -0.04);
         }
     }
     /// The same world for another visit.
@@ -291,11 +395,10 @@ impl Street {
         all.map(|at| (at, self.since.get(&at).map_or(1.0, |t| 1.0 - smooth((now - t) as f32 / 0.3 - 0.4)))).filter(|h| h.1 > 0.0).collect()
     }
     pub fn busy(&self) -> bool {
-        self.goto || self.fresh || self.world_task.is_some() || !self.tasks.is_empty() || self.sky_task.is_some() || self.missing > 0
+        self.goto || self.fresh || self.land.busy()
     }
     fn square(&self) -> At {
-        let n = |v: f32, most: f32| (v / TILE / SIDE as f32).clamp(0.0, most) as u8;
-        (n(self.feet[0], 127.0), n(self.feet[2], 255.0))
+        square(self.feet)
     }
     pub fn eye(&self) -> [f32; 3] {
         [self.feet[0] + self.bob[0], self.high + EYES + self.bob[1], self.feet[2] + self.bob[2]]
@@ -318,76 +421,6 @@ impl Street {
         self.bob = right.map(|r| r * foot * self.sway * 0.5);
         self.bob[1] = self.sway * (foot.abs() * 2.0 - 1.27);
     }
-    fn list(&self) -> impl Iterator<Item = &Arc<Block>> {
-        self.blocks.values().flatten()
-    }
-    /// Reads what comes into sight and forgets what is far away.
-    fn load(&mut self, ctx: &egui::Context, world: &Arc<World>, far: f32, keep: f32) {
-        let now = ctx.input(|i| i.time);
-        let mut i = 0;
-        while i < self.tasks.len() {
-            match self.tasks[i].1.poll() {
-                None => i += 1,
-                Some(r) => {
-                    let (at, _) = self.tasks.swap_remove(i);
-                    self.since.insert(at, now);
-                    self.blocks.insert(at, r.ok().and_then(|r| r.ok()).map(Arc::new));
-                }
-            }
-        }
-        let side = SIDE as f32 * TILE;
-        let feet = self.feet;
-        // Tiles to the nearest edge of a square.
-        let away = |(x, y): At| {
-            let d = |v: f32, n: u8| (n as f32 * side - v).max(v - (n as f32 + 1.0) * side).max(0.0);
-            d(feet[0], x).hypot(d(feet[2], y)) / TILE
-        };
-        let before = self.blocks.len();
-        self.blocks.retain(|at, _| away(*at) < keep);
-        if self.blocks.len() < before {
-            self.since.retain(|at, _| self.blocks.contains_key(at));
-            let w = world.clone();
-            std::thread::spawn(move || w.tidy());
-        }
-        let mid = self.square();
-        let n = (far / SIDE as f32).ceil() as i32;
-        let mut want: Vec<At> = (-n..=n).flat_map(|i| (-n..=n).map(move |j| (mid.0 as i32 + i, mid.1 as i32 + j))).filter(|(x, y)| (0..128).contains(x) && (0..256).contains(y)).map(|(x, y)| (x as u8, y as u8)).filter(|at| away(*at) < far && !self.blocks.contains_key(at)).collect();
-        self.missing = want.len();
-        want.retain(|at| !self.tasks.iter().any(|t| t.0 == *at));
-        want.sort_by(|a, b| away(*a).total_cmp(&away(*b)));
-        // Each of them uses several threads already. The one below the feet has all of them.
-        let most = if self.blocks.contains_key(&mid) { 2usize } else { 1 };
-        for at in want.into_iter().take(most.saturating_sub(self.tasks.len())) {
-            let w = world.clone();
-            self.tasks.push((at, Task::new(ctx, move || w.block(at))));
-        }
-    }
-    /// Light and sky of the place, changing slowly from one part of the world to the next.
-    fn weather(&mut self, ctx: &egui::Context, world: &Arc<World>, dt: f32) -> bool {
-        // The sky is known before everything else.
-        let Some(want) = self.blocks.get(&self.square()).and_then(|b| b.as_ref()).map(|b| b.air).or_else(|| world.ground(self.square()).map(|g| g.air)) else { return false };
-        let now = self.air.get_or_insert(want);
-        let k = 1.0 - (-dt * 1.5f32).exp();
-        let mix = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| if (a[i] - b[i]).abs() < 0.003 { b[i] } else { a[i] + (b[i] - a[i]) * k });
-        let next = Air { sun: mix(now.sun, want.sun), fog: mix(now.fog, want.fog), ..want };
-        let changed = next != *now;
-        *now = next;
-        if let Some((id, t)) = &self.sky_task {
-            if let Some(r) = t.poll() {
-                self.sky = Some((*id, r.ok().and_then(|r| r.ok())));
-                self.sky_task = None;
-            }
-        }
-        match want.sky {
-            Some(id) if self.sky.as_ref().is_none_or(|s| s.0 != id) && self.sky_task.is_none() => {
-                let w = world.clone();
-                self.sky_task = Some((id, Task::new(ctx, move || w.sky(id, 512).ok_or_else(|| anyhow::anyhow!("no sky")))));
-            }
-            None => self.sky = None,
-            _ => {}
-        }
-        changed
-    }
     /// Puts the feet on what is below them.
     fn settle(&mut self, world: &World, level: Option<u8>) {
         let [x, y, z] = self.feet;
@@ -403,6 +436,68 @@ impl Street {
             None => world.stand(world.floor_of([x, y, z]), x, z),
         };
     }
+}
+
+/// Where keys and sticks want to go.
+pub struct Steer {
+    /// Ahead, to the right and up.
+    pub go: [f32; 3],
+    pub fast: f32,
+    /// Radians to the right.
+    pub spin: f32,
+    /// Keys that turn are held.
+    pub turning: bool,
+}
+impl Steer {
+    pub fn read(ui: &egui::Ui, pad: &super::pad::Now, keys: bool, dt: f32) -> Self {
+        let mut s = Self { go: [0.0; 3], fast: 1.0, spin: 0.0, turning: false };
+        if keys {
+            ui.input(|i| {
+                let k = |keys: &[Key]| keys.iter().any(|k| i.key_down(*k)) as u8 as f32;
+                if i.modifiers.command || i.modifiers.alt {
+                    return;
+                }
+                s.go[0] = k(&[Key::W, Key::ArrowUp]) - k(&[Key::S, Key::ArrowDown]);
+                s.go[1] = k(&[Key::D]) - k(&[Key::A]);
+                s.go[2] = k(&[Key::E]) - k(&[Key::Q]);
+                s.spin = (k(&[Key::ArrowRight]) - k(&[Key::ArrowLeft])) * dt * 1.6;
+                s.turning = k(&[Key::ArrowRight, Key::ArrowLeft]) > 0.0;
+                s.fast = if i.modifiers.shift { 3.0 } else { 1.0 };
+            });
+        }
+        s.go[0] += pad.left[1];
+        s.go[1] += pad.left[0];
+        if pad.fast {
+            s.fast = 3.0;
+        }
+        s
+    }
+}
+/// Freely through the air, ahead and to the right as one looks, and straight up.
+pub fn fly(at: &mut [f32; 3], [ahead, right]: [[f32; 3]; 2], go: [f32; 3], by: f32) {
+    for i in 0..3 {
+        at[i] += (ahead[i] * go[0] + right[i] * go[1] + if i == 1 { go[2] } else { 0.0 }) * by;
+    }
+}
+/// Stays on the map.
+pub fn inside(at: &mut [f32; 3]) {
+    at[0] = at[0].clamp(TILE, (128 * SIDE - 1) as f32 * TILE);
+    at[2] = at[2].clamp(TILE, (256 * SIDE - 1) as f32 * TILE);
+}
+/// The way from the eyes through this point of a picture in `r`.
+pub fn ray(r: Rect, [ahead, right, up]: [[f32; 3]; 3], wide: f32, p: egui::Pos2) -> [f32; 3] {
+    let (x, y) = ((p.x - r.center().x) / r.height() * 2.0 * wide, (r.center().y - p.y) / r.height() * 2.0 * wide);
+    let d: [f32; 3] = std::array::from_fn(|i| ahead[i] + right[i] * x + up[i] * y);
+    let l = d.iter().map(|v| v * v).sum::<f32>().sqrt();
+    d.map(|v| v / l)
+}
+/// White words on a dark ground, above a picture.
+pub fn label(paint: &egui::Painter, at: egui::Pos2, align: Align2, text: String) -> Rect {
+    let g = paint.layout_no_wrap(text, FontId::proportional(13.0), Color32::WHITE);
+    let at = align.anchor_size(at, g.size() + vec2(14.0, 8.0));
+    paint.rect_filled(at, 4.0, Color32::from_black_alpha(170));
+    paint.galley(at.min + vec2(7.0, 4.0), g, Color32::WHITE);
+    at
 }
 
 /// A click or a key goes there at once.
@@ -567,7 +662,7 @@ impl App {
         }
         if s.feet != [0.0; 3] {
             // What is seen on the way down.
-            s.load(ui.ctx(), &world, AROUND, 160.0);
+            s.land.load(ui.ctx(), &world, s.feet, AROUND, 160.0);
         }
     }
 
@@ -612,7 +707,7 @@ impl App {
             return;
         }
         s.prepare(&ctx, cache, self.settings.quality);
-        let world = match &s.world {
+        let world = match &s.land.world {
             Some(Ok(w)) => w.clone(),
             Some(Err(e)) => {
                 s.goto = false;
@@ -670,7 +765,7 @@ impl App {
                     s.fresh = true;
                     m.level = l;
                     if (old[0] - s.feet[0]).abs().max((old[2] - s.feet[2]).abs()) > 64.0 * TILE {
-                        s.air = None;
+                        s.land.air = None;
                     }
                 }
                 None if s.feet == [0.0; 3] => {
@@ -715,28 +810,8 @@ impl App {
         let pad = if flight.is_some() { Default::default() } else { self.pad.now.clone() };
         let aim = self.pad.on.then(|| r.center());
         let typing = flight.is_some() || ui.memory(|m| m.focused().is_some());
-        let mut go = [0.0f32; 3];
-        let (mut fast, mut spin) = (1.0, 0.0);
-        s.moving = false;
-        if !typing {
-            ui.input(|i| {
-                let k = |keys: &[Key]| keys.iter().any(|k| i.key_down(*k)) as u8 as f32;
-                if i.modifiers.command || i.modifiers.alt {
-                    return;
-                }
-                go[0] = k(&[Key::W, Key::ArrowUp]) - k(&[Key::S, Key::ArrowDown]);
-                go[1] = k(&[Key::D]) - k(&[Key::A]);
-                go[2] = k(&[Key::E]) - k(&[Key::Q]);
-                spin = (k(&[Key::ArrowRight]) - k(&[Key::ArrowLeft])) * dt * 1.6;
-                s.moving = k(&[Key::ArrowRight, Key::ArrowLeft]) > 0.0;
-                fast = if i.modifiers.shift { 3.0 } else { 1.0 };
-            });
-        }
-        go[0] += pad.left[1];
-        go[1] += pad.left[0];
-        if pad.fast {
-            fast = 3.0;
-        }
+        let Steer { mut go, fast, mut spin, turning } = Steer::read(ui, &pad, !typing, dt);
+        s.moving = turning;
         let pull = pad.triggers[1] - pad.triggers[0];
         if look.fly {
             go[2] += pull;
@@ -783,9 +858,7 @@ impl App {
             }
             s.walk = None;
         } else if look.fly {
-            for i in 0..3 {
-                s.feet[i] += (ahead[i] * go[0] + right[i] * go[1] + if i == 1 { go[2] } else { 0.0 }) * pace * 2.0;
-            }
+            fly(&mut s.feet, [ahead, right], go, pace * 2.0);
             s.walk = None;
         } else if ready {
             let (sin, cos) = s.yaw.sin_cos();
@@ -832,8 +905,7 @@ impl App {
                 }
             }
         }
-        s.feet[0] = s.feet[0].clamp(TILE, (128 * SIDE - 1) as f32 * TILE);
-        s.feet[2] = s.feet[2].clamp(TILE, (256 * SIDE - 1) as f32 * TILE);
+        inside(&mut s.feet);
         let gap = s.feet[1] - s.high;
         s.high = if look.fly || gap.abs() < 2.0 { s.feet[1] } else { s.high + gap * (1.0 - (-dt * 11.0).exp()) };
         if steps {
@@ -860,9 +932,10 @@ impl App {
             s.pitch += dp * k;
             s.moving |= k < 1.0;
         }
-        let [ahead, right, up] = card::Look::axes(s.yaw, s.pitch);
+        let axes = card::Look::axes(s.yaw, s.pitch);
+        let [ahead, right, up] = axes;
 
-        s.load(&ctx, &world, far, far + 32.0);
+        s.land.load(&ctx, &world, s.feet, far, far + 32.0);
         if s.fresh && s.blocks.contains_key(&s.square()) {
             s.fresh = false;
             if let Some(Some(b)) = s.blocks.get(&s.square()).cloned() {
@@ -898,16 +971,12 @@ impl App {
                 ctx.request_repaint();
             }
         }
-        let changing = s.weather(&ctx, &world, dt);
+        let changing = s.land.weather(&ctx, &world, s.feet, dt);
         let still = before == s.feet && s.high == s.feet[1] && s.walk.is_none() && !s.moving && !changing;
         let eye = s.eye();
         // Through this point of the picture.
-        let ray = |p: egui::Pos2| {
-            let (x, y) = ((p.x - r.center().x) / r.height() * 2.0 * s.wide, (r.center().y - p.y) / r.height() * 2.0 * s.wide);
-            let d: [f32; 3] = std::array::from_fn(|i| ahead[i] + right[i] * x + up[i] * y);
-            let l = d.iter().map(|v| v * v).sum::<f32>().sqrt();
-            d.map(|v| v / l)
-        };
+        let wide = s.wide;
+        let ray = |p: egui::Pos2| ray(r, axes, wide, p);
 
         // The small map lies above the picture.
         let small = Rect::from_min_size(r.left_bottom() + vec2(10.0, -190.0), vec2(180.0, 180.0));
@@ -975,14 +1044,14 @@ impl App {
             let keep = std::mem::take(&mut s.save) | save;
             let frame = card::Look {
                 world: world.clone(),
-                blocks: s.list().cloned().collect(),
+                actors: vec![], sprites: vec![], blocks: s.list().cloned().collect(),
                 show,
                 eye: eyes.eye,
                 yaw: eyes.yaw,
                 pitch: eyes.pitch,
                 wide: eyes.wide,
                 air,
-                sky: s.sky.as_ref().and_then(|x| x.1.clone()),
+                sky: s.heaven(),
                 far: sight,
                 mid: eye,
                 size: [r.width(), r.height()].map(|v| ((v * px) as usize).max(1)),
@@ -1004,7 +1073,8 @@ impl App {
                 }
             });
             paint.add(egui::PaintCallback { rect: r, callback: Arc::new(callback) });
-            if let Some(img) = s.card.picture.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let picture = s.card.picture.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(img) = picture {
                 if std::mem::take(&mut s.save) {
                     self.save_file(format!("street view {} {}.png", m.mid[0] as u32, m.mid[1] as u32), move |_| img.png());
                 }
@@ -1036,12 +1106,7 @@ impl App {
             ctx.request_repaint();
         }
 
-        let label = |at: egui::Pos2, align: Align2, text: String| {
-            let g = paint.layout_no_wrap(text, FontId::proportional(13.0), Color32::WHITE);
-            let at = align.anchor_size(at, g.size() + vec2(14.0, 8.0));
-            paint.rect_filled(at, 4.0, Color32::from_black_alpha(170));
-            paint.galley(at.min + vec2(7.0, 4.0), g, Color32::WHITE);
-        };
+        let label = |at: egui::Pos2, align: Align2, text: String| _ = label(&paint, at, align, text);
         if let Some(c) = aim.filter(|_| look.hud && look.cross && s.lock.is_none()) {
             cross(&paint, c);
         }

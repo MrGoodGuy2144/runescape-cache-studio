@@ -582,7 +582,16 @@ impl<'a> Tri<'a> {
                 col[3] *= p[3];
             }
         }
-        (col, k[0] * a.shade + k[1] * b.shade + k[2] * c.shade)
+        let shade = k[0] * a.shade + k[1] * b.shade + k[2] * c.shade;
+        // Textures are as bright as they should be: this takes back the lift of the mid tones,
+        // which is for the colours of models.
+        if self.tex.is_some() && self.tint < 1.0 && shade > 0.0 {
+            for v in &mut col[..3] {
+                let x = (*v * shade).clamp(0.0, 1.0);
+                *v = (x * (x.sqrt().sqrt() * (1.0 - self.tint) + self.tint)) / shade;
+            }
+        }
+        (col, shade)
     }
 }
 /// Lays a colour (0 to 255) over a pixel.

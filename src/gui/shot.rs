@@ -2256,6 +2256,102 @@ mod tests {
         }
     }
 
+    /// The way from other pages to the Creator's Kit.
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn kit_from_other_pages() {
+        let ctx = egui::Context::default();
+        let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        let mut parts = 0;
+        for start in ["items=4151", "npcs=2745", "objects=409", "models=5409"] {
+            let (p, id) = start.split_once('=').unwrap();
+            h.app.go(Page::parse(p).unwrap(), Some(id.parse().unwrap()));
+            h.settle();
+            let at = h.the("Add to anvil");
+            h.press(at, PointerButton::Primary);
+            assert!(h.app.page == Page::Anvil && h.app.kit.anvil.parts.len() > parts, "{start}");
+            parts = h.app.kit.anvil.parts.len();
+        }
+        h.app.go(Page::Dress, None);
+        h.settle();
+        let at = h.the("Add to anvil");
+        h.press(at, PointerButton::Primary);
+        assert!(h.app.page == Page::Anvil && h.app.kit.anvil.parts.len() > parts);
+        parts = h.app.kit.anvil.parts.len();
+        // From a list, by right-click.
+        h.app.go(Page::parse("items").unwrap(), Some(4151));
+        h.settle();
+        let row = h.look("Abyssal whip", vec![]).0.into_iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        h.press(row, PointerButton::Secondary);
+        let at = h.look("Add to anvil", vec![]).0;
+        assert_eq!(at.len(), 2);
+        let menu = at.into_iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        h.press(menu, PointerButton::Primary);
+        assert!(h.app.page == Page::Anvil && h.app.kit.anvil.parts.len() > parts);
+        // Things without a model have no such buttons.
+        h.app.go(Page::parse("quests").unwrap(), Some(1));
+        h.settle();
+        assert!(h.look("Add to scene", vec![]).0.is_empty());
+    }
+
+    /// Closing the window asks about a scene with changes, once, and view options are remembered.
+    #[test]
+    #[ignore = "needs a game cache: set RSCT_CACHE"]
+    fn leaving_a_scene() {
+        // Closes the window: is it kept open?
+        fn close(h: &mut Hand) -> bool {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Default::default(), vec2(1280.0, 800.0))), time: Some(h.begin.elapsed().as_secs_f64()), ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            let app = &mut h.app;
+            let mut out = h.ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            sent(&out, &egui::ViewportCommand::CancelClose)
+        }
+        fn sent(out: &egui::FullOutput, what: &egui::ViewportCommand) -> bool {
+            out.viewport_output.values().any(|v| v.commands.contains(what))
+        }
+        // Without a card the picture of a scene is never ready, so there is no waiting for it.
+        fn tap(h: &mut Hand, text: &str) {
+            let pos = h.the(text);
+            let e = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            [Event::PointerMoved(pos), e(true), e(false)].into_iter().for_each(|e| h.frame(vec![e]));
+        }
+        let ctx = egui::Context::default();
+        let mut s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, ..Default::default() };
+        s.scene.distance = 100;
+        let app = App::new(&ctx, s, false);
+        let mut h = Hand { ctx, app, begin: Instant::now() };
+        h.settle();
+        assert_eq!(h.app.kit.scene.look.distance, 100);
+        h.app.kit.scene.look.names = false;
+        h.frame(vec![]);
+        assert!(!h.app.settings.scene.names);
+        assert!(!close(&mut h), "nothing to lose");
+        h.app.kit.edit("add", |s| {
+            s.place = crate::kit::Place::Stage(Default::default());
+            s.actors.push(crate::kit::Actor { id: 1, source: crate::kit::Source::Item(4151), ..Default::default() });
+        });
+        h.app.go(Page::Home, None);
+        // It is asked on every page.
+        assert!(close(&mut h));
+        h.frame(vec![]);
+        // Not closing after all, and then without saving.
+        tap(&mut h, "Cancel");
+        assert!(h.look("Do not save", vec![]).0.is_empty() && close(&mut h));
+        h.frame(vec![]);
+        tap(&mut h, "Do not save");
+        assert!(!close(&mut h));
+        // Parts on the anvil are asked about as well.
+        h.app.kit.to_anvil(vec![Default::default()]);
+        assert!(close(&mut h));
+        h.frame(vec![]);
+        tap(&mut h, "Close anyway");
+        assert!(!close(&mut h));
+    }
+
     /// The history of the arrows at the top, and the window of the gear.
     #[test]
     #[ignore = "needs a game cache: set RSCT_CACHE"]

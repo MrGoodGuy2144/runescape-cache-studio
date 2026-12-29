@@ -568,4 +568,22 @@ mod tests {
         m.merge(part(vec![v(1.0, 0), v(2.0, 5), v(3.0, 6)]));
         assert_eq!(m.verts.iter().map(|v| v.bone).collect::<Vec<_>>(), [7, 0, 7, 5, 6]);
     }
+    #[test]
+    fn touching_parts_share_light() {
+        let v = |x: f32, normal| crate::model::Vertex { pos: [x, 0.0, 0.0], normal, ..Default::default() };
+        let part = |verts, index| Model { verts, parts: vec![crate::model::Part { material: -1, index }], ..Default::default() };
+        let (up, ahead) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        // Two triangles above and one below meet at 1; the edge at 2 is hard, 3 is touched by nothing.
+        let mut m = part(vec![v(1.0, up), v(2.0, up), v(2.0, ahead), v(3.0, up), v(5.0, up)], vec![0, 1, 3, 0, 2, 4]);
+        m.join(part(vec![v(1.0, ahead), v(2.0, ahead), v(4.0, ahead), v(5.0, [0.0, -1.0, 0.0])], vec![0, 1, 2, 3, 1, 2]));
+        let mixed = [0.0, 2.0 / 3.0, 1.0 / 3.0];
+        for i in [0, 5] {
+            assert!(m.verts[i].normal.iter().zip(mixed).all(|(a, b)| (a - b).abs() < 1e-5), "{:?}", m.verts[i]);
+        }
+        assert_eq!([1, 2, 3, 4, 6, 7, 8].map(|i| m.verts[i].normal), [up, ahead, up, up, ahead, ahead, [0.0, -1.0, 0.0]]);
+        // A plain merge leaves everything as it is.
+        let mut m = part(vec![v(1.0, up)], vec![0, 0, 0]);
+        m.merge(part(vec![v(1.0, ahead)], vec![0, 0, 0]));
+        assert_eq!([m.verts[0].normal, m.verts[1].normal], [up, ahead]);
+    }
 }

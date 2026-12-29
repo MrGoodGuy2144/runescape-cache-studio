@@ -10,6 +10,7 @@ pub mod gui;
 pub mod history;
 pub mod image2d;
 pub mod interface;
+pub mod kit;
 pub mod map;
 pub mod model;
 pub mod outfit;

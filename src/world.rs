@@ -67,8 +67,17 @@ impl Default for Air {
 /// The ground of a square.
 pub struct Ground {
     floors: [Option<Vec<Cell>>; 4],
-    flags: Vec<u8>,
+    pub(crate) flags: Vec<u8>,
     pub air: Air,
+}
+impl Ground {
+    /// Whether a tile of this square has ground, the kind on top of it, and whether it is under water.
+    pub(crate) fn tile(&self, level: usize, x: usize, y: usize) -> (bool, u16, bool) {
+        self.floors[level].as_ref().map_or((false, 0, false), |f| {
+            let c = &f[(x + 1) * WIDE + y + 1];
+            (c.under > 0 || c.over > 0, c.over, c.water.is_some())
+        })
+    }
 }
 fn cells(d: &[u8]) -> Result<[Option<Vec<Cell>>; 4]> {
     ensure!(d.starts_with(b"jagx\x01"), "unknown map format");
@@ -166,6 +175,9 @@ pub enum How {
     /// Drawn last, from far to near.
     Glass,
     Water,
+    /// The floor of the empty stage: without a texture exactly its colour. Alpha is how much of it is
+    /// there, the rest looks like the fog.
+    Floor,
 }
 #[derive(Clone, Debug)]
 pub struct Patch {
@@ -285,15 +297,19 @@ pub fn times(a: &Mat, b: &Mat) -> Mat {
 pub fn point(m: &Mat, p: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3])
 }
-fn shift(p: [f32; 3]) -> Mat {
+pub(crate) fn shift(p: [f32; 3]) -> Mat {
     [[1.0, 0.0, 0.0, p[0]], [0.0, 1.0, 0.0, p[1]], [0.0, 0.0, 1.0, p[2]]]
 }
-fn scaling(s: [f32; 3]) -> Mat {
+pub(crate) fn scaling(s: [f32; 3]) -> Mat {
     [[s[0], 0.0, 0.0, 0.0], [0.0, s[1], 0.0, 0.0], [0.0, 0.0, s[2], 0.0]]
 }
 /// Eighths of a full turn, from north to east.
 fn eighths(n: u8) -> Mat {
-    let (s, c) = (n as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+    turning(n as f32 * std::f32::consts::FRAC_PI_4)
+}
+/// Radians, from north to east.
+pub(crate) fn turning(a: f32) -> Mat {
+    let (s, c) = a.sin_cos();
     [[c, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0]]
 }
 fn turned([x, y, z, w]: [f32; 4]) -> Mat {
@@ -311,6 +327,84 @@ pub struct Form {
     pub centre: [f32; 3],
     pub radius: f32,
     pub moves: Option<Moving>,
+    /// Middle and size of what hangs on each bone, for a `Figure`.
+    pub reach: Vec<([f32; 3], f32)>,
+}
+impl Form {
+    /// Middle and size with these bones, in this place.
+    pub fn extent(&self, mat: &Mat, bones: Option<&[Mat]>) -> ([f32; 3], f32) {
+        let (mut centre, mut radius) = (self.centre, self.radius);
+        if let Some(b) = bones.filter(|_| !self.reach.is_empty()) {
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for ((c, r), m) in self.reach.iter().zip(b).filter(|x| x.0.1 >= 0.0) {
+                let (c, r) = (point(m, *c), r * widest(m));
+                for i in 0..3 {
+                    (lo[i], hi[i]) = (lo[i].min(c[i] - r), hi[i].max(c[i] + r));
+                }
+            }
+            if lo[0] <= hi[0] {
+                centre = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
+                radius = (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f32>().sqrt() / 2.0;
+            }
+        }
+        (point(mat, centre), radius * widest(mat))
+    }
+}
+/// The most it makes anything longer.
+fn widest(m: &Mat) -> f32 {
+    (0..3).map(|j| (0..3).map(|i| m[i][j] * m[i][j]).sum::<f32>()).fold(0.0, f32::max).sqrt()
+}
+/// A model that every animation made for its bones can move, also short ones and those that stand still.
+pub struct Figure {
+    rest: Rest,
+    /// With the bone groups of classic animations, and with the bones of skeletal ones. The same
+    /// one twice when the model has no bones.
+    forms: [Arc<Form>; 2],
+}
+impl Figure {
+    pub fn still(&self) -> &Arc<Form> {
+        &self.forms[0]
+    }
+    pub fn rest(&self) -> &Rest {
+        &self.rest
+    }
+    /// What to draw for a time in seconds, and with which bones: one for each the skin uses, and
+    /// one last that does not move.
+    pub fn pose(&self, a: &Animation, seconds: f32) -> (&Arc<Form>, Option<Vec<Mat>>) {
+        let form = &self.forms[a.is_skeletal() as usize];
+        if form.mesh.skin.is_empty() {
+            return (form, None);
+        }
+        let mut all = a.bones(&self.rest, seconds);
+        all.truncate(form.reach.len() - 1);
+        all.resize(form.reach.len(), scaling([1.0; 3]));
+        (form, Some(all))
+    }
+}
+/// The skin for all animations of one kind, and what `Form::reach` needs.
+fn skin_of(m: &Model, skeletal: bool) -> (Vec<Skin>, Vec<([f32; 3], f32)>) {
+    let none = if skeletal { m.verts.iter().flat_map(|v| v.skin).filter(|s| s.1 > 0).map(|s| s.0.wrapping_add(1)).max().unwrap_or(0) } else { m.verts.iter().map(|v| v.bone + 1).max().unwrap_or(0) };
+    let skin: Vec<Skin> = m.verts.iter().map(|v| {
+        let (mut bones, mut share) = ([none; 4], [255, 0, 0, 0]);
+        if skeletal && v.skin[0].1 > 0 {
+            (bones, share) = (v.skin.map(|s| s.0.min(none)), v.skin.map(|s| s.1));
+        } else if !skeletal && v.bone > 0 {
+            bones[0] = v.bone;
+        }
+        Skin { pos: v.pos, normal: byte(v.normal), bones, share }
+    }).collect();
+    let mut boxes = vec![([f32::MAX; 3], [f32::MIN; 3]); none as usize + 1];
+    for s in m.parts.iter().flat_map(|p| &p.index).map(|i| &skin[*i as usize]) {
+        for (b, _) in s.bones.iter().zip(s.share).filter(|b| b.1 > 0) {
+            let (lo, hi) = &mut boxes[*b as usize];
+            for i in 0..3 {
+                (lo[i], hi[i]) = (lo[i].min(s.pos[i]), hi[i].max(s.pos[i]));
+            }
+        }
+    }
+    // Less than nothing: nobody hangs there.
+    let reach = boxes.into_iter().map(|(lo, hi)| if lo[0] > hi[0] { ([0.0; 3], -1.0) } else { (std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0), (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f32>().sqrt() / 2.0) }).collect();
+    (skin, reach)
 }
 /// One of these places.
 pub struct Spot {
@@ -323,6 +417,23 @@ pub struct Spot {
     pub id: u32,
     /// Only there during a quest, an event or the like.
     pub quest: bool,
+}
+/// Colour of a sky where it meets the ground, for the fog of a stage that has one.
+pub fn horizon(s: &Sky) -> [f32; 3] {
+    match s {
+        Sky::Plain(c) => c.map(|c| c as f32 / 255.0),
+        Sky::Cube(f) => {
+            let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+            // The middle of the four sides.
+            for i in [&f[0], &f[1], &f[4], &f[5]] {
+                for p in i.px[i.h * 7 / 16 * i.w * 4..i.h / 2 * i.w * 4].as_chunks::<4>().0 {
+                    (0..3).for_each(|k| sum[k] += p[k] as f32 / 255.0);
+                    n += 1.0;
+                }
+            }
+            sum.map(|v| v / n.max(1.0))
+        }
+    }
 }
 /// What is wanted besides the world as it always is.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -412,10 +523,12 @@ pub struct World {
     things: Mutex<HashMap<u32, Option<Arc<Thing>>>>,
     forms: Mutex<HashMap<(u32, u8), Option<Arc<Form>>>>,
     surfaces: Mutex<HashMap<i32, Option<Arc<Surface>>>>,
+    /// Of particles.
+    dust: Mutex<HashMap<i32, Option<Arc<Surface>>>>,
     bodies: Mutex<HashMap<u32, Option<Arc<Form>>>>,
     /// Who is where, for each square.
     folk: HashMap<(u8, u8), Vec<(u32, Place)>>,
-    stages: Stages,
+    pub(crate) stages: Stages,
     /// Longest side of a texture.
     fine: usize,
 }
@@ -491,7 +604,7 @@ impl World {
         let stages = Stages::new(&c)?;
         let list = |archive: u32, over: bool| -> Result<HashMap<u32, Look>> { Ok(c.entries(idx::CONFIG, archive)?.iter().filter_map(|(id, d)| Some((*id, look(d, over).ok()?))).collect()) };
         let (under, over) = (list(1, false)?, list(4, true)?);
-        Ok(Self { c, under, over, grounds: Default::default(), things: Default::default(), forms: Default::default(), surfaces: Default::default(), bodies: Default::default(), folk, stages, fine })
+        Ok(Self { c, under, over, grounds: Default::default(), things: Default::default(), forms: Default::default(), surfaces: Default::default(), dust: Default::default(), bodies: Default::default(), folk, stages, fine })
     }
 
     pub fn ground(&self, at: (u8, u8)) -> Option<Arc<Ground>> {
@@ -557,10 +670,25 @@ impl World {
             return s.clone();
         }
         let s = self.c.material(id as u32).ok().map(|material| {
-            let texture = material.texture.and_then(|t| self.c.texture(t, self.fine).ok()).map(|i| MipMap::new(if material.alpha == 0 { i.opaque() } else { i }));
-            Arc::new(Surface { material, texture })
+            let texture = material.texture.and_then(|t| self.c.texture(t, self.fine).ok()).map(|i| if material.alpha == 0 { i.opaque() } else { i });
+            let material = texture.as_ref().map_or(material, |i| material.with(i));
+            Arc::new(Surface { material, texture: texture.map(MipMap::new) })
         });
         lock(&self.surfaces).entry(id).or_insert(s).clone()
+    }
+    /// The same for particles, which need the shape of the texture in any case.
+    pub fn dust(&self, id: i32) -> Option<Arc<Surface>> {
+        if id < 0 {
+            return None;
+        }
+        if let Some(s) = lock(&self.dust).get(&id) {
+            return s.clone();
+        }
+        let s = self.c.material(id as u32).ok().map(|material| {
+            let texture = material.texture.and_then(|t| self.c.texture(t, self.fine.max(512)).ok()).map(MipMap::new);
+            Arc::new(Surface { material, texture })
+        });
+        lock(&self.dust).entry(id).or_insert(s).clone()
     }
     /// The sky with this number.
     pub fn sky(&self, id: u32, size: usize) -> Option<Arc<Sky>> {
@@ -664,7 +792,7 @@ impl World {
                     continue;
                 }
                 // Light that is black adds nothing: the middle of wisps, which one sees through.
-                if p.material >= 0 && t.iter().all(|i| m.verts[*i as usize].hsl & 127 == 0) && self.surface(p.material).is_some_and(|s| s.material.glow && s.material.tint >= 1.0 && s.material.alpha == 0) {
+                if p.material >= 0 && t.iter().all(|i| m.verts[*i as usize].hsl & 127 == 0) && self.surface(p.material).is_some_and(|s| s.material.glow && s.material.alpha == 0) {
                     continue;
                 }
                 // Not seen at all: only there for sources of particles and the like.
@@ -679,7 +807,104 @@ impl World {
         let (lo, hi) = m.bounds();
         let centre = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
         let radius = (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f32>().sqrt() / 2.0;
-        Some(Form { mesh: heap.done(), centre, radius, moves: None })
+        Some(Form { mesh: heap.done(), centre, radius, moves: None, reach: vec![] })
+    }
+
+    /// For things with a pose of their own. Nothing when the model is only a source of particles.
+    pub fn figure(&self, m: &Model, ambient: i8) -> Option<Figure> {
+        let mut form = self.mesh(m)?;
+        form.mesh.alive = !m.scenery;
+        // As in `shape`.
+        form.mesh.corners.iter_mut().for_each(|c| c.normal[3] = -ambient);
+        let rest = Rest::new(m);
+        let (groups, bones) = (m.verts.iter().any(|v| v.bone > 0), m.verts.iter().any(|v| v.skin[0].1 > 0));
+        let with = |skeletal: bool| {
+            let (skin, reach) = skin_of(m, skeletal);
+            let mesh = Mesh { corners: form.mesh.corners.clone(), index: form.mesh.index.clone(), patches: form.mesh.patches.clone(), skin, alive: form.mesh.alive, low: form.mesh.low, high: form.mesh.high, ..Default::default() };
+            Arc::new(Form { mesh, centre: form.centre, radius: form.radius, moves: None, reach })
+        };
+        let forms = match (groups, bones) {
+            (true, true) => [with(false), with(true)],
+            (true, false) => [with(false), Arc::new(form)],
+            (false, true) => {
+                let f = with(true);
+                [f.clone(), f]
+            }
+            (false, false) => {
+                let f = Arc::new(form);
+                [f.clone(), f]
+            }
+        };
+        Some(Figure { rest, forms })
+    }
+    /// Which one it really is: things that change have models at some steps only.
+    pub fn real(&self, kind: Kind, id: u32) -> u32 {
+        let mut id = id;
+        for _ in 0..4 {
+            let Ok(m) = self.c.config(kind, id) else { break };
+            if m.contains_key("models") {
+                break;
+            }
+            let next = self.stages.look(kind, id, &m).map(|l| l.0).filter(|n| *n != id).or_else(|| crate::stages::forms(kind, &m).into_iter().find(|n| *n != id));
+            let Some(n) = next else { break };
+            id = n;
+        }
+        id
+    }
+    /// An object by itself: its model, how that is turned over, scaled and moved, how much brighter
+    /// it is in the shade, and its animation.
+    pub fn object(&self, id: u32) -> Result<(Model, Mat, i8, Option<u32>)> {
+        let t = self.thing(self.real(Kind::Object, id)).context("this one has no model")?;
+        let group = t.groups.iter().find(|g| g.0 == 10).or(t.groups.first()).context("this one has no model")?;
+        let mut whole = Model::default();
+        for m in &group.1 {
+            whole.merge(self.c.model(*m)?);
+        }
+        whole.recolour(&t.recolour, &t.retexture);
+        whole.scenery = true;
+        let mirror = scaling([1.0, 1.0, if t.mirrored { -1.0 } else { 1.0 }]);
+        Ok((whole, times(&shift(t.by), &times(&scaling(t.scale), &mirror)), t.ambient, t.animation))
+    }
+    /// The empty stage of a scene as the square 0, 0: a flat floor of 64 x 64 tiles at height 0. Its air
+    /// is that of the stage as well. Only reads the ground, but do not wait for it in the window.
+    pub fn stage(&self, s: &crate::kit::Stage) -> Block {
+        let colour = s.colour.map(|c| c as f32 / 255.0);
+        // From high on the left, behind the usual place of the camera in the south.
+        let air = Air { sun: [1.0; 3], around: [0.16, 0.17, 0.2], way: [0.42, -0.78, 0.46], fog: colour, thick: 0.0, sky: None };
+        let mut b = Block { at: (0, 0), meshes: vec![], spots: vec![], named: vec![], people: vec![], air };
+        if s.bare {
+            return b;
+        }
+        // The ground as the map uses it most.
+        let ground = s.ground.map(|g| g as i32).filter(|g| self.surface(*g).is_some_and(|s| s.texture.is_some()));
+        let mut uses: BTreeMap<([u8; 3], u32), usize> = BTreeMap::new();
+        for l in self.under.values().chain(self.over.values()).filter(|l| Some(l.material) == ground) {
+            *uses.entry((l.colour.filter(|c| *c != HOLE).unwrap_or([1.0; 3]).map(|v| (v * 255.0) as u8), l.size as u32)).or_default() += 1;
+        }
+        let (col, size) = match ground {
+            Some(_) => uses.into_iter().max_by_key(|(k, n)| (*n, *k)).map_or(([255; 3], TILE as u32), |u| u.0),
+            None => (s.colour, TILE as u32),
+        };
+        let mut heap = Heap::default();
+        for x in 0..=SIDE {
+            for z in 0..=SIDE {
+                // Its edge fades away.
+                let edge = x.min(z).min(SIDE - x).min(SIDE - z).min(5) as f32 / 5.0;
+                let much = edge * edge * (3.0 - 2.0 * edge);
+                let p = [x as f32 * TILE, 0.0, z as f32 * TILE];
+                heap.corners.push(Corner { pos: p, normal: [0, 127, 0, 127], uv: [p[0] / size as f32, p[2] / size as f32], colour: [col[0], col[1], col[2], (much * 255.0) as u8] });
+            }
+        }
+        let list = heap.by.entry((How::Floor, ground.unwrap_or(-1))).or_default();
+        for x in 0..SIDE as u32 {
+            for z in 0..SIDE as u32 {
+                let i = x * (SIDE as u32 + 1) + z;
+                let n = i + SIDE as u32 + 1;
+                list.extend([i, n, i + 1, n, n + 1, i + 1]);
+            }
+        }
+        b.meshes.push(heap.done());
+        b
     }
 
     /// Everything of a square. Takes a moment, longer the first time.
@@ -827,6 +1052,7 @@ impl World {
         lock(&self.forms).retain(|_, f| kept(f));
         lock(&self.bodies).retain(|_, f| kept(f));
         lock(&self.surfaces).retain(|_, s| s.as_ref().is_none_or(|s| Arc::strong_count(s) > 1));
+        lock(&self.dust).retain(|_, s| s.as_ref().is_none_or(|s| Arc::strong_count(s) > 1));
     }
     /// How far things on the wall of a tile stand out: as thick as that wall is.
     fn wall(&self, _: (u8, u8), l: &Loc) -> f32 {
@@ -984,7 +1210,11 @@ impl World {
         (all > 0.01).then(|| sum.map(|v| (v / all * 255.0) as u8))
     }
     fn is_grass(&self, material: i32) -> bool {
-        material >= 0 && self.surface(material).is_some_and(|s| s.material.tint < 0.5 && s.material.alpha == 1) && self.c.internal("material", material as u32).is_some_and(|n| n.to_uppercase().contains("GRASS"))
+        material >= 0 && self.surface(material).is_some_and(|s| !s.material.old && s.material.tint < 0.5 && s.material.alpha == 1) && self.c.internal("material", material as u32).is_some_and(|n| n.to_uppercase().contains("GRASS"))
+    }
+    /// Whether a kind of ground, as tiles name it, is water.
+    pub(crate) fn wet(&self, over: u16) -> bool {
+        over > 0 && self.over.get(&(over as u32 - 1)).is_some_and(|o| self.is_water(o.material))
     }
     fn is_water(&self, material: i32) -> bool {
         material >= 0 && self.c.internal("material", material as u32).is_some_and(|n| n.to_uppercase().contains("WATER"))
@@ -1059,7 +1289,7 @@ pub fn hit<'a>(blocks: impl Iterator<Item = &'a Arc<Block>>, eye: [f32; 3], way:
     }
     best
 }
-fn undo(m: &Mat) -> Option<Mat> {
+pub(crate) fn undo(m: &Mat) -> Option<Mat> {
     let c = |a: usize, b: usize, i: usize, j: usize| m[a][i] * m[b][j] - m[a][j] * m[b][i];
     let det = m[0][0] * c(1, 2, 1, 2) - m[0][1] * c(1, 2, 0, 2) + m[0][2] * c(1, 2, 0, 1);
     if det.abs() < 1e-9 {
@@ -1178,7 +1408,7 @@ mod tests {
         let corner = |x: f32, z: f32| Corner { pos: [x, 0.0, z], normal: [0, 127, 0, 0], ..Default::default() };
         let mut heap = Heap { corners: vec![corner(-10.0, -10.0), corner(10.0, -10.0), corner(0.0, 10.0)], ..Default::default() };
         heap.by.insert((How::Solid, -1), vec![0, 1, 2]);
-        let form = Arc::new(Form { mesh: heap.done(), centre: [0.0; 3], radius: 15.0, moves: None });
+        let form = Arc::new(Form { mesh: heap.done(), centre: [0.0; 3], radius: 15.0, moves: None, reach: vec![] });
         let mat = times(&shift([100.0, 50.0, 0.0]), &times(&eighths(2), &scaling([2.0, 1.0, 2.0])));
         let spot = Spot { form, mat, centre: [100.0, 50.0, 0.0], radius: 30.0, id: 7, quest: false };
         let show = Show { people: true, quest: false };

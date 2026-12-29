@@ -752,7 +752,7 @@ fn floor_colour(c: &Cache, d: &[u8], over: bool) -> Result<Option<[f32; 3]>> {
     if let Some(m) = map.filter(|m| *m != NONE) {
         return Ok(Some(m));
     }
-    if let Some((m, t)) = material.and_then(|m| c.material(m).ok()).and_then(|m| Some((m.tint >= 0.5, m.texture?))) {
+    if let Some((m, t)) = material.and_then(|m| c.material(m).ok()).and_then(|m| Some((m.old || m.tint >= 0.5, m.texture?))) {
         if let Ok(i) = c.texture(t, 64) {
             let a = average(&i);
             return Ok(Some(match own.filter(|o| m && *o != NONE) {

@@ -33,7 +33,7 @@ jobs:
       - shell: bash
         run: |
           mkdir -p out/assets
-          cp README.md LICENSE out/
+          cp README.md LICENSE THIRD-PARTY.md out/
           if [ "$RUNNER_OS" = Linux ]; then cp install-linux.sh out/ && cp assets/icon.png assets/*.desktop out/assets/; else rmdir out/assets; fi
           cp target/release/runescape-cache-studio* out/ 2>/dev/null || true
           rm -f out/*.d out/*.pdb

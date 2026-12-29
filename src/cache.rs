@@ -821,7 +821,9 @@ impl Cache {
     // --------------------------------------------------------------- models
 
     pub fn model(&self, id: u32) -> Result<Model> {
-        Model::parse(&self.file(idx::MODELS, id)?).with_context(|| format!("model {id}"))
+        let mut m = Model::parse(&self.file(idx::MODELS, id)?).with_context(|| format!("model {id}"))?;
+        m.hide();
+        Ok(m)
     }
     /// Adds materials and textures to a model.
     pub fn scene(&self, model: Model, max_texture: usize) -> Scene {
@@ -833,12 +835,14 @@ impl Cache {
             .into_par_iter()
             .filter_map(|m| {
                 let mut material = self.material(m as u32).ok()?;
-                if model.scenery {
-                    material.tint = material.still;
-                }
                 // Particles need the shape of the texture in any case.
                 let solid = material.alpha == 0 && !of_sparks.contains(&m);
-                let texture = material.texture.and_then(|t| self.texture(t, max_texture).ok()).map(|i| MipMap::new(if solid { i.opaque() } else { i }));
+                let texture = material.texture.and_then(|t| self.texture(t, max_texture).ok()).map(|i| if solid { i.opaque() } else { i });
+                if let Some(i) = &texture {
+                    material = material.with(i);
+                    material.tint = material.seen(model.scenery);
+                }
+                let texture = texture.map(MipMap::new);
                 Some((m, Arc::new(Surface { material, texture })))
             })
             .collect();
@@ -881,7 +885,8 @@ impl Cache {
         }
         let mut whole = Model::default();
         for i in ids {
-            whole.merge(self.model(i)?);
+            let m = self.model(i)?;
+            if kind == Kind::Object { whole.merge(m) } else { whole.join(m) }
         }
         whole.recolour(&pairs(&m, "recolour"), &pairs(&m, "retexture"));
         whole.scenery = kind == Kind::Object;
@@ -1089,7 +1094,8 @@ impl Cache {
         let m = self.config(kind, id)?;
         let mut whole = Model::default();
         for i in models {
-            whole.merge(self.model(*i)?);
+            let m = self.model(*i)?;
+            if kind == Kind::Object { whole.merge(m) } else { whole.join(m) }
         }
         if kind == Kind::Item {
             whole.join_loose();

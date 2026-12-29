@@ -494,10 +494,10 @@ pub fn model(c: &Cache, w: &Wardrobe, l: &Look) -> Result<(Model, Vec<String>)> 
         let k = Kit::parse(d)?;
         let mut part = Model::default();
         for m in k.models {
-            part.merge(c.model(m)?);
+            part.join(c.model(m)?);
         }
         part.recolour(&k.recolour, &k.retexture);
-        whole.merge(part);
+        whole.join(part);
     }
     // The whole body, also what is covered.
     let mut body: Option<Model> = None;
@@ -522,7 +522,7 @@ pub fn model(c: &Cache, w: &Wardrobe, l: &Look) -> Result<(Model, Vec<String>)> 
                         m.join_body(b);
                     }
                 }
-                whole.merge(m);
+                whole.join(m);
             }
             Err(_) => missing.push(p.title().to_string()),
         }

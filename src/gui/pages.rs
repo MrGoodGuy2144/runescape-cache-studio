@@ -134,6 +134,8 @@ impl App {
             Page::Dress => self.dress_page(ui, cache),
             Page::Pair => self.pair_page(ui, &cache),
             Page::Map => self.map_page(ui, &cache),
+            Page::Scenes => self.scene_page(ui, &cache),
+            Page::Anvil => self.anvil_page(ui, &cache),
             _ => self.browse(ui, cache),
         }
     }
@@ -681,6 +683,9 @@ impl App {
                     self.compare_with(page, id);
                 }
             }
+            if let Some(s) = super::kit::source_of(page, id).filter(|_| matches!(data.scene, Some(Ok(_)))) {
+                self.kit_buttons(ui, &s, &data.title);
+            }
             if !data.json.is_empty() && ui.button("Copy JSON").clicked() {
                 ui.ctx().copy_text(data.json.clone());
                 self.say("Copied", false);
@@ -1080,13 +1085,20 @@ impl App {
         out
     }
 
-    /// A thing on a page that mixes kinds, with its star. True when it was clicked.
-    /// Right-click menu of anything the RuneScape Wiki may have a page about.
+    /// Right-click menu of anything for a scene or that the RuneScape Wiki may have a page about.
     pub(super) fn wiki_menu(&mut self, r: &egui::Response, page: Page, id: u32, name: &str) {
-        if !crate::wiki::has(page) {
+        let source = super::kit::source_of(page, id);
+        if !crate::wiki::has(page) && source.is_none() {
             return;
         }
         r.context_menu(|ui| {
+            if let Some(s) = &source {
+                self.kit_buttons(ui, s, name);
+                if !crate::wiki::has(page) {
+                    return;
+                }
+                ui.separator();
+            }
             if page == Page::Music {
                 self.playlist_menu(ui, id);
                 ui.separator();
@@ -1105,6 +1117,7 @@ impl App {
         });
     }
 
+    /// A thing on a page that mixes kinds, with its star. True when it was clicked.
     pub(super) fn tile(&mut self, ui: &mut egui::Ui, page: Option<Page>, kind: &str, id: u32, name: &str, below: &str) -> bool {
         let (r, resp) = ui.allocate_exact_size(vec2(260.0, 48.0), Sense::click());
         if !ui.is_rect_visible(r) {

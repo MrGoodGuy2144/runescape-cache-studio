@@ -269,6 +269,43 @@ impl Model {
         Ok(())
     }
 
+    /// Puts a part of the same body on. Every part comes with the light it would have alone, which
+    /// draws a line where two of them touch, such as between a face and its jaw.
+    pub fn join(&mut self, mut o: Model) {
+        let (mine, other) = (self.light(), o.light());
+        let mut both = std::collections::HashMap::new();
+        for (at, a) in &mine {
+            // Hard edges are there on purpose, and two sides of a thin sheet have nothing in common.
+            let Some((a, b)) = a.as_ref().zip(other.get(at).and_then(Option::as_ref)) else { continue };
+            let n: [f32; 3] = std::array::from_fn(|i| (a.0[i] + b.0[i]) / (a.1 + b.1));
+            if n.iter().map(|x| x * x).sum::<f32>() > 0.01 {
+                both.insert(*at, n);
+            }
+        }
+        for v in self.verts.iter_mut().chain(&mut o.verts) {
+            if let Some(n) = both.get(&v.pos.map(f32::to_bits)) {
+                v.normal = *n;
+            }
+        }
+        self.merge(o);
+    }
+    /// The directions of all corners of triangles at each place, added up, and how many there are.
+    /// None where they differ.
+    fn light(&self) -> std::collections::HashMap<[u32; 3], Option<([f32; 3], f32)>> {
+        let mut all = std::collections::HashMap::new();
+        for v in self.parts.iter().flat_map(|p| &p.index).map(|i| &self.verts[*i as usize]) {
+            let e = all.entry(v.pos.map(f32::to_bits)).or_insert(Some(([0.0; 3], 0.0)));
+            if let Some((sum, n)) = e {
+                if *n > 0.0 && apart(sum.map(|x| x / *n), v.normal) > 0.001 {
+                    *e = None;
+                } else {
+                    (0..3).for_each(|i| sum[i] += v.normal[i]);
+                    *n += 1.0;
+                }
+            }
+        }
+        all
+    }
     pub fn merge(&mut self, mut o: Model) {
         // Where two parts touch they must move together, or a gap opens: the first one decides.
         let key = |v: &Vertex| v.pos.map(f32::to_bits);
@@ -350,6 +387,11 @@ impl Model {
                 p.material = m.1 as i32;
             }
         }
+        self.hide();
+    }
+    /// Leaves out what the game does not show.
+    pub fn hide(&mut self) {
+        self.parts.retain(|p| !HIDDEN.contains(&p.material));
     }
     pub fn triangles(&self) -> usize {
         self.parts.iter().map(|p| p.index.len() / 3).sum()
@@ -394,8 +436,10 @@ pub struct Material {
     pub texture: Option<u32>,
     /// How much the colours of the model count, 0 to 1. With 0 the texture has its own.
     pub tint: f32,
-    /// The same on scenery and skies, where the game whitens the colours of some.
-    pub still: f32,
+    /// Described in the way of older things.
+    pub old: bool,
+    /// The texture is nothing but white, see [`Self::seen`].
+    pub plain: bool,
     /// It shines by itself, whatever falls on it.
     pub glow: bool,
     /// And its light comes on top of what is behind it.
@@ -409,14 +453,27 @@ fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
 }
 
+/// Drawn only without a graphics card, HTML5_ and RUNETEK_HIDE_IN_HARDWARE, or never, INVISIBLE.
+const HIDDEN: [i32; 3] = [3709, 4310, 11042];
+
 impl Material {
+    /// With what its texture shows.
+    pub fn with(mut self, i: &crate::image2d::Img) -> Self {
+        self.plain = !i.px.is_empty() && i.px.iter().all(|v| *v > 250);
+        self
+    }
+    /// How much the colours of a model count: water and light of creatures and items are white
+    /// all over, and would be nothing without them.
+    pub fn seen(&self, scenery: bool) -> f32 {
+        if self.old && self.plain && !scenery { 1.0 } else { self.tint }
+    }
     pub fn parse(d: &[u8], id: u32) -> Result<Self> {
         let mut r = Reader::new(d);
         if r.u8()? == 0 {
             let mut m = Self::parse_old(&mut r, id)?;
             // Before the mean colour at the end: how much the colours are whitened.
             if let [.., white, _, _] = d {
-                m.still = 1.0 - *white as f32 / 255.0;
+                m.tint = 1.0 - *white as f32 / 255.0;
             }
             if let [.., effect, _, _, _, _, _, _, _, _, _, _, glow, _, _, _] = d {
                 // Lava, fire, magic and skies have the sixth effect.
@@ -452,7 +509,7 @@ impl Material {
         let alpha = r.u8()?;
         let cutoff = if alpha == 1 { r.u8()? } else { 128 };
         let tint = tint.clamp(0.0, 1.0);
-        Ok(Self { texture, tint, still: tint, glow: false, adds: false, alpha, cutoff })
+        Ok(Self { texture, tint, old: false, plain: false, glow: false, adds: false, alpha, cutoff })
     }
     fn parse_old(r: &mut Reader, id: u32) -> Result<Self> {
         r.take(3)?;
@@ -497,7 +554,7 @@ impl Material {
         }
         let alpha = r.u8()?;
         let cutoff = if alpha == 1 { r.u8()? } else { 128 };
-        Ok(Self { texture, tint: 1.0, still: 1.0, glow: false, adds: false, alpha, cutoff })
+        Ok(Self { texture, tint: 1.0, old: true, plain: false, glow: false, adds: false, alpha, cutoff })
     }
 }
 
@@ -516,15 +573,27 @@ mod tests {
         assert_eq!(of(1 << 5 | 1 << 14, &1f32.to_be_bytes()), (Some(7), true));
         // A wooden fence, dark wood, and plain wood of the older kind.
         let old = |s: &str| Material::parse(&(0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<_>>(), 5).unwrap();
-        assert_eq!(old("000202000000030000449300004494090020000c3f4000000001000001000000000000000000000100ff0000").still, 0.0);
+        assert_eq!(old("000202000000030000449300004494090020000c3f4000000001000001000000000000000000000100ff0000").tint, 0.0);
         let dark = old("00010100000001000031b0090020000c0001000001000000000000000002000100640c32");
-        assert!((dark.still - 0.608).abs() < 0.001 && dark.tint == 1.0 && dark.texture == Some(0x31b0));
+        assert!((dark.tint - 0.608).abs() < 0.001 && dark.old && dark.texture == Some(0x31b0));
         // Green light in a rift, water of magic, and stone.
         let glow = |d: &[u8]| Material::parse(d, 5).map(|m| (m.glow, m.adds)).unwrap();
         assert_eq!(glow(&[0, 0, 0, 0, 0, 0, 9, 0, 0, 63, 151, 0, 0, 63, 152, 9, 0, 32, 0, 13, 1, 1, 0, 0, 1, 6, 1, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 123]), (true, false));
         assert_eq!(glow(&[0, 1, 1, 0, 0, 0, 9, 0, 0, 23, 57, 0, 0, 23, 58, 9, 0, 32, 0, 13, 1, 1, 2, 1, 64, 128, 1, 6, 1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 255, 0, 116, 118]), (true, true));
         assert_eq!(glow(&[0, 1, 1, 0, 0, 0, 1, 0, 0, 61, 106, 9, 0, 32, 0, 12, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 74]), (false, false));
-        assert_eq!(old("0001010000000100003eba090020000c0001000001000000000000000002000100000069").still, 1.0);
+        assert_eq!(old("0001010000000100003eba090020000c0001000001000000000000000002000100000069").tint, 1.0);
+    }
+    #[test]
+    fn colours_of_the_model_count_where_the_texture_has_none() {
+        let img = |v: u8| crate::image2d::Img { w: 2, h: 1, px: vec![v; 8] };
+        let old = Material { old: true, tint: 0.0, ..Default::default() };
+        assert_eq!((old.with(&img(90)).seen(false), old.with(&img(90)).seen(true)), (0.0, 0.0));
+        assert_eq!((old.with(&img(255)).seen(false), old.with(&img(255)).seen(true)), (1.0, 0.0));
+        assert_eq!(Material { old: false, ..old }.with(&img(255)).seen(false), 0.0);
+        let part = |material| Part { material, index: vec![0, 0, 0] };
+        let mut m = Model { parts: vec![part(-1), part(3709), part(7)], ..Default::default() };
+        m.recolour(&[], &[(7, 4310)]);
+        assert_eq!(m.parts.iter().map(|p| p.material).collect::<Vec<_>>(), [-1]);
     }
     #[test]
     fn numbers() {

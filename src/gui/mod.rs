@@ -2,6 +2,7 @@
 mod detail;
 mod dress;
 mod find;
+mod kit;
 mod map;
 mod pad;
 mod pair;
@@ -47,6 +48,9 @@ pub enum Page {
     Dress,
     Pair,
     Map,
+    /// The Creator's Kit.
+    Scenes,
+    Anvil,
     Data(Kind),
     Transmogs,
     Models,
@@ -69,6 +73,8 @@ impl Page {
             Page::Dress => "Model viewer",
             Page::Pair => "Side by side",
             Page::Map => "World map",
+            Page::Scenes => "Scene maker",
+            Page::Anvil => "Model anvil",
             Page::Data(k) => k.plural(),
             Page::Transmogs => "Transmogrifications",
             Page::Models => "3D models",
@@ -113,7 +119,7 @@ impl Page {
         format!("{} {id}", self.single())
     }
     fn is_list(self) -> bool {
-        !matches!(self, Page::Home | Page::Search | Page::Favorites | Page::Dress | Page::Pair | Page::Map | Page::Compare | Page::Export | Page::Settings)
+        !matches!(self, Page::Home | Page::Search | Page::Favorites | Page::Dress | Page::Pair | Page::Map | Page::Scenes | Page::Anvil | Page::Compare | Page::Export | Page::Settings)
     }
     /// Every list the search looks through. Raw files have no names.
     pub(crate) fn lists() -> Vec<Page> {
@@ -161,7 +167,7 @@ impl Page {
     }
     /// Page by the name used on the command line.
     pub fn parse(s: &str) -> Option<Page> {
-        let all = [Page::Home, Page::Search, Page::Favorites, Page::Dress, Page::Transmogs, Page::Models, Page::Sprites, Page::Textures, Page::Interfaces, Page::Music, Page::Sounds, Page::Pair, Page::Map, Page::Compare, Page::Export, Page::Settings];
+        let all = [Page::Home, Page::Search, Page::Favorites, Page::Dress, Page::Transmogs, Page::Models, Page::Sprites, Page::Textures, Page::Interfaces, Page::Music, Page::Sounds, Page::Pair, Page::Map, Page::Scenes, Page::Anvil, Page::Compare, Page::Export, Page::Settings];
         let short = |p: &Page| format!("{p:?}").to_lowercase();
         if let Some(i) = s.strip_prefix("files:") {
             return Some(Page::Files(i.parse().ok()?));
@@ -209,6 +215,8 @@ pub struct Settings {
     /// Show the map of the RuneScape Wiki instead of our own.
     pub wiki_map: bool,
     pub street: street::StreetLook,
+    /// The scene maker of the Creator's Kit.
+    pub scene: kit::SceneLook,
     /// Running on the spot or over the ground.
     pub travel: crate::travel::Travel,
     pub pace: crate::travel::Pace,
@@ -240,7 +248,7 @@ impl Favorites {
 impl Default for Settings {
     fn default() -> Self {
         let out = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default().join("RuneScape Export");
-        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), playlists: vec![], look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, picture: Default::default(), gif: Default::default(), remember: true, look_for_new: true, wiki_map: false, street: Default::default(), travel: Default::default(), pace: Default::default() }
+        Self { cache: None, live: false, download: true, light: false, zoom: 1.0, volume: 0.6, shuffle: false, repeat: false, out, sound: "ogg".into(), play: true, around: Default::default(), favorites: Default::default(), playlists: vec![], look: Default::default(), outfits: vec![], particles: true, quality: Default::default(), card: true, picture: Default::default(), gif: Default::default(), remember: true, look_for_new: true, wiki_map: false, street: Default::default(), scene: Default::default(), travel: Default::default(), pace: Default::default() }
     }
 }
 impl Settings {
@@ -384,6 +392,7 @@ pub struct App {
     spots: spots::Spots,
     pair: pair::Pair,
     map: map::MapView,
+    kit: kit::Kit,
     pad: pad::Pad,
     /// The chosen list of music, and the one that is playing.
     playlist: Option<usize>,
@@ -492,6 +501,7 @@ impl App {
             spots: Default::default(),
             pair: Default::default(),
             map: Default::default(),
+            kit: Default::default(),
             playlist: None,
             now_playlist: None,
             newer: None,
@@ -504,6 +514,7 @@ impl App {
             settings,
         };
         a.player.set_volume(a.settings.volume);
+        a.kit.scene.look = a.settings.scene.clone();
         a.open_cache();
         if a.persist && a.settings.look_for_new {
             a.newer_task = Some(Task::new(&a.ctx, crate::update::newer));
@@ -525,6 +536,7 @@ impl App {
         self.pair = Default::default();
         self.map = Default::default();
         self.dress = Default::default();
+        self.kit.other_cache();
         self.detail = None;
         self.thumbs = None;
         self.report = None;
@@ -679,6 +691,7 @@ impl App {
             || self.spots.busy()
             || self.pair.busy()
             || self.map.busy()
+            || self.kit.busy()
             || self.dress.busy()
             || self.detail.as_ref().is_some_and(|d| d.busy())
             || self.thumbs.as_ref().is_some_and(|t| t.busy())
@@ -727,6 +740,8 @@ impl App {
             }
             self.info = Some(r);
         }
+        self.kit_arrivals();
+        self.scene_files(&ctx);
         if let Some(Ok(r)) = take(&mut self.count_task) {
             self.info = Some(Ok(r));
         }
@@ -828,6 +843,9 @@ impl App {
         if let Some(Ok(v)) = take(&mut self.newer_task) {
             self.newer = v;
         }
+        if self.settings.scene != self.kit.scene.look {
+            self.settings.scene = self.kit.scene.look.clone();
+        }
         if self.persist && self.settings != self.saved && !ctx.input(|i| i.pointer.any_down()) {
             self.saved = self.settings.clone();
             if let Err(e) = serde_json::to_vec_pretty(&self.settings).map_err(anyhow::Error::from).and_then(|d| write_file(&Settings::path(), &d)) {
@@ -912,10 +930,14 @@ impl App {
         let ctx = self.ctx.clone();
         ctx.set_zoom_factor(self.settings.zoom);
         detail::set_card(&ctx, self.card.clone().filter(|_| self.settings.card));
-        if self.page == Page::Map && self.persist {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.scene_leave();
+        }
+        let walks = matches!(self.page, Page::Map | Page::Scenes);
+        if walks && self.persist {
             self.pad.start(&ctx);
         }
-        self.pad.read(&ctx, self.page == Page::Map);
+        self.pad.read(&ctx, walks);
         if self.page != Page::Map && self.pad.now.hit(gilrs::Button::East) {
             self.step(true, 1);
             // Used up, or the map would take it as well.
@@ -929,7 +951,8 @@ impl App {
             self.focus_find |= i.consume_key(Modifiers::COMMAND, Key::F);
             back = i.consume_key(Modifiers::ALT, Key::ArrowLeft) || i.pointer.button_pressed(egui::PointerButton::Extra1);
             fwd = i.consume_key(Modifiers::ALT, Key::ArrowRight) || i.pointer.button_pressed(egui::PointerButton::Extra2);
-            space = !typing && i.consume_key(Modifiers::NONE, Key::Space);
+            // The timeline has its own use for it.
+            space = !typing && self.page != Page::Scenes && i.consume_key(Modifiers::NONE, Key::Space);
         });
         if search {
             self.go(Page::Search, None);
@@ -965,8 +988,9 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let files = Page::Files(match self.page { Page::Files(i) => i, _ => 2 });
-                let groups: [(&str, Vec<Page>); 4] = [
+                let groups: [(&str, Vec<Page>); 5] = [
                     ("", vec![Page::Home, Page::Search, Page::Favorites, Page::Dress, Page::Pair, Page::Map]),
+                    ("CREATOR'S KIT", vec![Page::Scenes, Page::Anvil]),
                     ("GAME DATA", Kind::ALL.map(Page::Data).to_vec()),
                     ("MEDIA", vec![Page::Transmogs, Page::Music, Page::Sounds, Page::Models, Page::Sprites, Page::Textures, Page::Interfaces]),
                     ("TOOLS", vec![files, Page::Compare, Page::Export, Page::Settings]),
@@ -1017,6 +1041,9 @@ impl App {
                     match s.progress.total.load(Relaxed) {
                         0 => drop(ui.spinner()),
                         n => bar(ui, s.progress.done.load(Relaxed), n, " frames", *since),
+                    }
+                    if self.page != Page::Scenes && self.kit.scene.filming() {
+                        ui.label(RichText::new("The film goes on when the scene maker is open").weak());
                     }
                 });
             });
@@ -1137,14 +1164,14 @@ impl App {
             return;
         }
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
-        let r = egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -70.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+        let r = egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -70.0)).order(egui::Order::Foreground).sense(egui::Sense::click()).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).inner_margin(12.0).show(ui, |ui| {
                 ui.set_max_width(440.0);
                 let c = if error { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
                 ui.colored_label(c, text);
             });
         });
-        if r.response.interact(egui::Sense::click()).clicked() {
+        if r.response.clicked() {
             self.message = None;
         }
     }
@@ -1153,6 +1180,9 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.frame(ui);
+    }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.film_leave();
     }
 }
 

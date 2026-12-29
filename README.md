@@ -37,6 +37,14 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
   goes through it. The icons of transport, such as ships, fairy rings, lodestones and gliders, open a menu of the places
   they lead to. The game does not store most of those routes, so they come from a list made with the RuneScape Wiki. With another you see the detailed map of the
   [RuneScape Wiki](https://runescape.wiki/w/RuneScape:Map) instead (CC BY-NC-SA 3.0, needs a connection the first time).
+- **Creator's Kit:** make your own scenes, after the RuneLite plugin
+  [Creator's Kit](https://github.com/ScreteMonge/creators-kit) by ScreteMonge.
+  - *Scene maker:* put characters, NPCs, items, objects and effects into the world of the game or onto an empty stage
+    (also as a green screen), and give them paths, animations, effects, texts, prayer icons, health bars and hitsplats on a timeline.
+    The camera has keyframes too, and can follow somebody. Save the scene as an MP4 or GIF film.
+    MP4 needs the free program [ffmpeg](https://ffmpeg.org).
+  - *Model anvil:* put several models together into one, move, scale, turn and mirror their parts, and swap their colours and
+    materials. A hat or other piece can be attached to any creature, and moves with it. Use the result in scenes, or save it as GLB, STL or OBJ.
 - **Street view:** click it above the world map and then any place, and you stand there, with the buildings, plants, water,
   light, fog and sky of that part of the game around you. Drag to look, click the ground or use W A S D to walk, climb
   stairs or fly. Right-click a thing or a person to open its page. People and monsters stand at their known places, most
@@ -130,6 +138,8 @@ Linux also needs the headers of ALSA and udev (`libasound2-dev libudev-dev` on D
 
 Based on the ideas of RuneScape Cache Tools by Villermen (MIT). The data layouts were checked
 against [rsmv](https://github.com/skillbert/rsmv) by Skillbert; no code was taken from it.
+
+The Creator's Kit follows the RuneLite plugin of the same name by ScreteMonge (BSD 2-Clause, see [THIRD-PARTY.md](THIRD-PARTY.md)).
 
 Not made or supported by Jagex. RuneScape and its content belong to Jagex Ltd.
 MIT license.
