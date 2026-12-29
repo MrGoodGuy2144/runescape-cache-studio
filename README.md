@@ -10,6 +10,10 @@ A modern successor to [Viller's RuneScape Cache Tools](https://github.com/viller
 
 *Trying on outfits in the model viewer. This is a smaller preview: [download the video](docs/model-viewer.mp4?raw=true) for full quality.*
 
+[![Flying from the world map into the desert and through Menaphos in street view](docs/street-view.webp)](docs/street-view.mp4)
+
+*Street view: from the world map down into the desert, and through Menaphos. This is a short, smaller preview: [download the video](docs/street-view.mp4?raw=true) (31 MB, 1440p, 60 fps) for full quality.*
+
 ## Examples
 
 <p align="center">
