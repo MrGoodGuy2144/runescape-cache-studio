@@ -450,6 +450,13 @@ mod tests {
     fn street_flight() {
         in_street("fly");
     }
+    /// Nothing of the world stays behind once it was left for a while.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn street_leaves_nothing() {
+        in_street("often");
+    }
     #[cfg(target_os = "linux")]
     fn in_street(what: &str) {
         use eframe::{egui_glow, glow::{self, HasContext}};
@@ -515,6 +522,39 @@ mod tests {
         };
         app.go(Page::Map, Some(crate::gui::map::pack(3222, 3218, 0)));
         settle(&mut app, &mut frame);
+        if what == "often" {
+            app.settings.street.glide = false;
+            app.map.glide = false;
+            let memory = || std::fs::read_to_string("/proc/self/status").unwrap().lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().trim_end_matches(" kB").parse::<usize>().ok()).unwrap() / 1024;
+            let count = || {
+                let name = |n| std::num::NonZeroU32::new(n).unwrap();
+                (1..60_000).map(name).fold([0usize; 2], |a, n| unsafe { [a[0] + gl.is_texture(glow::NativeTexture(n)) as usize, a[1] + gl.is_buffer(glow::NativeBuffer(n)) as usize] })
+            };
+            let mut seen = vec![(count(), memory())];
+            for to in [(3213, 3424), (2965, 3380), (3213, 3424), (2965, 3380)] {
+                app.map.stand(to.0, to.1);
+                settle(&mut app, &mut frame);
+                let there = (count(), memory());
+                app.map.leave();
+                frame(&mut app, vec![]);
+                // As if a minute had passed.
+                app.map.rest.as_mut().unwrap().1 = -100.0;
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_secs(3) {
+                    frame(&mut app, vec![]);
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                assert!(app.map.rest.is_none());
+                seen.push((count(), memory()));
+                println!("textures, buffers and MB: there {there:?}, left {:?}", seen.last().unwrap());
+                assert!(there.0[1] > seen[0].0[1] + 500, "nothing was there");
+            }
+            println!("before {:?}", seen[0]);
+            let (first, last) = (&seen[1], &seen[4]);
+            assert!((0..2).all(|i| last.0[i] <= first.0[i] + 60 && last.0[i] <= seen[0].0[i] + 200), "things stay on the card");
+            assert!(last.1 < first.1 + 150 && last.1 < seen[0].1 + 900, "memory stays taken");
+            return;
+        }
         if what == "fly" {
             let at = |app: &App| app.map.flight.as_ref().map(|f| f.at);
             // Frames of a flight, and pictures when it passes these places.

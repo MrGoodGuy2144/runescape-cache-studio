@@ -535,7 +535,7 @@ impl App {
         self.users.reset();
         self.spots.reset();
         self.pair = Default::default();
-        self.map = Default::default();
+        crate::world::forget(&self.ctx, std::mem::take(&mut self.map));
         self.dress = Default::default();
         self.kit.other_cache();
         self.detail = None;
@@ -585,7 +585,7 @@ impl App {
         if let Some((_, since)) = &mut self.map.rest {
             *since = since.min(now);
             if now - *since > 60.0 || self.page == Page::Settings {
-                self.map.rest = None;
+                crate::world::forget(ctx, self.map.rest.take());
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_secs(61));
             }
@@ -966,6 +966,19 @@ impl App {
             let _ = self.player.set_playing(on);
         }
         self.map_keys(&ctx, typing);
+        if crate::gpu::street::littered() {
+            let c = ctx.clone();
+            let callback = eframe::egui_glow::CallbackFn::new(move |_, painter| {
+                crate::gpu::street::sweep(painter.gl(), std::time::Duration::from_millis(3));
+                if crate::gpu::street::littered() {
+                    c.request_repaint();
+                } else {
+                    // The driver had copies as well.
+                    std::thread::spawn(crate::world::give_back);
+                }
+            });
+            ctx.layer_painter(egui::LayerId::background()).add(egui::PaintCallback { rect: ctx.content_rect(), callback: std::sync::Arc::new(callback) });
+        }
         if self.full.is_none() {
             self.nav(ui);
             self.bottom(ui);

@@ -590,7 +590,7 @@ pub struct World {
     workers: rayon::ThreadPool,
 }
 /// Returns memory that was freed to the system. The one of Linux keeps gigabytes otherwise.
-fn give_back() {
+pub fn give_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
@@ -598,6 +598,16 @@ fn give_back() {
         }
         unsafe { malloc_trim(0) };
     }
+}
+/// Drops something big without holding up the window.
+pub fn forget(ctx: &eframe::egui::Context, what: impl Send + 'static) {
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        drop(what);
+        give_back();
+        // The card is tidied up with the next picture.
+        ctx.request_repaint();
+    });
 }
 /// The ground of a square and those around it, to look at many places quickly.
 struct Near<'a> {

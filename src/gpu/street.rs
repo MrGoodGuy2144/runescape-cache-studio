@@ -194,6 +194,8 @@ enum Due {
 /// Milliseconds of each picture for that.
 const SPARE: u64 = 2;
 struct State {
+    /// The card everything is on.
+    home: usize,
     due: std::collections::VecDeque<Due>,
     model: Program,
     dark: Program,
@@ -233,6 +235,76 @@ struct State {
     took: [f32; 4],
 }
 unsafe impl Send for State {}
+/// What a world that is gone has left on the card. Only the thread of the window can take it away.
+enum Left {
+    Mesh(Held),
+    Texture(Tex),
+    Frame(glow::Framebuffer),
+    Pixels(glow::Renderbuffer),
+    Program(glow::Program),
+}
+/// And which card it is on.
+static LEFT: Mutex<Vec<(usize, Left)>> = Mutex::new(vec![]);
+fn home(gl: &Context) -> usize {
+    std::ptr::from_ref(gl) as usize
+}
+/// Whether there is something for `sweep`.
+pub fn littered() -> bool {
+    !LEFT.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+/// Takes away what is left of worlds that are gone, for some milliseconds.
+pub fn sweep(gl: &Context, patience: Duration) {
+    let until = Instant::now() + patience;
+    let here = home(gl);
+    while Instant::now() < until {
+        let some: Vec<Left> = {
+            let mut all = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+            // Nobody can reach what another window has left.
+            all.retain(|l| l.0 == here);
+            let n = all.len().saturating_sub(16);
+            all.split_off(n).into_iter().map(|l| l.1).collect()
+        };
+        if some.is_empty() {
+            return;
+        }
+        for l in some {
+            unsafe {
+                match l {
+                    Left::Mesh(h) => {
+                        gl.delete_vertex_array(h.vao);
+                        h.buffers.iter().for_each(|b| gl.delete_buffer(*b));
+                    }
+                    Left::Texture(t) => gl.delete_texture(t),
+                    Left::Frame(f) => gl.delete_framebuffer(f),
+                    Left::Pixels(p) => gl.delete_renderbuffer(p),
+                    Left::Program(p) => gl.delete_program(p),
+                }
+            }
+        }
+    }
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        let mut out: Vec<Left> = self.held.drain().map(|h| h.1).chain(self.old_meshes.drain(..)).map(Left::Mesh).collect();
+        out.push(Left::Mesh(Held { vao: self.dot_vao, buffers: vec![self.dot_data, self.places] }));
+        out.push(Left::Mesh(Held { vao: self.empty, buffers: vec![] }));
+        out.extend([&self.model, &self.dark, &self.dots, &self.sky, &self.show].map(|p| Left::Program(p.id)));
+        out.extend(self.textures.drain().map(|t| t.1).chain(self.old_textures.drain(..)).chain([self.white, self.bones]).map(Left::Texture));
+        out.extend(self.dust.drain().filter_map(|d| d.1.0).map(|d| Left::Texture(d.1)));
+        out.extend(self.heaven.take().map(|h| Left::Texture(h.1)));
+        out.extend(self.dawn.take().map(|h| Left::Texture(h.1)));
+        let shadows = self.shadows.iter_mut().filter_map(|s| s.take()).flat_map(|s| [Some((s.frame, s.texture)), s.still]).flatten();
+        for (f, t) in shadows.chain(self.solid.take().map(|s| (s.1, s.2))) {
+            out.extend([Left::Frame(f), Left::Texture(t)]);
+        }
+        if let Some(t) = self.target.take() {
+            out.extend([t.many, t.one].map(Left::Frame));
+            out.extend(t.buffers.map(Left::Pixels));
+            out.push(Left::Texture(t.texture));
+        }
+        LEFT.lock().unwrap_or_else(|e| e.into_inner()).extend(out.into_iter().map(|l| (self.home, l)));
+    }
+}
 struct Shadow {
     frame: glow::Framebuffer,
     texture: Tex,
@@ -420,6 +492,7 @@ impl State {
             let smooth = if gl.supported_extensions().iter().any(|e| e.ends_with("texture_filter_anisotropic")) { gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT).clamp(1.0, 8.0) } else { 1.0 };
             let inputs = ["pos", "normal", "uv", "colour", "m0", "m1", "m2", "base", "rest", "rest_side", "bones", "share"];
             Ok(Self {
+                home: home(gl),
                 due: Default::default(),
                 model: Program::new(gl, &[BEND, VERTEX].concat(), MODEL, &inputs, &["eye", "ahead", "right", "up", "lens", "range", "sun", "around", "way", "fog", "reach", "textured", "tinted", "see_through", "cutoff", "cover", "kind", "seconds", "tex", "dark", "s0", "s1", "s2", "shaded", "glow", "light", "f0", "f1", "f2", "wide", "darker", "skeletons", "own", "from", "half"])?,
                 dark: Program::new(gl, &[BEND, DARK_VERTEX].concat(), DARK_PIXEL, &inputs, &["s0", "s1", "s2", "tex", "cutoff", "skeletons"])?,
