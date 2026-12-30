@@ -85,15 +85,32 @@ open.onclick = () => folder.click();
 
 const bits = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
 const send = (what, a = 0, b = 0, number = 0, mods = 0, text = '') => app.postMessage({ what: 'event', args: [what, a, b, number, mods, text] });
+// Browsers that hide what they run on (LibreWolf, Tor) always tell a devicePixelRatio of 2. The box of the
+// canvas in true pixels is right there too, so that comes first; Safari does not have it.
+let box = null, resized = () => {};
 const size = () => {
-  const s = devicePixelRatio || 1;
-  return [Math.round(innerWidth * s), Math.round(innerHeight * s), s, !!document.fullscreenElement];
+  const s = devicePixelRatio || 1, full = !!document.fullscreenElement;
+  if (box && innerWidth) return [...box, box[0] / innerWidth, full];
+  return [Math.round(innerWidth * s), Math.round(innerHeight * s), s, full];
 };
+/** Resolves when the size is known. */
+const measured = () => new Promise((known) => {
+  setTimeout(known, 500);
+  try {
+    new ResizeObserver(([e]) => {
+      const b = e.devicePixelContentBoxSize?.[0];
+      if (b?.inlineSize && b.blockSize) box = [b.inlineSize, b.blockSize];
+      known();
+      resized();
+    }).observe(view, { box: 'device-pixel-content-box' });
+  } catch { known(); }
+});
 
 function listen() {
-  const resized = () => app.postMessage({ what: 'size', size: size() });
+  resized = () => app.postMessage({ what: 'size', size: size() });
   resized();
-  addEventListener('resize', resized);
+  // With the box, its observer tells of every change, and only then is the new size known.
+  addEventListener('resize', () => box || resized());
   document.addEventListener('fullscreenchange', resized);
   // Pointer events tell only about the first button that goes down and the last one that goes up.
   let held = 0;
@@ -231,6 +248,7 @@ async function start() {
   app.onerror = (e) => broken(e.message || 'the program could not be loaded');
   let settings = null;
   try { settings = localStorage.getItem(SETTINGS); } catch { /* as above */ }
+  await measured();
   const canvas = view.transferControlToOffscreen();
   app.postMessage({ what: 'app', module, canvas, settings, cores: navigator.hardwareConcurrency || 4, size: size() }, [canvas]);
 }

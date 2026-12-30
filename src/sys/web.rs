@@ -486,6 +486,8 @@ struct Window {
     /// Of the canvas in pixels, and pixels for each point.
     size: [u32; 2],
     scale: f32,
+    /// The biggest picture this browser can draw. What is beyond would be squeezed.
+    most: [u32; 2],
     begin: Instant,
     cursor: egui::CursorIcon,
     full: bool,
@@ -524,17 +526,27 @@ pub fn app_start(canvas: web_sys::OffscreenCanvas, settings: Option<String>, cor
     let ctx = egui::Context::default();
     ctx.set_request_repaint_callback(|i| due(i.delay));
     let app = App::on_the_web(&ctx, &gl);
+    let mut most = [0; 2];
+    unsafe {
+        use glow::HasContext;
+        gl.get_parameter_i32_slice(glow::MAX_VIEWPORT_DIMS, &mut most);
+    }
+    // Every browser with WebGL 2 can do at least 2048.
+    let most = most.map(|m| m.max(2048) as u32);
     let raw = egui::RawInput { max_texture_side: Some(painter.max_texture_side()), focused: true, ..Default::default() };
-    WINDOW.set(Some(Window { ctx, app, gl, painter, canvas, raw, held: Default::default(), size: [1, 1], scale: 1.0, begin: Instant::now(), cursor: Default::default(), full: false }));
+    WINDOW.set(Some(Window { ctx, app, gl, painter, canvas, raw, held: Default::default(), size: [1, 1], scale: 1.0, most, begin: Instant::now(), cursor: Default::default(), full: false }));
     Ok(())
 }
 
 #[wasm_bindgen]
 pub fn app_size(w: u32, h: u32, scale: f32, full: bool) {
     with(|a| {
-        (a.size, a.scale, a.full) = ([w.max(1), h.max(1)], scale, full);
-        a.canvas.set_width(w.max(1));
-        a.canvas.set_height(h.max(1));
+        // The page stretches the picture to the window, so a smaller one is only less sharp.
+        let less = (a.most[0] as f32 / w.max(1) as f32).min(a.most[1] as f32 / h.max(1) as f32).min(1.0);
+        let [w, h] = [w, h].map(|n| ((n as f32 * less) as u32).max(1));
+        (a.size, a.scale, a.full) = ([w, h], scale * less, full);
+        a.canvas.set_width(w);
+        a.canvas.set_height(h);
     });
 }
 fn with(f: impl FnOnce(&mut Window)) {
