@@ -21,5 +21,13 @@ rm -rf web/dist
 mkdir -p web/dist
 [ -n "$NAMES" ] || strip=--remove-name-section
 wasm-bindgen $strip --target web --no-typescript --out-dir web/dist --out-name studio "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/rsct.wasm"
-cp web/index.html web/main.js web/worker.js web/sound.js web/_headers assets/icon.png web/dist/
-ls -l web/dist
+cp web/main.js web/worker.js web/sound.js web/dist/
+# Browsers and Cloudflare keep some files for hours and others not at all. So that they never mix two
+# versions, everything but the page itself lies in a folder named after what is in it.
+version=$(cd web/dist && cat main.js sound.js studio.js studio_bg.wasm worker.js | sha256sum | cut -c1-12)
+mkdir "web/dist/$version"
+mv web/dist/*.js web/dist/*.wasm "web/dist/$version/"
+sed "s|src=\"main.js\"|src=\"$version/main.js\"|" web/index.html > web/dist/index.html
+grep -q "src=\"$version/main.js\"" web/dist/index.html
+cp web/_headers assets/icon.png web/dist/
+ls -l web/dist "web/dist/$version"

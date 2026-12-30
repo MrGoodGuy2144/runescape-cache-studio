@@ -2,6 +2,8 @@
 // which runs in web/worker.js. See src/sys/web.rs for the other side.
 const $ = (id) => document.getElementById(id);
 const view = $('view'), open = $('open'), folder = $('folder');
+// Next to this file, in the folder of its version (see web/build.sh).
+const here = (name) => new URL(name, import.meta.url);
 const SETTINGS = 'runescape-cache-studio settings';
 
 function problem(text) {
@@ -24,7 +26,7 @@ const idle = [];
 function work(message) {
   let w = idle.pop();
   if (!w) {
-    w = new Worker('worker.js', { type: 'module' });
+    w = new Worker(here('worker.js'), { type: 'module' });
     w.onmessage = ({ data }) => hear(data, w);
     // It never began, for example because the site was updated meanwhile.
     w.onerror = (e) => broken(e.message || 'a part of the page could not be loaded');
@@ -215,7 +217,7 @@ async function sound(player) {
   let made = null;
   try {
     made = output();
-    await made.audioWorklet.addModule('sound.js');
+    await made.audioWorklet.addModule(here('sound.js'));
     // Two counters and a third of a second or so, in stereo.
     const ring = new SharedArrayBuffer(8 + 16384 * 2 * 4);
     const node = new AudioWorkletNode(made, 'ring', { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { ring } });
@@ -242,8 +244,8 @@ for (const what of ['pointerup', 'keydown']) addEventListener(what, () => {
 async function start() {
   if (!self.crossOriginIsolated) return problem('This page was served without the headers that threads need (see web/_headers).');
   if (!view.transferControlToOffscreen) return problem('This browser is too old for this page. Please use a current one.');
-  module = await WebAssembly.compileStreaming(fetch('studio_bg.wasm'));
-  app = new Worker('worker.js', { type: 'module' });
+  module = await WebAssembly.compileStreaming(fetch(here('studio_bg.wasm')));
+  app = new Worker(here('worker.js'), { type: 'module' });
   app.onmessage = ({ data }) => hear(data, app);
   app.onerror = (e) => broken(e.message || 'the program could not be loaded');
   let settings = null;
