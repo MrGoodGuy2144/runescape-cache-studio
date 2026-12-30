@@ -1,0 +1,43 @@
+# Builds the website (see web/README.md) and puts the finished files alone into the branch "site",
+# which Cloudflare Pages shows as it is.
+name: website
+on:
+  push:
+    branches: [web]
+  workflow_dispatch:
+concurrency: website
+permissions:
+  contents: write
+env:
+  # Both are known to work together; wasm-bindgen has to be the version in Cargo.toml.
+  NIGHTLY: nightly-2026-12-21
+  BINDGEN: 0.2.131
+  BINDGEN_SUM: 98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862
+jobs:
+  website:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src --target wasm32-unknown-unknown
+      - run: |
+          name=wasm-bindgen-$BINDGEN-x86_64-unknown-linux-musl
+          curl -sSfL -o "$RUNNER_TEMP/bindgen.tar.gz" "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$BINDGEN/$name.tar.gz"
+          echo "$BINDGEN_SUM  $RUNNER_TEMP/bindgen.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/bindgen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - run: web/build.sh
+      - name: Check it
+        run: |
+          for f in _headers icon.png index.html main.js sound.js studio.js studio_bg.wasm worker.js; do test -s "web/dist/$f"; done
+          # Cloudflare Pages takes files of up to 25 MiB.
+          test -z "$(find web/dist -size +25M)"
+      - name: Publish to the branch "site"
+        run: |
+          cd web/dist
+          git init -q -b site
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Website from $GITHUB_SHA"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" push -q --force "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" site
+        env:
+          TOKEN: ${{ github.token }}
