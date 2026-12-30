@@ -30,7 +30,7 @@ jobs:
       - name: Check it
         run: |
           cd web/dist
-          for f in _headers icon.png index.html */main.js */sound.js */studio.js */studio_bg.wasm */worker.js; do test -s "$f"; done
+          for f in 404.html _headers icon.png index.html */main.js */sound.js */studio.js */studio_bg.wasm */worker.js; do test -s "$f"; done
           # Cloudflare Pages takes files of up to 25 MiB.
           test -z "$(find . -size +25M)"
       - name: Publish to the branch "site"

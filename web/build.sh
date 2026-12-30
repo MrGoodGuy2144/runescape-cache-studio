@@ -29,5 +29,5 @@ mkdir "web/dist/$version"
 mv web/dist/*.js web/dist/*.wasm "web/dist/$version/"
 sed "s|src=\"main.js\"|src=\"$version/main.js\"|" web/index.html > web/dist/index.html
 grep -q "src=\"$version/main.js\"" web/dist/index.html
-cp web/_headers assets/icon.png web/dist/
+cp web/404.html web/_headers assets/icon.png web/dist/
 ls -l web/dist "web/dist/$version"
