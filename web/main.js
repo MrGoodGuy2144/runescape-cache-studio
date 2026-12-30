@@ -1,7 +1,7 @@
 // The thread of the page. It never waits, so that it can always start a worker for the program,
 // which runs in web/worker.js. See src/sys/web.rs for the other side.
 const $ = (id) => document.getElementById(id);
-const view = $('view'), open = $('open'), folder = $('folder');
+const view = $('view'), open = $('open'), folder = $('folder'), online = $('online');
 const SETTINGS = 'runescape-cache-studio settings';
 
 function problem(text) {
@@ -11,7 +11,7 @@ function problem(text) {
 }
 function broken(text) {
   console.error(text);
-  open.disabled = true;
+  open.disabled = online.disabled = true;
   open.textContent = 'Stopped';
   problem('Something went wrong and the program stopped. Reload the page to start again. ' + text.split('\n')[0]);
 }
@@ -39,7 +39,7 @@ function hear(m, from) {
     case 'died': console.error(m.text); return from.terminate();
     case 'broken': return broken(m.text);
     case 'memory': memory = m.memory; return;
-    case 'ready': listen(); controllers(); open.disabled = false; open.textContent = 'Open RuneScape folder'; return;
+    case 'ready': listen(); controllers(); open.disabled = false; open.textContent = 'Open your RuneScape folder (fast)'; online.disabled = false; archive('look'); return;
     case 'readers': { const files = picks.shift(); return m.readers.forEach((picked) => work({ what: 'reader', picked, files })); };
     case 'log': return console.log(m.text);
     case 'cursor': view.style.cursor = m.name; return;
@@ -50,6 +50,8 @@ function hear(m, from) {
     case 'open': if (/^https?:/.test(m.url)) window.open(m.url, '_blank', 'noopener'); return;
     case 'full': return void (m.on ? document.documentElement.requestFullscreen?.() : document.fullscreenElement && document.exitFullscreen())?.catch?.(() => {});
     case 'lock': return void (m.on ? view.requestPointerLock?.() : document.exitPointerLock?.())?.catch?.(() => {});
+    case 'sound': return void sound(m.player);
+    case 'loud': loud = m.on; return hush();
     case 'folder': return folder.click();
     case 'save': {
       const a = document.createElement('a');
@@ -67,14 +69,84 @@ folder.onchange = () => {
   const name = folder.files[0]?.webkitRelativePath.split('/')[0] || 'RuneScape';
   folder.value = '';
   if (!all.length) return (opened ? alert : problem)(`There are no js5-*.jcache files in "${name}". Please choose the folder that has them.`);
+  use(name, all);
+};
+function use(name, all) {
   picks.push(all);
   opened = true;
   $('problem').hidden = true;
   $('start').hidden = true;
   view.focus();
   app.postMessage({ what: 'picked', name, names: all.map((f) => f.name), sizes: all.map((f) => f.size) });
-};
+}
 open.onclick = () => folder.click();
+
+// ---------------------------------------------------------------- the archive
+
+// A whole cache of the OpenRS2 Archive, kept by the browser. See web/archive.js.
+const KEEP = 'Download the OpenRS2 cache (slow)';
+let have = null, loading = null;
+function archive(what) {
+  const w = new Worker('archive.js', { type: 'module' });
+  w.onmessage = ({ data }) => heard(data, w);
+  w.onerror = (e) => { w.terminate(); finish(); problem(e.message || 'a part of the page could not be loaded'); };
+  w.postMessage(what);
+  return w;
+}
+const stay = (e) => e.preventDefault();
+function finish() {
+  loading = null;
+  $('loading').hidden = true;
+  $('buttons').hidden = false;
+  removeEventListener('beforeunload', stay);
+}
+function show(saved) {
+  have = saved;
+  online.textContent = saved ? `Open the downloaded cache of ${saved.date} (fast)` : KEEP;
+  $('again').hidden = true;
+  $('wipe').hidden = !saved;
+}
+function heard(m, from) {
+  switch (m.what) {
+    case 'saved': return show(m.saved);
+    case 'newer': $('again').textContent = `Download the newer one of ${m.date} instead (slow)`; $('again').hidden = false; return;
+    case 'progress': {
+      const now = performance.now(), l = loading;
+      if (!l) return;
+      l.seen.push([now, m.done]);
+      if (l.seen.length > 60) l.seen.shift();
+      const [t, d] = l.seen[0], speed = ((m.done - d) / (now - t)) * 1000;
+      $('bar').value = m.done / m.size;
+      const left = speed > 0 ? Math.ceil((m.size - m.done) / speed / 60) : 0;
+      $('far').textContent = `${(m.done / 1e9).toFixed(1)} of ${(m.size / 1e9).toFixed(1)} GB` + (speed > 0 ? `, ${(speed / 1e6).toFixed(1)} MB/s, about ${left > 90 ? (left / 60).toFixed(1) + ' hours' : left + ' min'} left` : '');
+      return;
+    }
+    case 'done': from.terminate(); finish(); archive('look'); return void archive('open');
+    case 'failed': from.terminate(); finish(); archive('tidy'); return problem(`The download stopped: ${m.text.replace(/\.$/, '')}.`);
+    case 'problem': from.terminate(); return problem(`The downloaded cache: ${m.text}.`);
+    case 'files':
+      from.terminate();
+      // Held for as long as this page is open, so that no other tab removes the files.
+      navigator.locks.request('openrs2', { mode: 'shared' }, () => new Promise(() => {}));
+      return use(m.name, m.files);
+  }
+}
+async function fetchAll() {
+  $('problem').hidden = true;
+  $('buttons').hidden = true;
+  $('loading').hidden = false;
+  $('bar').removeAttribute('value');
+  $('far').textContent = 'Starting...';
+  addEventListener('beforeunload', stay);
+  const mine = (loading = { seen: [] });
+  // Otherwise some browsers allow less room, or throw it away when the disk gets full.
+  await navigator.storage?.persist?.().catch(() => {});
+  if (loading === mine) mine.worker = archive('download');
+}
+online.onclick = () => (have ? void archive('open') : fetchAll());
+$('again').onclick = fetchAll;
+$('wipe').onclick = () => { if (confirm('Delete the downloaded cache? Getting it back means the whole download again.')) archive('wipe'); };
+$('stop').onclick = () => { loading?.worker?.terminate(); finish(); archive('tidy'); };
 
 // ---------------------------------------------------------- mouse and keyboard
 
@@ -181,6 +253,39 @@ function controllers() {
   addEventListener('gamepadconnected', begin);
   if (navigator.getGamepads) begin();
 }
+
+// ----------------------------------------------------------------------- sound
+
+let speaker = null, loud = false;
+const output = () => (speaker ??= new AudioContext());
+/** Rests while nothing plays. */
+const hush = () => void (loud ? speaker?.resume() : speaker?.suspend())?.catch(() => {});
+/** Makes an output, and has a worker fill it for this player. */
+async function sound(player) {
+  let made = null;
+  try {
+    made = output();
+    await made.audioWorklet.addModule('sound.js');
+    // Two counters and a third of a second or so, in stereo.
+    const ring = new SharedArrayBuffer(8 + 16384 * 2 * 4);
+    const node = new AudioWorkletNode(made, 'ring', { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { ring } });
+    node.connect(made.destination);
+    work({ what: 'sound', player, ring, rate: made.sampleRate });
+  } catch (e) {
+    console.error(e);
+    made?.close().catch(() => {});
+    speaker = null;
+    app.postMessage({ what: 'mute', player });
+  }
+}
+// Some browsers allow sound only from within a click or a key, and remember that for an output
+// that began there. The program asks a moment too late for them, so it is made ahead.
+for (const what of ['pointerup', 'keydown']) addEventListener(what, () => {
+  if (!opened || speaker && (!loud || speaker.state === 'running')) return;
+  try {
+    output().resume().then(hush, () => {});
+  } catch { /* told when something shall be played */ }
+}, true);
 
 // ---------------------------------------------------------------------- start
 

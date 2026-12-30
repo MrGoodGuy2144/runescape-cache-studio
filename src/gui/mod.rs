@@ -512,7 +512,7 @@ impl App {
     /// Another folder is open now.
     pub fn picked(&mut self) {
         self.found = find_caches();
-        self.settings.cache = None;
+        (self.settings.live, self.settings.cache) = (false, None);
         self.open_cache();
     }
 }

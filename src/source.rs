@@ -1,8 +1,10 @@
 //! Places a cache can come from: the NXT client folder, the old Java client folder and
 //! Jagex's own content server. Game folders are only ever opened for reading.
 use crate::core::*;
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use std::collections::{BTreeSet, HashMap};
+use anyhow::{Context, Result, anyhow, ensure};
+use std::collections::BTreeSet;
+#[cfg(not(target_arch = "wasm32"))]
+use {anyhow::bail, std::collections::HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpStream, ToSocketAddrs};
@@ -187,10 +189,18 @@ impl Source for JavaSource {
 
 // ------------------------------------------------------------ content server
 
+/// Browsers cannot talk to Jagex's server, so the website asks an archive.
+#[cfg(target_arch = "wasm32")]
+pub use crate::sys::web::LiveSource;
+
+#[cfg(not(target_arch = "wasm32"))]
 const HOST: &str = "content.runescape.com:43594";
+#[cfg(not(target_arch = "wasm32"))]
 const CONFIG_URL: &str = "http://world21.runescape.com/jav_config.ws?binaryType=2";
+#[cfg(not(target_arch = "wasm32"))]
 const BLOCK: usize = 102_400;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Downloads from Jagex. Everything fetched is kept in our own folder, never in the game's.
 pub struct LiveSource {
     store: PathBuf,
@@ -300,19 +310,7 @@ impl Conn {
     }
 }
 
-/// Browsers cannot talk to that server.
-#[cfg(target_arch = "wasm32")]
-struct Conn;
-#[cfg(target_arch = "wasm32")]
-impl Conn {
-    fn open() -> Result<Self> {
-        bail!("this file is not in the cache, and the website cannot download from Jagex")
-    }
-    fn get(&mut self, _: u8, _: u32) -> Result<Vec<u8>> {
-        Self::open().map(|_| vec![])
-    }
-}
-
+#[cfg(not(target_arch = "wasm32"))]
 impl LiveSource {
     pub fn new(store: PathBuf) -> Self {
         Self { store, conn: Mutex::new(None), master: Mutex::new(None) }
@@ -337,11 +335,6 @@ impl LiveSource {
         }
         unreachable!()
     }
-    #[cfg(target_arch = "wasm32")]
-    fn fetch_http(&self, index: u8, id: u32, _: u32, _: u32) -> Result<Vec<u8>> {
-        self.fetch(index, id)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     /// Music is only served over HTTP.
     fn fetch_http(&self, index: u8, id: u32, crc: u32, version: u32) -> Result<Vec<u8>> {
         let build = {
@@ -426,6 +419,7 @@ fn write(path: &Path, data: &[u8], sync: bool) -> Result<()> {
     done.with_context(|| format!("cannot write {}", path.display()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Source for LiveSource {
     fn label(&self) -> String {
         "Live from Jagex".into()
@@ -468,7 +462,7 @@ impl Source for LiveSource {
 /// Opens a folder, whichever of the two client formats it holds.
 pub fn open_dir(dir: &Path) -> Result<Arc<dyn Source>> {
     #[cfg(target_arch = "wasm32")]
-    return crate::sys::web::WebSource::open().map(|s| Arc::new(s) as _).with_context(|| dir.display().to_string());
+    return crate::sys::web::open().with_context(|| dir.display().to_string());
     #[cfg(not(target_arch = "wasm32"))]
     {
         if dir.join("main_file_cache.dat2").is_file() {

@@ -5,6 +5,7 @@ use crate::core::{Reader, idx};
 use crate::map::{self, Area};
 use crate::routes::Place;
 use anyhow::Result;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -49,8 +50,9 @@ impl Places {
         }
         let signs: HashMap<u32, map::Sign> = c.entries(idx::CONFIG, 36)?.iter().filter_map(|(id, d)| Some((*id, map::sign(d).ok()?))).filter(|s| !s.1.name.is_empty()).collect();
         let mut towns = vec![];
-        for id in c.table(idx::MAP_LABELS)?.files.keys() {
-            let Ok(list) = c.entries(idx::MAP_LABELS, *id) else { continue };
+        let all: Vec<u32> = c.table(idx::MAP_LABELS)?.files.keys().copied().collect();
+        let all: Vec<_> = all.into_par_iter().filter_map(|id| c.entries_once(idx::MAP_LABELS, id).ok()).collect();
+        for list in &all {
             for (_, d) in list.iter().filter(|e| e.0 == 1) {
                 let mut r = Reader::new(d);
                 for _ in 0..r.u16()? {

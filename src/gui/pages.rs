@@ -220,7 +220,9 @@ impl App {
 
     /// Start loading a list; false when that has been done already.
     pub(super) fn load(&mut self, page: Page, cache: &Arc<Cache>) -> bool {
-        let l = self.lists.entry(page).or_default();
+        // The website cannot download what is missing, so nothing else can be played there.
+        let whole = !(crate::sys::WEB && matches!(page, Page::Music | Page::Sounds));
+        let l = self.lists.entry(page).or_insert_with(|| super::List { hide_missing: !whole, ..Default::default() });
         if l.rows.is_some() || l.task.is_some() {
             return false;
         }
@@ -828,7 +830,7 @@ impl App {
                         open = Some(f.clone());
                     }
                 }
-                if !crate::sys::WEB && ui.radio(self.settings.live, "Live from Jagex (downloads what you look at)").clicked() && !self.settings.live {
+                if !crate::sys::WEB && ui.radio(self.settings.live, "Live from Jagex (downloads what you look at)").clicked() && (!self.settings.live || self.cache_error.is_some()) {
                     self.settings.live = true;
                     self.open_cache();
                 }
@@ -1404,12 +1406,12 @@ impl App {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             title(ui, "Downloads and snapshots");
-            if ui.checkbox(&mut self.settings.download, "Download files from Jagex when you open something the game has not downloaded yet").changed() {
+            if ui.checkbox(&mut self.settings.download, format!("Download files from {} when you open something the game has not downloaded yet", crate::sys::FROM)).changed() {
                 if let Some(c) = &self.cache {
                     c.download.store(self.settings.download, Relaxed);
                 }
             }
-            ui.label(RichText::new("Most music needs this. Downloads go to this program's own folder, never into the game's.").weak());
+            ui.label(RichText::new(if crate::sys::WEB { "Most music needs this. Only files that fit the version of your game are used." } else { "Most music needs this. Downloads go to this program's own folder, never into the game's." }).weak());
             ui.checkbox(&mut self.settings.remember, "Save a snapshot after every game update, to show what is new").on_hover_text("About 30 MB each. The last three are kept.");
             if ui.button("Open that folder").clicked() {
                 let _ = std::fs::create_dir_all(data_dir());

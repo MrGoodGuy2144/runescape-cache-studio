@@ -28,16 +28,18 @@ self.onmessage = async ({ data: m }) => {
       };
       requestAnimationFrame(draw);
       self.postMessage({ what: 'ready' });
-    } else if (m.what === 'thread' || m.what === 'reader') {
+    } else if (m.what === 'thread' || m.what === 'reader' || m.what === 'sound') {
       await started(m);
       if (m.what === 'thread') studio.thread_run(m.work);
+      else if (m.what === 'sound') studio.sound_run(m.player, m.ring, m.rate);
       else studio.reader_run(m.picked, m.files);
       self.postMessage({ what: 'free' });
     } else if (m.what === 'event') studio.app_event(...m.args);
     else if (m.what === 'pad') studio.app_pad(m.axes, m.held, m.pressed, m.sony);
+    else if (m.what === 'mute') studio.app_mute(m.player);
     else if (m.what === 'size') studio.app_size(...m.size);
     else if (m.what === 'picked') self.postMessage({ what: 'readers', readers: [...studio.app_picked(m.name, m.names, m.sizes)] });
   } catch (e) {
-    self.postMessage({ what: m.what === 'thread' || m.what === 'reader' ? 'died' : 'broken', text: told(e) });
+    self.postMessage({ what: ['thread', 'reader', 'sound'].includes(m.what) ? 'died' : 'broken', text: told(e) });
   }
 };

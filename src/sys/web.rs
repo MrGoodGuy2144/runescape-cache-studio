@@ -235,8 +235,7 @@ pub struct WebSource {
     files: HashMap<u8, Jcache>,
 }
 impl WebSource {
-    pub fn open() -> Result<Self> {
-        let all = PICKED.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| anyhow!("no folder is open"))?;
+    fn open(all: Arc<Picked>) -> Result<Self> {
         let mut files = HashMap::new();
         for (n, (name, _)) in all.files.iter().enumerate() {
             let Some(i) = name.strip_prefix("js5-").and_then(|n| n.strip_suffix(".jcache")).and_then(|n| n.parse().ok()) else { continue };
@@ -275,6 +274,68 @@ impl Source for WebSource {
         self.one(index)?.ids().map(Some)
     }
 }
+/// A whole cache of the archive, as web/archive.js keeps it.
+pub struct Packs {
+    name: String,
+    /// Of each index: its file, and length and place of what is in it.
+    all: HashMap<u8, (OneFile, HashMap<u32, (usize, u64)>)>,
+}
+impl Packs {
+    fn open(all: Arc<Picked>) -> Result<Self> {
+        let number = |name: &str| all.files.iter().position(|f| f.0 == name).map(|n| OneFile { all: all.clone(), number: n as u32 });
+        let mut packs = HashMap::new();
+        for i in 0..=255u8 {
+            let (Some(pack), Some(list)) = (number(&format!("{i}.pack")), number(&format!("{i}.list"))) else { continue };
+            let d = list.read_at(0, list.size() as usize)?;
+            let one = |r: &[u8; 16]| {
+                let [a, b, c, d] = [0, 4, 8, 12].map(|k| [r[k], r[k + 1], r[k + 2], r[k + 3]]);
+                let at = f64::from_bits(u64::from(u32::from_le_bytes(d)) << 32 | u64::from(u32::from_le_bytes(c)));
+                (u32::from_le_bytes(a), (u32::from_le_bytes(b) as usize, at as u64))
+            };
+            packs.insert(i, (pack, d.as_chunks::<16>().0.iter().map(one).collect()));
+        }
+        anyhow::ensure!(packs.contains_key(&255), "the downloaded cache is damaged. Delete it on the start page and download it again");
+        Ok(Self { name: all.name.clone(), all: packs })
+    }
+    fn read(&self, index: u8, id: u32) -> Result<Option<Vec<u8>>> {
+        let Some((pack, list)) = self.all.get(&index) else { return Ok(None) };
+        list.get(&id).map(|(len, at)| pack.read_at(*at, *len)).transpose()
+    }
+}
+impl Source for Packs {
+    fn label(&self) -> String {
+        self.name.clone()
+    }
+    fn nxt_layout(&self) -> bool {
+        false
+    }
+    fn indexes(&self) -> Result<Vec<u8>> {
+        let mut v: Vec<u8> = self.all[&255].1.keys().filter(|i| **i < 255).map(|i| *i as u8).collect();
+        v.sort_unstable();
+        Ok(v)
+    }
+    fn table(&self, index: u8) -> Result<Vec<u8>> {
+        self.read(255, index as u32)?.ok_or_else(|| anyhow!("index {index} is not in this cache"))
+    }
+    fn file(&self, index: u8, id: u32, info: Option<&crate::core::FileInfo>) -> Result<Option<Vec<u8>>> {
+        let d = self.read(index, id)?;
+        if let (Some(d), Some(i)) = (&d, info) {
+            anyhow::ensure!(crc32fast::hash(d) == i.crc, "file {index}/{id} was damaged while it was downloaded");
+        }
+        Ok(d)
+    }
+    fn present(&self, index: u8) -> Result<Option<BTreeSet<u32>>> {
+        Ok(Some(self.all.get(&index).map(|p| p.1.keys().copied().collect()).unwrap_or_default()))
+    }
+}
+/// What was picked: the folder of the game, or a downloaded cache.
+pub fn open() -> Result<Arc<dyn Source>> {
+    let all = PICKED.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| anyhow!("no folder is open"))?;
+    if all.files.iter().any(|f| f.0 == "255.pack") {
+        return Ok(Arc::new(Packs::open(all)?));
+    }
+    Ok(Arc::new(WebSource::open(all)?))
+}
 /// The name of the open folder.
 pub fn folder() -> Option<String> {
     PICKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.name.clone())
@@ -303,6 +364,158 @@ pub fn get(url: &str) -> Result<Option<Vec<u8>>> {
         Ok((404, _)) => Ok(None),
         Ok((n, _)) => bail!("{url} answered with {n}"),
         Err(_) => bail!("{url} cannot be reached from this page"),
+    }
+}
+
+// ------------------------------------------------------------------- archive
+
+const ARCHIVE: &str = "https://archive.openrs2.org/caches";
+/// Requests at the same time, out of consideration for a site run by volunteers.
+const REQUESTS: usize = 16;
+
+/// Single files that are not here, from the newest complete cache of the OpenRS2 Archive, which
+/// answers other sites, unlike Jagex. (web/archive.js downloads whole caches.)
+/// What was fetched is kept by the browser for as long as the archive allows (a day).
+pub struct LiveSource {
+    /// Which cache, and the checksum of each list of files (None when there is no such index).
+    newest: Mutex<Option<Arc<Newest>>>,
+    busy: Mutex<usize>,
+    bell: Condvar,
+}
+struct Newest {
+    id: u64,
+    label: String,
+    lists: Vec<Option<u32>>,
+}
+/// "2026-12-14T13:15:26.641246Z" as "14 December 2026".
+fn day(stamp: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let mut p = stamp.get(..10)?.split('-');
+    let (y, m, d) = (p.next()?, p.next()?.parse::<usize>().ok()?, p.next()?.parse::<u32>().ok()?);
+    Some(format!("{d} {} {y}", MONTHS.get(m.checked_sub(1)?)?))
+}
+impl LiveSource {
+    pub fn new(_: std::path::PathBuf) -> Self {
+        Self { newest: Mutex::new(None), busy: Mutex::new(0), bell: Condvar::new() }
+    }
+    fn ask(&self, url: &str) -> Result<Option<Vec<u8>>> {
+        let mut n = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= REQUESTS {
+            n = self.bell.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        drop(n);
+        // One failed request among hundreds should not spoil a whole list.
+        let r = get(url).or_else(|_| {
+            std::thread::sleep(Duration::from_millis(700));
+            get(url)
+        });
+        *self.busy.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.bell.notify_one();
+        r
+    }
+    fn group(&self, cache: u64, index: u8, id: u32) -> Result<Option<Vec<u8>>> {
+        self.ask(&format!("{ARCHIVE}/runescape/{cache}/archives/{index}/groups/{id}.dat"))
+    }
+    fn newest(&self) -> Result<Arc<Newest>> {
+        let mut known = self.newest.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = &*known {
+            return Ok(n.clone());
+        }
+        let d = self.ask(&format!("{ARCHIVE}.json"))?.ok_or_else(|| anyhow!("the OpenRS2 Archive has no list of caches"))?;
+        let all: Vec<serde_json::Value> = serde_json::from_slice(&d)?;
+        let whole = |c: &serde_json::Value| ["indexes", "groups"].iter().all(|k| c[*k].as_u64().is_some_and(|n| n > 0 && c[format!("valid_{k}")].as_u64() == Some(n)));
+        let fits = |c: &&serde_json::Value| c["scope"] == "runescape" && c["game"] == "runescape" && c["environment"] == "live" && c["language"] == "en" && whole(c);
+        let stamp = |c: &serde_json::Value| c["timestamp"].as_str().unwrap_or("").to_string();
+        let c = all.iter().filter(fits).max_by_key(|c| stamp(c)).ok_or_else(|| anyhow!("the OpenRS2 Archive has no complete cache"))?;
+        let id = c["id"].as_u64().ok_or_else(|| anyhow!("the OpenRS2 Archive did not say which cache is the newest"))?;
+        let raw = self.group(id, 255, 255)?.ok_or_else(|| anyhow!("cache {id} of the OpenRS2 Archive has no list of indexes"))?;
+        let d = crate::core::unpack(&raw)?;
+        let mut r = crate::core::Reader::new(&d);
+        let mut lists = vec![];
+        for _ in 0..r.u8()? {
+            let (crc, _, count) = (r.u32()?, r.u32()?, r.u32()?);
+            r.take(4 + 64)?;
+            lists.push((count > 0).then_some(crc));
+        }
+        let label = format!("OpenRS2 Archive, {}", day(&stamp(c)).unwrap_or_else(|| format!("cache {id}")));
+        Ok(known.insert(Arc::new(Newest { id, label, lists })).clone())
+    }
+    fn checked(&self, index: u8, id: u32, crc: u32) -> Result<Vec<u8>> {
+        let d = self.group(self.newest()?.id, index, id)?.ok_or_else(|| anyhow!("the OpenRS2 Archive does not have file {index}/{id}"))?;
+        let got = crc32fast::hash(&d);
+        anyhow::ensure!(got == crc, "the OpenRS2 Archive has another version of {index}/{id} (checksum {got:08x}, expected {crc:08x})");
+        Ok(d)
+    }
+}
+impl Source for LiveSource {
+    fn label(&self) -> String {
+        // Asked for with every picture, so this never waits for the network.
+        self.newest.try_lock().ok().and_then(|n| n.as_ref().map(|n| n.label.clone())).unwrap_or_else(|| "OpenRS2 Archive".into())
+    }
+    fn nxt_layout(&self) -> bool {
+        false
+    }
+    fn indexes(&self) -> Result<Vec<u8>> {
+        Ok(self.newest()?.lists.iter().enumerate().filter(|x| x.1.is_some()).map(|x| x.0 as u8).collect())
+    }
+    fn table(&self, index: u8) -> Result<Vec<u8>> {
+        let crc = self.newest()?.lists.get(index as usize).copied().flatten().ok_or_else(|| anyhow!("index {index} does not exist"))?;
+        self.checked(255, index as u32, crc)
+    }
+    fn file(&self, index: u8, id: u32, info: Option<&crate::core::FileInfo>) -> Result<Option<Vec<u8>>> {
+        info.map(|i| self.checked(index, id, i.crc)).transpose()
+    }
+    fn present(&self, _: u8) -> Result<Option<BTreeSet<u32>>> {
+        Ok(None)
+    }
+}
+
+// --------------------------------------------------------------------- sound
+
+/// Asks the page for an output. It gives the ring of that to `sound_run`, or says `app_mute`.
+pub fn sound(f: crate::audio::Feed) {
+    tell("sound", &[("player", (Box::into_raw(Box::new(f)) as u32).into())]);
+}
+#[wasm_bindgen]
+pub fn app_mute(player: u32) {
+    // SAFETY: made by `sound`, and the page gives each one back once, here or in `sound_run`.
+    drop(unsafe { Box::from_raw(player as *mut crate::audio::Feed) });
+    due(Duration::ZERO);
+}
+/// A worker that keeps the ring of web/sound.js filled, a little ahead of what is heard.
+#[wasm_bindgen]
+pub fn sound_run(player: u32, ring: js_sys::SharedArrayBuffer, rate: f32) {
+    // SAFETY: as above.
+    let feed = unsafe { Box::from_raw(player as *mut crate::audio::Feed) };
+    let count = js_sys::Int32Array::new_with_byte_offset_and_length(&ring, 0, 2);
+    let data = js_sys::Float32Array::new_with_byte_offset(&ring, 8);
+    let room = data.length() / 2;
+    let ahead = ((rate * 0.12) as u32).min(room);
+    let get = |i| js_sys::Atomics::load(&count, i).unwrap_or(0) as u32;
+    let mut part = [0f32; 512];
+    let step = part.len() as u32 / 2;
+    let mut quiet = Instant::now();
+    tell("loud", &[("on", true.into())]);
+    loop {
+        if feed.playing() {
+            quiet = Instant::now();
+        } else if quiet.elapsed() > Duration::from_secs(2) {
+            tell("loud", &[("on", false.into())]);
+            feed.wait();
+            tell("loud", &[("on", true.into())]);
+            quiet = Instant::now();
+        }
+        let mut at = get(0);
+        while feed.playing() && at.wrapping_sub(get(1)) + step <= ahead {
+            feed.fill(&mut part, rate as u32);
+            // The ring is a whole number of parts.
+            let k = at % room * 2;
+            data.subarray(k, k + step * 2).copy_from(&part);
+            at = at.wrapping_add(step);
+            let _ = js_sys::Atomics::store(&count, 0, at as i32);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

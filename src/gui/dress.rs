@@ -204,7 +204,7 @@ impl App {
             }
             if !d.missing.is_empty() {
                 let t = format!("Not on this computer, so not shown: {}", d.missing.join(", "));
-                ui.label(RichText::new(t).color(ui.visuals().warn_fg_color)).on_hover_text("The settings can allow downloading missing files from Jagex.");
+                ui.label(RichText::new(t).color(ui.visuals().warn_fg_color)).on_hover_text(format!("The settings can allow downloading missing files from {}.", crate::sys::FROM));
             }
             if d.viewer.shown.is_none() {
                 if d.error.is_none() {

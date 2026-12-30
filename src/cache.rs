@@ -343,7 +343,7 @@ type Entries = Arc<Vec<(u32, Vec<u8>)>>;
 pub struct Cache {
     pub src: Arc<dyn Source>,
     pub live: Option<Arc<LiveSource>>,
-    /// Fetch files the local cache lacks from Jagex.
+    /// Fetch files the local cache lacks from Jagex, or on the website from an archive.
     pub download: AtomicBool,
     tables: Mutex<HashMap<(bool, u8), Arc<RefTable>>>,
     recent: Mutex<(u64, HashMap<(u8, u32), (u64, Entries)>)>,
@@ -425,6 +425,11 @@ impl Cache {
         let raw = self.src.file(index, id, info.as_ref())?.ok_or_else(|| anyhow!("file {index}/{id} is not here"))?;
         Ok((raw, info.map(|i| i.entries).unwrap_or_default(), self.src.nxt_layout()))
     }
+    /// The files of an index that may all be read in one go, or None for every one. The website
+    /// does not ask somebody else's site for thousands of files at once.
+    pub fn at_hand(&self, index: u8) -> Result<Option<BTreeSet<u32>>> {
+        if crate::sys::WEB { self.src.present(index) } else { Ok(None) }
+    }
     /// Raw file, its entry numbers and whether it uses the NXT archive layout.
     fn fetch(&self, index: u8, id: u32) -> Result<(Vec<u8>, Vec<u32>, bool)> {
         let info = self.table(index).ok().and_then(|t| t.files.get(&id).cloned());
@@ -434,6 +439,10 @@ impl Cache {
         if let Some(l) = self.live.as_ref().filter(|_| self.download.load(Relaxed)) {
             let t = self.table_of(true, index)?;
             if let Some(i) = t.files.get(&id) {
+                // The archive can be older or newer than the game here: versions are never mixed.
+                if crate::sys::WEB && info.as_ref().is_none_or(|x| x.crc != i.crc) {
+                    bail!("file {index}/{id} is not in this cache, and {} has another version of it", crate::sys::FROM);
+                }
                 if let Some(raw) = l.file(index, id, Some(i))? {
                     return Ok((raw, i.entries.clone(), false));
                 }
@@ -1159,8 +1168,7 @@ impl Cache {
             }
         };
         if crate::sys::WEB {
-            // Nothing is downloaded there.
-            work();
+            rayon::scope(|s| (0..chunks.len().min(8)).for_each(|_| s.spawn(|_| work())));
         } else {
             std::thread::scope(|s| (0..chunks.len().min(8)).for_each(|_| drop(s.spawn(work))));
         }

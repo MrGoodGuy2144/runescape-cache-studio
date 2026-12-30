@@ -14,6 +14,9 @@ pub use std::{
 /// This is the website.
 pub const WEB: bool = cfg!(target_arch = "wasm32");
 
+/// Where missing files are downloaded from.
+pub const FROM: &str = if WEB { "the OpenRS2 Archive" } else { "Jagex" };
+
 /// Threads for rayon. In a browser it cannot start its own.
 pub fn pool(b: rayon::ThreadPoolBuilder) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
     #[cfg(target_arch = "wasm32")]

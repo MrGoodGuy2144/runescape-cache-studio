@@ -19,5 +19,5 @@ rm -rf web/dist
 mkdir -p web/dist
 [ -n "$NAMES" ] || strip=--remove-name-section
 wasm-bindgen $strip --target web --no-typescript --out-dir web/dist --out-name studio "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/rsct.wasm"
-cp web/index.html web/main.js web/worker.js web/_headers assets/icon.png web/dist/
+cp web/index.html web/main.js web/worker.js web/sound.js web/archive.js web/_headers assets/icon.png web/dist/
 ls -l web/dist

@@ -283,7 +283,7 @@ impl Map {
         };
         let under = floor(1, false)?.into_iter().map(|(k, v)| (k, v.unwrap_or([0.0; 3]))).collect();
         let over = floor(4, true)?;
-        let scenes = c.entries(idx::CONFIG, 34)?.iter().filter_map(|(id, d)| Some((*id, scene(&c, d)?))).collect();
+        let scenes = c.entries(idx::CONFIG, 34)?.par_iter().filter_map(|(id, d)| Some((*id, scene(&c, d)?))).collect();
         let mut shapes = vec![];
         for (id, d) in c.all_raw(Kind::Object)? {
             let Ok(m) = Kind::Object.schema().decode(&d) else { continue };
@@ -305,8 +305,9 @@ impl Map {
             signs.get_mut(&id).unwrap().sprite = Some(sprite);
         }
         let mut labels = vec![];
-        for id in c.table(idx::MAP_LABELS)?.files.keys() {
-            let Ok(list) = c.entries(idx::MAP_LABELS, *id) else { continue };
+        let all: Vec<u32> = c.table(idx::MAP_LABELS)?.files.keys().copied().collect();
+        let all: Vec<_> = all.into_par_iter().filter_map(|id| c.entries_once(idx::MAP_LABELS, id).ok()).collect();
+        for list in all {
             for d in list.iter().filter(|e| e.0 == 1).map(|e| &e.1) {
                 let mut r = Reader::new(d);
                 for _ in 0..r.u16()? {
@@ -318,7 +319,9 @@ impl Map {
             }
         }
         // Icons of objects, such as altars, and how many there are of each.
-        let read: Vec<_> = squares.iter().copied().collect::<Vec<_>>().into_par_iter().map(|at| (at, once(&c, at))).collect();
+        let near = c.at_hand(idx::MAPS)?;
+        let near = |(x, y): &(u8, u8)| near.as_ref().is_none_or(|n| n.contains(&(*x as u32 | (*y as u32) << 7)));
+        let read: Vec<_> = squares.iter().copied().filter(near).collect::<Vec<_>>().into_par_iter().map(|at| (at, once(&c, at))).collect();
         let mut counts: HashMap<u32, u32> = HashMap::new();
         for ((x, y), list) in read {
             for l in list {

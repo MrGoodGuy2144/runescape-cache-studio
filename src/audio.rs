@@ -191,6 +191,34 @@ struct Shared {
     playing: AtomicBool,
     ended: AtomicBool,
     broken: AtomicBool,
+    /// Rung when something begins to play.
+    #[cfg(target_arch = "wasm32")]
+    bell: (Mutex<()>, std::sync::Condvar),
+}
+/// What fills the output of the browser.
+#[cfg(target_arch = "wasm32")]
+pub struct Feed(Arc<Shared>);
+#[cfg(target_arch = "wasm32")]
+impl Feed {
+    pub fn fill(&self, out: &mut [f32], rate: u32) {
+        self.0.fill(out, 2, rate);
+    }
+    pub fn playing(&self) -> bool {
+        self.0.playing.load(Relaxed)
+    }
+    pub fn wait(&self) {
+        let mut g = self.0.bell.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.playing() {
+            g = self.0.bell.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+/// Also when whoever fills it died.
+#[cfg(target_arch = "wasm32")]
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.0.broken.store(true, Relaxed);
+    }
 }
 pub struct Player {
     shared: Arc<Shared>,
@@ -211,6 +239,8 @@ impl Default for Player {
             playing: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             broken: AtomicBool::new(false),
+            #[cfg(target_arch = "wasm32")]
+            bell: Default::default(),
         };
         Self { shared: Arc::new(shared), stream: None, tried: None }
     }
@@ -252,7 +282,16 @@ impl Shared {
 impl Player {
     #[cfg(target_arch = "wasm32")]
     fn open(&mut self) -> Result<()> {
-        anyhow::bail!("the website has no sound yet")
+        if self.shared.broken.swap(false, Relaxed) {
+            self.stream = None;
+            // The next try asks for a new one.
+            anyhow::bail!("this browser has no sound output");
+        }
+        if self.stream.is_none() {
+            crate::sys::web::sound(Feed(self.shared.clone()));
+            self.stream = Some(());
+        }
+        Ok(())
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn open(&mut self) -> Result<()> {
@@ -308,7 +347,7 @@ impl Player {
         *self.shared.pcm.lock().unwrap_or_else(|e| e.into_inner()) = pcm;
         self.seek(0.0);
         self.shared.ended.store(false, Relaxed);
-        self.shared.playing.store(true, Relaxed);
+        self.start(true);
         Ok(())
     }
     pub fn set_playing(&mut self, on: bool) -> Result<()> {
@@ -318,12 +357,24 @@ impl Player {
                 self.seek(0.0);
             }
         }
-        self.shared.playing.store(on, Relaxed);
+        self.start(on);
         Ok(())
+    }
+    fn start(&self, on: bool) {
+        self.shared.playing.store(on, Relaxed);
+        #[cfg(target_arch = "wasm32")]
+        if on {
+            drop(self.shared.bell.0.lock());
+            self.shared.bell.1.notify_all();
+        }
     }
     pub fn stop(&mut self) {
         self.shared.playing.store(false, Relaxed);
-        self.stream = None;
+        // The browser keeps its output, which rests by itself.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.stream = None;
+        }
     }
     pub fn playing(&self) -> bool {
         self.shared.playing.load(Relaxed)

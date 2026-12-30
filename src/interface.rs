@@ -669,10 +669,12 @@ pub fn titles(c: &Cache) -> Result<BTreeMap<u32, bool>> {
 pub fn rows(c: &Cache) -> Result<Vec<Row>> {
     let all: Vec<u32> = c.table(idx::INTERFACES)?.files.keys().copied().collect();
     let titles = titles(c)?;
+    let near = c.at_hand(idx::INTERFACES)?;
     Ok(all
         .into_par_iter()
         .map(|id| {
-            let Ok(i) = Interface::once(c, id) else {
+            let one = near.as_ref().is_none_or(|n| n.contains(&id)).then(|| Interface::once(c, id));
+            let Some(Ok(i)) = one else {
                 return Row::new(id, String::new(), String::new(), "not downloaded".into());
             };
             let texts: Vec<String> = i.texts().collect();
