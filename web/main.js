@@ -1,7 +1,7 @@
 // The thread of the page. It never waits, so that it can always start a worker for the program,
 // which runs in web/worker.js. See src/sys/web.rs for the other side.
 const $ = (id) => document.getElementById(id);
-const view = $('view'), open = $('open'), folder = $('folder'), online = $('online');
+const view = $('view'), open = $('open'), folder = $('folder');
 const SETTINGS = 'runescape-cache-studio settings';
 
 function problem(text) {
@@ -11,7 +11,7 @@ function problem(text) {
 }
 function broken(text) {
   console.error(text);
-  open.disabled = online.disabled = true;
+  open.disabled = true;
   open.textContent = 'Stopped';
   problem('Something went wrong and the program stopped. Reload the page to start again. ' + text.split('\n')[0]);
 }
@@ -39,7 +39,7 @@ function hear(m, from) {
     case 'died': console.error(m.text); return from.terminate();
     case 'broken': return broken(m.text);
     case 'memory': memory = m.memory; return;
-    case 'ready': listen(); controllers(); open.disabled = false; open.textContent = 'Open your RuneScape folder (fast)'; online.disabled = false; archive('look'); return;
+    case 'ready': listen(); controllers(); open.disabled = false; open.textContent = 'Open your RuneScape folder'; return;
     case 'readers': { const files = picks.shift(); return m.readers.forEach((picked) => work({ what: 'reader', picked, files })); };
     case 'log': return console.log(m.text);
     case 'cursor': view.style.cursor = m.name; return;
@@ -80,73 +80,6 @@ function use(name, all) {
   app.postMessage({ what: 'picked', name, names: all.map((f) => f.name), sizes: all.map((f) => f.size) });
 }
 open.onclick = () => folder.click();
-
-// ---------------------------------------------------------------- the archive
-
-// A whole cache of the OpenRS2 Archive, kept by the browser. See web/archive.js.
-const KEEP = 'Download the OpenRS2 cache (slow)';
-let have = null, loading = null;
-function archive(what) {
-  const w = new Worker('archive.js', { type: 'module' });
-  w.onmessage = ({ data }) => heard(data, w);
-  w.onerror = (e) => { w.terminate(); finish(); problem(e.message || 'a part of the page could not be loaded'); };
-  w.postMessage(what);
-  return w;
-}
-const stay = (e) => e.preventDefault();
-function finish() {
-  loading = null;
-  $('loading').hidden = true;
-  $('buttons').hidden = false;
-  removeEventListener('beforeunload', stay);
-}
-function show(saved) {
-  have = saved;
-  online.textContent = saved ? `Open the downloaded cache of ${saved.date} (fast)` : KEEP;
-  $('again').hidden = true;
-  $('wipe').hidden = !saved;
-}
-function heard(m, from) {
-  switch (m.what) {
-    case 'saved': return show(m.saved);
-    case 'newer': $('again').textContent = `Download the newer one of ${m.date} instead (slow)`; $('again').hidden = false; return;
-    case 'progress': {
-      const now = performance.now(), l = loading;
-      if (!l) return;
-      l.seen.push([now, m.done]);
-      if (l.seen.length > 60) l.seen.shift();
-      const [t, d] = l.seen[0], speed = ((m.done - d) / (now - t)) * 1000;
-      $('bar').value = m.done / m.size;
-      const left = speed > 0 ? Math.ceil((m.size - m.done) / speed / 60) : 0;
-      $('far').textContent = `${(m.done / 1e9).toFixed(1)} of ${(m.size / 1e9).toFixed(1)} GB` + (speed > 0 ? `, ${(speed / 1e6).toFixed(1)} MB/s, about ${left > 90 ? (left / 60).toFixed(1) + ' hours' : left + ' min'} left` : '');
-      return;
-    }
-    case 'done': from.terminate(); finish(); archive('look'); return void archive('open');
-    case 'failed': from.terminate(); finish(); archive('tidy'); return problem(`The download stopped: ${m.text.replace(/\.$/, '')}.`);
-    case 'problem': from.terminate(); return problem(`The downloaded cache: ${m.text}.`);
-    case 'files':
-      from.terminate();
-      // Held for as long as this page is open, so that no other tab removes the files.
-      navigator.locks.request('openrs2', { mode: 'shared' }, () => new Promise(() => {}));
-      return use(m.name, m.files);
-  }
-}
-async function fetchAll() {
-  $('problem').hidden = true;
-  $('buttons').hidden = true;
-  $('loading').hidden = false;
-  $('bar').removeAttribute('value');
-  $('far').textContent = 'Starting...';
-  addEventListener('beforeunload', stay);
-  const mine = (loading = { seen: [] });
-  // Otherwise some browsers allow less room, or throw it away when the disk gets full.
-  await navigator.storage?.persist?.().catch(() => {});
-  if (loading === mine) mine.worker = archive('download');
-}
-online.onclick = () => (have ? void archive('open') : fetchAll());
-$('again').onclick = fetchAll;
-$('wipe').onclick = () => { if (confirm('Delete the downloaded cache? Getting it back means the whole download again.')) archive('wipe'); };
-$('stop').onclick = () => { loading?.worker?.terminate(); finish(); archive('tidy'); };
 
 // ---------------------------------------------------------- mouse and keyboard
 

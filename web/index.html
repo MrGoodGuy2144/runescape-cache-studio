@@ -12,16 +12,13 @@
   #start img { width: 72px; height: 72px }
   h1 { color: #dea53c; font-size: 1.7rem; margin: .5rem 0 }
   button { font: inherit; font-weight: 600; padding: .65rem 1.3rem; border: 0; border-radius: 8px; background: #dea53c; color: #1c1505; cursor: pointer }
-  .second { background: #343a45; color: #dedee2 }
-  .second:hover { background: #434a57 }
-  button:hover:not(.second) { background: #ecb958 }
+  button:hover { background: #ecb958 }
   button:focus-visible { outline: 3px solid #fff }
   button:disabled { opacity: .5; cursor: default }
   code { background: #2a2e36; padding: .1rem .35rem; border-radius: 4px; overflow-wrap: anywhere }
   a { color: #dea53c }
   .weak { color: #a0a3ab; font-size: .92rem }
   #problem { color: #ff8f80 }
-  progress { width: 100%; height: 1rem; accent-color: #dea53c }
   [hidden] { display: none !important }
 </style>
 <canvas id="view" tabindex="0" aria-label="RuneScape Cache Studio"></canvas>
@@ -29,25 +26,15 @@
   <img src="icon.png" alt="">
   <h1>RuneScape Cache Studio</h1>
   <p>Look through the items, models, sprites and more in the files of RuneScape 3.</p>
-  <div id="buttons">
-    <p><button id="open" disabled>Loading...</button></p>
-    <p class="weak">Reads the game's folder on this computer and opens at once. Your files stay here: the page only reads them, and nothing is uploaded, even if the browser's own question calls it an upload.</p>
-    <p><button id="online" class="second" disabled>Download the OpenRS2 cache (slow)</button></p>
-    <p><button id="again" class="second" hidden></button> <button id="wipe" class="second" hidden>Delete it</button></p>
-    <p class="weak">Without the game: downloads a whole cache, about 26 GB, from the <a href="https://archive.openrs2.org" target="_blank" rel="noopener">OpenRS2 Archive</a> before the program starts. That takes half an hour on a fast connection and hours on a slow one, and about 16 GB of it stay in this browser, so the next visit is fast. The archive is run by volunteers and can be some days or weeks behind the game.</p>
-  </div>
-  <div id="loading" hidden>
-    <p>Downloading the whole cache from the OpenRS2 Archive. Keep this page open and the computer awake: a download that stops has to begin again.</p>
-    <progress id="bar" max="1"></progress>
-    <p id="far" role="status"></p>
-    <p><button id="stop" class="second">Stop</button></p>
-  </div>
+  <p><button id="open" disabled>Loading...</button></p>
   <p id="problem" role="alert" hidden></p>
-  <p class="weak">Single files your game has not downloaded yet also come from that archive when you open something that needs them; the settings can turn that off.</p>
+  <p class="weak">Your files stay on this computer: the page only reads them, and nothing is uploaded, even if the browser's own question calls it an upload.</p>
+  <p class="weak">The game does not keep everything on your computer, above all most of its music and sounds. When you open something that is missing, only those files are downloaded from the <a href="https://archive.openrs2.org" target="_blank" rel="noopener">OpenRS2 Archive</a>. The settings can turn that off.</p>
   <p class="weak">Where the folder usually is:<br>
     Windows: <code>C:\ProgramData\Jagex\RuneScape</code><br>
     Linux: <code>~/Jagex/RuneScape</code><br>
     macOS: <code>~/Library/Application Support/Jagex/RuneScape</code></p>
+  <p class="weak"><a href="https://github.com/MrGoodGuy2144/runescape-cache-studio" target="_blank" rel="noopener">RuneScape Cache Studio on GitHub</a>, also as a program for Windows, macOS and Linux.</p>
   <p class="weak">Not made by or connected to Jagex.</p>
 </div></main>
 <input id="folder" type="file" webkitdirectory multiple hidden>

@@ -274,66 +274,9 @@ impl Source for WebSource {
         self.one(index)?.ids().map(Some)
     }
 }
-/// A whole cache of the archive, as web/archive.js keeps it.
-pub struct Packs {
-    name: String,
-    /// Of each index: its file, and length and place of what is in it.
-    all: HashMap<u8, (OneFile, HashMap<u32, (usize, u64)>)>,
-}
-impl Packs {
-    fn open(all: Arc<Picked>) -> Result<Self> {
-        let number = |name: &str| all.files.iter().position(|f| f.0 == name).map(|n| OneFile { all: all.clone(), number: n as u32 });
-        let mut packs = HashMap::new();
-        for i in 0..=255u8 {
-            let (Some(pack), Some(list)) = (number(&format!("{i}.pack")), number(&format!("{i}.list"))) else { continue };
-            let d = list.read_at(0, list.size() as usize)?;
-            let one = |r: &[u8; 16]| {
-                let [a, b, c, d] = [0, 4, 8, 12].map(|k| [r[k], r[k + 1], r[k + 2], r[k + 3]]);
-                let at = f64::from_bits(u64::from(u32::from_le_bytes(d)) << 32 | u64::from(u32::from_le_bytes(c)));
-                (u32::from_le_bytes(a), (u32::from_le_bytes(b) as usize, at as u64))
-            };
-            packs.insert(i, (pack, d.as_chunks::<16>().0.iter().map(one).collect()));
-        }
-        anyhow::ensure!(packs.contains_key(&255), "the downloaded cache is damaged. Delete it on the start page and download it again");
-        Ok(Self { name: all.name.clone(), all: packs })
-    }
-    fn read(&self, index: u8, id: u32) -> Result<Option<Vec<u8>>> {
-        let Some((pack, list)) = self.all.get(&index) else { return Ok(None) };
-        list.get(&id).map(|(len, at)| pack.read_at(*at, *len)).transpose()
-    }
-}
-impl Source for Packs {
-    fn label(&self) -> String {
-        self.name.clone()
-    }
-    fn nxt_layout(&self) -> bool {
-        false
-    }
-    fn indexes(&self) -> Result<Vec<u8>> {
-        let mut v: Vec<u8> = self.all[&255].1.keys().filter(|i| **i < 255).map(|i| *i as u8).collect();
-        v.sort_unstable();
-        Ok(v)
-    }
-    fn table(&self, index: u8) -> Result<Vec<u8>> {
-        self.read(255, index as u32)?.ok_or_else(|| anyhow!("index {index} is not in this cache"))
-    }
-    fn file(&self, index: u8, id: u32, info: Option<&crate::core::FileInfo>) -> Result<Option<Vec<u8>>> {
-        let d = self.read(index, id)?;
-        if let (Some(d), Some(i)) = (&d, info) {
-            anyhow::ensure!(crc32fast::hash(d) == i.crc, "file {index}/{id} was damaged while it was downloaded");
-        }
-        Ok(d)
-    }
-    fn present(&self, index: u8) -> Result<Option<BTreeSet<u32>>> {
-        Ok(Some(self.all.get(&index).map(|p| p.1.keys().copied().collect()).unwrap_or_default()))
-    }
-}
-/// What was picked: the folder of the game, or a downloaded cache.
+/// The folder that was picked.
 pub fn open() -> Result<Arc<dyn Source>> {
     let all = PICKED.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| anyhow!("no folder is open"))?;
-    if all.files.iter().any(|f| f.0 == "255.pack") {
-        return Ok(Arc::new(Packs::open(all)?));
-    }
     Ok(Arc::new(WebSource::open(all)?))
 }
 /// The name of the open folder.
@@ -374,7 +317,7 @@ const ARCHIVE: &str = "https://archive.openrs2.org/caches";
 const REQUESTS: usize = 16;
 
 /// Single files that are not here, from the newest complete cache of the OpenRS2 Archive, which
-/// answers other sites, unlike Jagex. (web/archive.js downloads whole caches.)
+/// answers other sites, unlike Jagex.
 /// What was fetched is kept by the browser for as long as the archive allows (a day).
 pub struct LiveSource {
     /// Which cache, and the checksum of each list of files (None when there is no such index).
