@@ -697,7 +697,7 @@ mod tests {
         let l = outfit::Look::default();
         let p = parts_of(&c, &Source::Person(Box::new(l.clone()))).unwrap();
         assert!(p.len() == 1 && forge(&c, &Forged { parts: p, ..Default::default() }).unwrap().triangles() > 500);
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         shape(&c, &Shape::Thing(Source::Person(Box::new(l)))).unwrap();
         println!("a person again takes {:?}", t.elapsed());
         // Torva platebody.

@@ -286,10 +286,10 @@ mod tests {
     fn ways_in_the_world() {
         let c = Clip::new(world());
         let go = |level: u8, from: [i32; 2], to: [i32; 2], how: Going| {
-            let first = std::time::Instant::now();
+            let first = crate::sys::Instant::now();
             find(&c, level, from, to, how);
             let first = first.elapsed();
-            let t = std::time::Instant::now();
+            let t = crate::sys::Instant::now();
             let way = find(&c, level, from, to, how);
             println!("{from:?} to {to:?} on {level}, {how:?}: {:?} steps, {first:?} first, then {:?}", way.as_ref().map(|w| w.len()), t.elapsed());
             way

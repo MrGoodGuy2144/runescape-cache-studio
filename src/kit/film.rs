@@ -12,8 +12,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime};
+use crate::sys::thread::JoinHandle;
+use crate::sys::Instant;
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -116,7 +117,7 @@ impl Unfinished {
         ensure!(dir.is_dir(), "the folder {} does not exist", dir.display());
         ensure!(beside.file_name().is_some() && !beside.is_dir(), "{} is a folder", beside.display());
         loop {
-            let p = dir.join(format!("film-{}-{}.part", std::process::id(), COUNT.fetch_add(1, SeqCst)));
+            let p = dir.join(format!("film-{}-{}.part", crate::sys::pid(), COUNT.fetch_add(1, SeqCst)));
             match File::create_new(&p) {
                 Ok(_) => return Ok(Self(p)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -160,7 +161,7 @@ impl Writer {
         let (queue, pictures) = sync_channel(WAITING);
         let shared = Arc::new(Shared::default());
         let (s, to, name) = (shared.clone(), to.to_path_buf(), part.0.clone());
-        let thread = std::thread::Builder::new().name("film".into()).spawn(move || {
+        let thread = crate::sys::thread::Builder::new().name("film".into()).spawn(move || {
             match &program {
                 Some(p) => mp4(p, how, &pictures, &part.0, &s)?,
                 None => gif(how, frames, &pictures, &part.0, &s)?,
@@ -307,7 +308,7 @@ impl Said {
     fn by(mut from: impl Read + Send + 'static) -> Self {
         let text = Arc::new(Mutex::new(vec![]));
         let to = text.clone();
-        Self(text, std::thread::spawn(move || {
+        Self(text, crate::sys::thread::spawn(move || {
             let mut b = [0; 4096];
             while let Ok(n @ 1..) = from.read(&mut b) {
                 let mut t = lock(&to);
@@ -453,7 +454,7 @@ mod tests {
     struct Dir(PathBuf);
     impl Dir {
         fn new(name: &str) -> Self {
-            let d = std::env::temp_dir().join(format!("rsct-film-{}-{name}", std::process::id()));
+            let d = std::env::temp_dir().join(format!("rsct-film-{}-{name}", crate::sys::pid()));
             std::fs::create_dir_all(&d).unwrap();
             Self(d)
         }

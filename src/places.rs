@@ -156,7 +156,7 @@ mod tests {
     fn in_the_world() {
         let dir = std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE");
         let c = Cache::new(crate::source::open_dir(std::path::Path::new(&dir)).unwrap(), None);
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         let p = Places::new(&c).unwrap();
         println!("{} people of the game, {} names, {} ms", p.people.len(), p.towns.len(), t.elapsed().as_millis());
         let squares = &c.table(idx::MAPS).unwrap().files;

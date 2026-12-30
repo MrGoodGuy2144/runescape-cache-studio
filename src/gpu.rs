@@ -8,7 +8,7 @@ use crate::raster::{Camera, MipMap, Scene, Surface};
 use anyhow::{Result, anyhow, bail};
 use eframe::glow::{self, Context, HasContext, PixelUnpackData};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod street;
@@ -59,6 +59,32 @@ impl Frame {
     }
 }
 
+/// The longest side of a picture on the card. Some browsers allow little, to hide which card it is.
+static SIDE: AtomicUsize = AtomicUsize::new(16384);
+pub fn side() -> usize {
+    SIDE.load(Ordering::Relaxed)
+}
+/// The same shape, small enough for the card.
+pub fn within(size: [usize; 2]) -> [usize; 2] {
+    fit_into(size, side())
+}
+fn fit_into(size: [usize; 2], most: usize) -> [usize; 2] {
+    let long = size[0].max(size[1]);
+    if long <= most { size } else { size.map(|v| (v * most / long).max(1)) }
+}
+/// Sides of a sky that is too fine for the card are made smaller.
+fn face(f: &crate::image2d::Img) -> std::borrow::Cow<'_, crate::image2d::Img> {
+    if f.w.max(f.h) > side() { std::borrow::Cow::Owned(f.clone().shrink_to(side())) } else { std::borrow::Cow::Borrowed(f) }
+}
+
+/// The framebuffer in use. In a browser that is always the screen, and asking would panic.
+unsafe fn bound(gl: &Context) -> Option<glow::Framebuffer> {
+    if crate::sys::WEB {
+        return None;
+    }
+    unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) }
+}
+
 /// The card, shared by all 3D views of the window.
 #[derive(Default)]
 pub struct Gpu {
@@ -69,6 +95,8 @@ impl Gpu {
     /// Nothing when this card or its driver cannot do it, or only pretends to be a card.
     pub fn new(gl: &Context) -> Option<Self> {
         let v = gl.version();
+        let most = unsafe { gl.get_parameter_i32(glow::MAX_RENDERBUFFER_SIZE).min(gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE)) };
+        SIDE.store(most.max(1024) as usize, Ordering::Relaxed);
         let new = if v.is_embedded { v.major >= 3 } else { (v.major, v.minor) >= (3, 3) };
         let name = unsafe { gl.get_parameter_string(glow::RENDERER) }.to_lowercase();
         let software = ["llvmpipe", "softpipe", "swrast", "swiftshader", "software", "gdi generic", "basic render"].iter().any(|n| name.contains(n));
@@ -81,7 +109,7 @@ impl Gpu {
     /// Draws into the framebuffer that is bound, at x, y, width and height from below.
     pub fn paint(&self, gl: &Context, f: &Arc<Frame>, place: [i32; 4]) {
         if let Err(e) = self.try_paint(gl, f, place) {
-            eprintln!("The graphics card cannot draw the 3D view, going on without it: {e}");
+            crate::sys::complain(&format!("The graphics card cannot draw the 3D view, going on without it: {e}"));
             self.broken.store(true, Ordering::Relaxed);
         }
     }
@@ -92,7 +120,7 @@ impl Gpu {
                 *s = Some(State::new(gl)?);
             }
             let s = s.as_mut().ok_or_else(|| anyhow!("not ready"))?;
-            let into = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
+            let into = bound(gl);
             let scissor = gl.is_enabled(glow::SCISSOR_TEST);
             gl.disable(glow::SCISSOR_TEST);
             let mut done = Ok(());
@@ -272,7 +300,16 @@ unsafe fn upload<'a>(gl: &Context, levels: impl Iterator<Item = (usize, usize, s
         let t = gl.create_texture().map_err(|e| anyhow!(e))?;
         gl.bind_texture(glow::TEXTURE_2D, Some(t));
         let mut last = 0;
-        for (i, (w, h, px)) in levels.enumerate() {
+        // Without the finest ones when they are too large for this card.
+        let mut levels = levels.peekable();
+        let mut first = levels.next();
+        while let Some((w, h, _)) = &first
+            && (*w).max(*h) > side()
+            && levels.peek().is_some()
+        {
+            first = levels.next();
+        }
+        for (i, (w, h, px)) in first.into_iter().chain(levels).enumerate() {
             gl.tex_image_2d(glow::TEXTURE_2D, i as i32, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, PixelUnpackData::Slice(Some(&px)));
             last = i as i32;
         }
@@ -295,6 +332,7 @@ unsafe fn cube(gl: &Context, faces: &[crate::image2d::Img; 6]) -> Result<Tex> {
 }
 /// One of the sides.
 unsafe fn cube_side(gl: &Context, t: Tex, i: usize, f: &crate::image2d::Img) {
+    let f = face(f);
     unsafe {
         gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(t));
         gl.tex_sub_image_3d(glow::TEXTURE_2D_ARRAY, 0, 0, 0, i as i32, f.w as i32, f.h as i32, 1, glow::RGBA, glow::UNSIGNED_BYTE, PixelUnpackData::Slice(Some(&f.px)));
@@ -302,10 +340,11 @@ unsafe fn cube_side(gl: &Context, t: Tex, i: usize, f: &crate::image2d::Img) {
 }
 /// Room for them.
 unsafe fn cube_room(gl: &Context, faces: &[crate::image2d::Img; 6]) -> Result<Tex> {
+    let one = face(&faces[0]);
     unsafe {
         let t = gl.create_texture().map_err(|e| anyhow!(e))?;
         gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(t));
-        gl.tex_image_3d(glow::TEXTURE_2D_ARRAY, 0, glow::RGBA8 as i32, faces[0].w as i32, faces[0].h as i32, 6, 0, glow::RGBA, glow::UNSIGNED_BYTE, PixelUnpackData::Slice(None));
+        gl.tex_image_3d(glow::TEXTURE_2D_ARRAY, 0, glow::RGBA8 as i32, one.w as i32, one.h as i32, 6, 0, glow::RGBA, glow::UNSIGNED_BYTE, PixelUnpackData::Slice(None));
         for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
             gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, k, v as i32);
         }
@@ -797,6 +836,13 @@ mod tests {
     use crate::model::{Material, Model, Part, Vertex};
     use crate::particles::Face;
     /// Solid, cut-out and see-through parts, floor and particles look as in `raster`.
+    #[test]
+    fn small_cards_get_small_pictures() {
+        assert_eq!(fit_into([1920, 1080], 16384), [1920, 1080]);
+        assert_eq!(fit_into([2048, 2048], 2048), [2048, 2048]);
+        assert_eq!(fit_into([3200, 1800], 2048), [2048, 1152]);
+        assert_eq!(fit_into([1, 5000], 2048), [1, 2048]);
+    }
     #[test]
     fn same_as_the_processor() {
         const N: usize = 200;

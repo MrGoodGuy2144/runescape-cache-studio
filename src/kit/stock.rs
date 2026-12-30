@@ -199,7 +199,7 @@ impl Shared {
         while s.threads < HANDS.min(s.jobs.len() + s.hands.len()) {
             s.threads += 1;
             let shared = self.clone();
-            std::thread::spawn(move || shared.work());
+            crate::sys::thread::spawn(move || shared.work());
         }
     }
     fn work(self: Arc<Self>) {
@@ -903,7 +903,8 @@ mod tests {
         use crate::kit::Stage;
         use crate::kit::play::Shown;
         use crate::world::{Show, TILE, horizon};
-        use std::time::{Duration, Instant};
+        use crate::sys::Instant;
+use std::time::Duration;
 
         const SIZE: [usize; 2] = [1280, 720];
         fn open() -> Arc<World> {

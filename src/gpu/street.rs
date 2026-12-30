@@ -12,7 +12,8 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use crate::sys::Instant;
+use std::time::Duration;
 
 /// Something with a place and a pose of its own: see `kit`.
 #[derive(Clone)]
@@ -127,7 +128,7 @@ impl Street {
         }
         drop(known);
         if let Err(e) = done {
-            eprintln!("The graphics card cannot draw the world: {e}");
+            crate::sys::complain(&format!("The graphics card cannot draw the world: {e}"));
             self.broken.store(true, Ordering::Relaxed);
         }
     }
@@ -139,7 +140,7 @@ impl Street {
                 *s = Some(State::new(gl)?);
             }
             let s = s.as_mut().ok_or_else(|| anyhow!("not ready"))?;
-            let into = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
+            let into = super::bound(gl);
             let scissor = gl.is_enabled(glow::SCISSOR_TEST);
             gl.disable(glow::SCISSOR_TEST);
             let mut done = s.draw(gl, l, Instant::now() + patience);
@@ -320,7 +321,9 @@ struct Shadow {
 /// Seconds until the card forgets what no actor and no particle shows any more.
 const LATER: u64 = 20;
 /// Pixels along a side of the picture of the shadows, and how far they reach.
-const DARK: i32 = 4096;
+fn dark() -> i32 {
+    super::side().min(4096) as i32
+}
 /// Small plants are left out behind this.
 const DETAIL: f32 = TILE * 80.0;
 pub const REACH: f32 = TILE * 28.0;
@@ -344,7 +347,7 @@ unsafe fn depths(gl: &Context) -> Result<(glow::Framebuffer, Tex)> {
         let (frame, texture) = (gl.create_framebuffer().map_err(|e| anyhow!(e))?, gl.create_texture().map_err(|e| anyhow!(e))?);
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, DARK, DARK, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, PixelUnpackData::Slice(None));
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, dark(), dark(), 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, PixelUnpackData::Slice(None));
         for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE), (glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE), (glow::TEXTURE_COMPARE_FUNC, glow::LEQUAL)] {
             gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
         }
@@ -494,7 +497,7 @@ impl State {
             Ok(Self {
                 home: home(gl),
                 due: Default::default(),
-                model: Program::new(gl, &[BEND, VERTEX].concat(), MODEL, &inputs, &["eye", "ahead", "right", "up", "lens", "range", "sun", "around", "way", "fog", "reach", "textured", "tinted", "see_through", "cutoff", "cover", "kind", "seconds", "tex", "dark", "s0", "s1", "s2", "shaded", "glow", "light", "f0", "f1", "f2", "wide", "darker", "skeletons", "own", "from", "half"])?,
+                model: Program::new(gl, &[BEND, VERTEX].concat(), MODEL, &inputs, &["eye", "ahead", "right", "up", "lens", "range", "sun", "around", "way", "fog", "reach", "textured", "tinted", "see_through", "cutoff", "cover", "kind", "seconds", "tex", "dark", "s0", "s1", "s2", "shaded", "glow", "light", "f0", "f1", "f2", "wide", "darker", "skeletons", "own", "from", "portion"])?,
                 dark: Program::new(gl, &[BEND, DARK_VERTEX].concat(), DARK_PIXEL, &inputs, &["s0", "s1", "s2", "tex", "cutoff", "skeletons"])?,
                 dots: Program::new(gl, DOTS_VERTEX, DOTS, &["p", "x", "y", "tile", "tint", "level"], &["eye", "ahead", "right", "up", "lens", "range", "reach", "fog", "textured", "glow", "tex", "solid"])?,
                 dot_vao: gl.create_vertex_array().map_err(|e| anyhow!(e))?,
@@ -588,7 +591,7 @@ impl State {
         let old = std::mem::replace(&mut self.blocks, all().cloned().collect());
         // Clearing away a whole square takes a while as well.
         if old.iter().any(|b| Arc::strong_count(b) == 1) {
-            std::thread::spawn(move || drop(old));
+            crate::sys::thread::spawn(move || drop(old));
         }
     }
     /// Takes some of what is no longer needed from the card.
@@ -827,7 +830,7 @@ impl State {
             let copy = |from, into| {
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(from));
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(into));
-                gl.blit_framebuffer(0, 0, DARK, DARK, 0, 0, DARK, DARK, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+                gl.blit_framebuffer(0, 0, dark(), dark(), 0, 0, dark(), dark(), glow::DEPTH_BUFFER_BIT, glow::NEAREST);
             };
             // Something begins to move in a picture that was still until now.
             if s.still.is_none() {
@@ -856,7 +859,7 @@ impl State {
         unsafe {
             let firsts = self.places(gl, many);
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(into));
-            gl.viewport(0, 0, DARK, DARK);
+            gl.viewport(0, 0, dark(), dark());
             gl.depth_mask(true);
             if new {
                 gl.clear_depth_f32(1.0);
@@ -874,6 +877,8 @@ impl State {
             gl.uniform_1_i32(p.at("tex"), 0);
             gl.uniform_1_i32(p.at("skeletons"), 3);
             gl.active_texture(glow::TEXTURE0);
+            // A new picture of depths is still bound here, and browsers refuse to draw into what could be read.
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.white));
             for (m, first, n) in meshes.iter().map(|m| (*m, None, 1)).chain(many.iter().zip(&firsts).map(|(m, f)| (&m.form.mesh, Some(*f), m.mats.len()))) {
                 if !self.take(gl, m, first) {
                     continue;
@@ -1031,7 +1036,7 @@ impl State {
             // `half` is 1 for what is mostly solid, 2 for the rest, and 0 for all.
             let run = |list: &[&Draw], hows: &[How], half: i32| {
                 let p = &self.model;
-                gl.uniform_1_i32(p.at("half"), half);
+                gl.uniform_1_i32(p.at("portion"), half);
                 for Draw { mesh, first, count: n, light, .. } in list.iter().copied() {
                     if !mesh.patches.iter().any(|q| hows.contains(&q.how)) || !self.take(gl, mesh, *first) {
                         continue;
@@ -1303,7 +1308,7 @@ const MODEL: &str = "
 in vec2 at; in vec4 tint; in vec3 side; in vec3 place; in vec3 shadow; in vec3 wider; in float ground;
 uniform sampler2D tex; uniform highp sampler2DShadow dark, darker; uniform int wide;
 uniform float tinted; uniform int glow, textured, see_through, cover, kind, shaded, light; uniform float cutoff, seconds;
-uniform vec3 sun, around, fog, own; uniform vec2 reach; uniform int half; flat in vec3 beam;
+uniform vec3 sun, around, fog, own; uniform vec2 reach; uniform int portion; flat in vec3 beam;
 out vec4 result;
 float soft(highp sampler2DShadow map, vec3 at) {
     vec3 p = at * 0.5 + 0.5;
@@ -1357,7 +1362,7 @@ void main() {
         return;
     }
     if (kind == 4 || kind == 0 && cover == 0) c.a = 1.0;
-    if (half > 0 && (half == 1) != (c.a > 0.5)) discard;
+    if (portion > 0 && (portion == 1) != (c.a > 0.5)) discard;
     if (c.a < 0.004) discard;
     vec3 n = normalize(side + vec3(0.0, 1e-5, 0.0));
     // Turned over only when the back of the triangle is seen: the smooth normal alone also points away
@@ -1373,8 +1378,8 @@ void main() {
     // Added up as real light, then brought back to what a screen shows.
     // Older things say how bright they are in the shade, from 64 up.
     float shade = pow(1.0 + max(-ground, 0.0) * 127.0 / 64.0, 2.2 * (textured == 1 ? tinted : 0.0));
-    vec3 light = (vec3(0.5) + around) * own.y * shade * (0.85 + 0.25 * n.y) + sun * own.z * 2.3 * d * (d > 0.0 ? lit() : 0.0);
-    vec3 col = pow(clamp(c.rgb, 0.0, 1.0), vec3(2.2)) * light;
+    vec3 lamp = (vec3(0.5) + around) * own.y * shade * (0.85 + 0.25 * n.y) + sun * own.z * 2.3 * d * (d > 0.0 ? lit() : 0.0);
+    vec3 col = pow(clamp(c.rgb, 0.0, 1.0), vec3(2.2)) * lamp;
     col = col * (1.0 + col / 6.0) / (1.0 + col * 0.8);
     col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
     // The game shows the ground, walls, wood and the like in richer and slightly deeper colours than their textures have.

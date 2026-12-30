@@ -1143,25 +1143,27 @@ impl Cache {
         // Missing pieces come over the network one by one, so ask for several at a time.
         let next = AtomicUsize::new(0);
         let out: Vec<Mutex<Option<Result<Vec<u8>>>>> = chunks.iter().map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|s| {
-            for _ in 0..chunks.len().min(8) {
-                s.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Relaxed);
-                        let Some(c) = chunks.get(i) else { break };
-                        let r = match c {
-                            Chunk::Here(d) => Ok(d.clone()),
-                            Chunk::File(f) => self.file(index, *f),
-                        };
-                        let failed = r.is_err();
-                        *lock(&out[i]) = Some(r);
-                        if failed {
-                            next.store(chunks.len(), Relaxed);
-                        }
-                    }
-                });
+        let work = || {
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(c) = chunks.get(i) else { break };
+                let r = match c {
+                    Chunk::Here(d) => Ok(d.clone()),
+                    Chunk::File(f) => self.file(index, *f),
+                };
+                let failed = r.is_err();
+                *lock(&out[i]) = Some(r);
+                if failed {
+                    next.store(chunks.len(), Relaxed);
+                }
             }
-        });
+        };
+        if crate::sys::WEB {
+            // Nothing is downloaded there.
+            work();
+        } else {
+            std::thread::scope(|s| (0..chunks.len().min(8)).for_each(|_| drop(s.spawn(work))));
+        }
         let mut parts = Vec::with_capacity(out.len());
         let mut skipped = false;
         for m in out {

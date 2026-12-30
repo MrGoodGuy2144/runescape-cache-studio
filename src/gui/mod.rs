@@ -138,6 +138,10 @@ impl Page {
             p => Arc::new(c.index_rows(p.index())?),
         })
     }
+    /// Works with folders, which a browser does not have.
+    fn desktop_only(self) -> bool {
+        crate::sys::WEB && matches!(self, Page::Compare | Page::Export)
+    }
     fn is_grid(self) -> bool {
         matches!(self, Page::Models | Page::Sprites | Page::Textures)
     }
@@ -260,9 +264,12 @@ impl Settings {
         Self::load_from(&Self::path())
     }
     fn load_from(path: &std::path::Path) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let (d, _) = (crate::sys::web::stored().unwrap_or_else(|| "{}".into()).into_bytes(), path);
+        #[cfg(not(target_arch = "wasm32"))]
         let Ok(d) = std::fs::read(path) else { return Self::default() };
         let (s, whole) = Self::read(&d);
-        if !whole {
+        if !whole && !crate::sys::WEB {
             // Nothing is lost for good: the file stays under another name.
             let old = path.with_file_name(format!("settings unreadable {}.json", crate::history::stamp()));
             if write_safely(&old, &d).is_ok() {
@@ -349,17 +356,17 @@ struct Job {
     progress: Arc<Progress>,
     is_export: bool,
     /// The part it is at, and since when.
-    part: (String, std::time::Instant),
+    part: (String, crate::sys::Instant),
 }
 /// A single file on its way to the disk.
 struct Saving {
     name: String,
     progress: Arc<Progress>,
     /// When a place was chosen and the work began.
-    since: Arc<std::sync::OnceLock<std::time::Instant>>,
+    since: Arc<std::sync::OnceLock<crate::sys::Instant>>,
 }
 /// A bar with the share that is done, and how long the rest will take.
-fn bar(ui: &mut egui::Ui, done: usize, total: usize, unit: &str, since: std::time::Instant) {
+fn bar(ui: &mut egui::Ui, done: usize, total: usize, unit: &str, since: crate::sys::Instant) {
     let (k, spent) = (done as f32 / total.max(1) as f32, since.elapsed().as_secs_f32());
     let mut text = format!("{:.0} %   {done} of {total}{unit}", (k * 100.0).floor());
     // The first moments say little.
@@ -490,6 +497,25 @@ fn style(ctx: &egui::Context, light: bool) {
     });
 }
 
+#[cfg(target_arch = "wasm32")]
+impl App {
+    pub fn on_the_web(ctx: &egui::Context, gl: &eframe::glow::Context) -> Self {
+        let mut s = Settings::load();
+        (s.live, s.cache) = (false, None);
+        let mut app = Self::new(ctx, s, true);
+        app.card = crate::gpu::Gpu::new(gl).map(Arc::new);
+        app
+    }
+    pub fn controller(&self, axes: [f32; 6], held: u32, pressed: u32, sony: bool) {
+        self.pad.from_page(&self.ctx, axes, held, pressed, sony);
+    }
+    /// Another folder is open now.
+    pub fn picked(&mut self) {
+        self.found = find_caches();
+        self.settings.cache = None;
+        self.open_cache();
+    }
+}
 impl App {
     pub fn new(ctx: &egui::Context, mut settings: Settings, persist: bool) -> Self {
         settings.around.renew();
@@ -520,7 +546,7 @@ impl App {
             player: Player::default(),
             now: None,
             loading: None,
-            playlist_seed: 0x9e37_79b9_7f4a_7c15 ^ std::process::id() as u64,
+            playlist_seed: 0x9e37_79b9_7f4a_7c15 ^ crate::sys::pid() as u64,
             job: None,
             job_task: None,
             save_task: None,
@@ -747,7 +773,7 @@ impl App {
                     self.thumbs = Some(work::thumbs(&ctx, c.clone()));
                     self.stage = Default::default();
                     self.cache = Some(c.clone());
-                    if self.persist && self.settings.remember && !self.settings.live {
+                    if self.persist && !crate::sys::WEB && self.settings.remember && !self.settings.live {
                         self.remember(&c, data_dir().join("snapshots"));
                     }
                     self.info_task = Some(Task::new(&ctx, move || {
@@ -894,6 +920,11 @@ impl App {
         }
         if self.persist && self.settings != self.saved && !ctx.input(|i| i.pointer.any_down()) {
             self.saved = self.settings.clone();
+            #[cfg(target_arch = "wasm32")]
+            if let Ok(s) = serde_json::to_string(&self.settings) {
+                crate::sys::web::store(&s);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let Err(e) = serde_json::to_vec_pretty(&self.settings).map_err(anyhow::Error::from).and_then(|d| write_safely(&Settings::path(), &d)) {
                 self.say(format!("Settings could not be saved: {e:#}"), true);
             }
@@ -948,13 +979,13 @@ impl App {
         let (progress, since) = (Arc::new(Progress::default()), Arc::new(std::sync::OnceLock::new()));
         self.saving = Some(Saving { name: name.clone(), progress: progress.clone(), since: since.clone() });
         self.save_task = Some(work::dialog(&self.ctx, move || {
-            let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else { return Ok(None) };
-            since.get_or_init(std::time::Instant::now);
+            let Some(path) = crate::sys::dialog::save(&name, None) else { return Ok(None) };
+            since.get_or_init(crate::sys::Instant::now);
             let data = make(&progress)?;
             if progress.cancel.load(Relaxed) {
                 return Err(anyhow!("stopped"));
             }
-            write_file(&path, &data)?;
+            crate::sys::save(&path, &data)?;
             Ok(Some(path))
         }));
     }
@@ -965,7 +996,7 @@ impl App {
         c.download.store(self.export.download, Relaxed);
         let p = Arc::new(Progress::default());
         let q = p.clone();
-        self.job = Some(Job { title, progress: p, is_export: true, part: (String::new(), std::time::Instant::now()) });
+        self.job = Some(Job { title, progress: p, is_export: true, part: (String::new(), crate::sys::Instant::now()) });
         self.job_task = Some(Task::new(&self.ctx, move || crate::export::run_all(&c, steps, &dir, &q)));
     }
 
@@ -980,7 +1011,7 @@ impl App {
             self.scene_leave();
         }
         let walks = matches!(self.page, Page::Map | Page::Scenes);
-        if walks && self.persist {
+        if walks && self.persist && !crate::sys::WEB {
             self.pad.start(&ctx);
         }
         self.pad.read(&ctx, walks);
@@ -1020,7 +1051,7 @@ impl App {
                     c.request_repaint();
                 } else {
                     // The driver had copies as well.
-                    std::thread::spawn(crate::world::give_back);
+                    crate::sys::thread::spawn(crate::world::give_back);
                 }
             });
             ctx.layer_painter(egui::LayerId::background()).add(egui::PaintCallback { rect: ctx.content_rect(), callback: std::sync::Arc::new(callback) });
@@ -1146,7 +1177,7 @@ impl App {
                             p.cancel.store(true, Relaxed);
                         }
                         let step = p.step.lock().unwrap().clone();
-                        let mut since = std::time::Instant::now();
+                        let mut since = crate::sys::Instant::now();
                         if let Some(j) = &mut self.job {
                             if j.part.0 != step {
                                 j.part = (step.clone(), since);
@@ -1237,6 +1268,7 @@ impl App {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.frame(ui);
@@ -1246,6 +1278,7 @@ impl eframe::App for App {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run(cache: Option<PathBuf>, live: bool) -> Result<()> {
     let mut s = Settings::load();
     if cache.is_some() {
@@ -1287,7 +1320,7 @@ mod tests {
         assert!(newer != good && Settings::read(newer.as_bytes()) == (s.clone(), false));
         assert!(Settings::read(b"\0\0\0\0") == (Settings::default(), false));
 
-        let dir = std::env::temp_dir().join(format!("rsct-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rsct-settings-{}", crate::sys::pid()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("settings.json");
         assert!(Settings::load_from(&file) == Settings::default() && !file.exists());

@@ -6,7 +6,8 @@ use anyhow::{Result, anyhow};
 use eframe::egui::{self, epaint};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use crate::sys::Instant;
+use std::time::Duration;
 
 pub struct Shot {
     pub page: String,
@@ -1520,7 +1521,7 @@ mod tests {
     fn whats_new() {
         let ctx = egui::Context::default();
         let dir: std::path::PathBuf = std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into();
-        let root = std::env::temp_dir().join(format!("rsct-news-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rsct-news-{}", crate::sys::pid()));
         crate::history::remember(&crate::history::tests::Older(crate::source::open_dir(&dir).unwrap()), &root).unwrap();
         let s = Settings { cache: Some(dir), download: false, volume: 0.0, ..Default::default() };
         let app = App::new(&ctx, s, false);
@@ -2019,7 +2020,7 @@ mod tests {
     #[ignore = "needs a game cache: set RSCT_CACHE"]
     fn favorites_and_export() {
         let ctx = egui::Context::default();
-        let out = std::env::temp_dir().join(format!("rsct-test-{}", std::process::id()));
+        let out = std::env::temp_dir().join(format!("rsct-test-{}", crate::sys::pid()));
         let s = Settings { cache: Some(std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE").into()), download: false, volume: 0.0, out: out.clone(), ..Default::default() };
         let app = App::new(&ctx, s, false);
         let mut h = Hand { ctx, app, begin: Instant::now() };

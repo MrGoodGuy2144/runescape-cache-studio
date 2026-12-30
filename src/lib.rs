@@ -1,3 +1,7 @@
+// In a browser under the same name, see web/eframe.
+#[cfg(target_arch = "wasm32")]
+extern crate eframe_stand_in as eframe;
+
 pub mod anim;
 pub mod audio;
 pub mod backdrop;
@@ -10,6 +14,7 @@ pub mod gui;
 pub mod history;
 pub mod image2d;
 pub mod interface;
+pub mod jcache;
 pub mod kit;
 pub mod map;
 pub mod model;
@@ -23,6 +28,7 @@ pub mod routes;
 pub mod schema;
 pub mod search;
 pub mod source;
+pub mod sys;
 pub mod stages;
 pub mod transmog;
 pub mod update;

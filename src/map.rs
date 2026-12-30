@@ -924,7 +924,7 @@ mod tests {
     fn whole_world() {
         let dir = std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE");
         let c = Arc::new(Cache::new(crate::source::open_dir(std::path::Path::new(&dir)).unwrap(), None));
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         let m = Map::new(c.clone()).unwrap();
         println!("{} squares, {} names and icons, {} areas, {} ms", m.squares.len(), m.labels.len(), m.areas.len(), t.elapsed().as_millis());
         assert!(m.squares.len() > 5000 && m.labels.len() > 1000 && m.areas.len() > 400);
@@ -947,14 +947,14 @@ mod tests {
         let fountain = &m.signs[&m.labels.iter().find(|l| l.what == 581).unwrap().what];
         assert!(fountain.looks.len() == 2 && fountain.sprite == m.signs[&fountain.looks[0]].sprite && fountain.sprite != m.signs[&fountain.looks[1]].sprite);
         // Every square can be read, and drawing one is quick.
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         let all: Vec<_> = m.squares.iter().copied().collect();
         let bad: Vec<_> = all.par_iter().filter(|s| m.read(**s).is_err()).collect();
         println!("read in {} ms", t.elapsed().as_millis());
         assert!(bad.is_empty(), "{} cannot be read: {:?}", bad.len(), &bad[..bad.len().min(5)]);
         for size in SIZES {
             m.draw((50, 50), 0, size).unwrap();
-            let t = std::time::Instant::now();
+            let t = crate::sys::Instant::now();
             let i = m.draw((50, 50), 0, size).unwrap();
             println!("{size} pixels: {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
             assert_eq!((i.w, i.h), (size, size));
@@ -963,7 +963,7 @@ mod tests {
         // The bank of Varrock is open to see, and so is where bank booths stand.
         assert!(m.labels.iter().any(|l| m.signs[&l.what].name == "Varrock" && (3150..3270).contains(&l.x) && (3370..3500).contains(&l.y)));
         let booth = c.list(Kind::Object).unwrap().iter().filter(|r| r.name == "Bank booth").map(|r| r.id).find(|id| m.places(&[*id]).len() > 3).expect("a bank booth");
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         let p = m.places(&[booth]);
         println!("{} bank booths {booth} in {} ms", p.len(), t.elapsed().as_millis());
         assert!(p.len() as u32 <= m.counts[&booth]);

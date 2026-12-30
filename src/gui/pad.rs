@@ -65,6 +65,23 @@ struct Shared {
     now: Mutex<Now>,
     awake: AtomicU8,
 }
+impl Shared {
+    fn put(&self, ctx: &egui::Context, mut now: Now, pressed: Vec<Button>) {
+        let awake = self.awake.load(Relaxed);
+        let wake = awake == ALL || awake == BUTTONS && !pressed.is_empty();
+        {
+            let mut n = self.now.lock().unwrap_or_else(|e| e.into_inner());
+            if awake != ASLEEP {
+                now.pressed = std::mem::take(&mut n.pressed);
+                now.pressed.extend(pressed);
+            }
+            *n = now;
+        }
+        if wake {
+            ctx.request_repaint();
+        }
+    }
+}
 #[derive(Default)]
 pub struct Pad {
     shared: Arc<Shared>,
@@ -78,8 +95,25 @@ impl Pad {
         if !std::mem::replace(&mut self.started, true) {
             let (shared, ctx) = (Arc::downgrade(&self.shared), ctx.clone());
             // Without one there is just no controller.
-            let _ = std::thread::Builder::new().name("controller".into()).spawn(move || listen(shared, ctx));
+            let _ = crate::sys::thread::Builder::new().name("controller".into()).spawn(move || listen(shared, ctx));
         }
+    }
+    /// What the page read from a controller, because only a page can: sticks (up is negative there),
+    /// triggers, and the buttons in the order of the "standard gamepad" of browsers, as bits.
+    #[cfg(target_arch = "wasm32")]
+    pub fn from_page(&self, ctx: &egui::Context, axes: [f32; 6], held: u32, pressed: u32, sony: bool) {
+        use Button::*;
+        const ORDER: [Button; 16] = [South, East, West, North, LeftTrigger, RightTrigger, LeftTrigger2, RightTrigger2, Select, Start, LeftThumb, RightThumb, DPadUp, DPadDown, DPadLeft, DPadRight];
+        let now = Now {
+            left: stick(axes[0], -axes[1]),
+            right: stick(axes[2], -axes[3]),
+            triggers: [axes[4], axes[5]].map(trigger),
+            fast: held >> 4 & 3 != 0,
+            sony,
+            pressed: vec![],
+        };
+        let pressed = ORDER.iter().enumerate().filter(|(i, _)| pressed >> i & 1 == 1).map(|x| *x.1).collect();
+        self.shared.put(ctx, now, pressed);
     }
     /// Once for every picture.
     pub fn read(&mut self, ctx: &egui::Context, all: bool) {
@@ -109,6 +143,11 @@ fn stick(x: f32, y: f32) -> [f32; 2] {
     [x * k, y * k]
 }
 
+/// They do not always rest at nothing.
+fn trigger(v: f32) -> f32 {
+    if v > 0.06 { v.min(1.0) } else { 0.0 }
+}
+
 fn listen(shared: std::sync::Weak<Shared>, ctx: egui::Context) {
     let Ok(mut g) = Gilrs::new() else { return };
     // The one used last. Some keyboards and mice call themselves controllers, and never move.
@@ -132,29 +171,17 @@ fn listen(shared: std::sync::Weak<Shared>, ctx: egui::Context) {
             }
             next = g.next_event();
         }
-        let awake = shared.awake.load(Relaxed);
         let mut now = Now::default();
         if let Some(p) = id.and_then(|i| g.connected_gamepad(i)) {
             let axis = |a| p.value(a);
             let pull = |b| p.button_data(b).map_or(0.0, |d| d.value()).clamp(0.0, 1.0);
             now.left = stick(axis(Axis::LeftStickX), axis(Axis::LeftStickY));
             now.right = stick(axis(Axis::RightStickX), axis(Axis::RightStickY));
-            now.triggers = [Button::LeftTrigger2, Button::RightTrigger2].map(|b| Some(pull(b)).filter(|v| *v > 0.06).unwrap_or(0.0));
+            now.triggers = [Button::LeftTrigger2, Button::RightTrigger2].map(|b| trigger(pull(b)));
             now.fast = p.is_pressed(Button::LeftTrigger) || p.is_pressed(Button::RightTrigger);
             now.sony = p.vendor_id() == Some(0x054c);
         }
-        let wake = awake == ALL || awake == BUTTONS && !pressed.is_empty();
-        {
-            let mut n = shared.now.lock().unwrap_or_else(|e| e.into_inner());
-            if awake != ASLEEP {
-                now.pressed = std::mem::take(&mut n.pressed);
-                now.pressed.extend(pressed);
-            }
-            *n = now;
-        }
-        if wake {
-            ctx.request_repaint();
-        }
+        shared.put(&ctx, now, pressed);
     }
 }
 

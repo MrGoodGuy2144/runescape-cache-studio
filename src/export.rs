@@ -102,6 +102,9 @@ pub fn sound_file(c: &Cache, index: u8, id: u32, title: &str, f: Sound) -> Resul
 const LEAST_FREE: u64 = 1_500_000_000;
 /// Free bytes on the disk that holds a folder, which need not exist yet.
 pub fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(target_arch = "wasm32")]
+    return Some(u64::MAX).filter(|_| dir.is_dir());
+    #[cfg(not(target_arch = "wasm32"))]
     dir.ancestors().find(|d| d.is_dir()).and_then(|d| fs4::available_space(d).ok())
 }
 
@@ -159,7 +162,7 @@ pub fn run(c: &Cache, what: What, ids: Option<Vec<u32>>, dir: &Path, p: &Progres
     // Shared by all kinds: go over the ids, count, collect errors, stop when asked.
     let each = |list: Vec<(u32, String)>, threads: usize, f: &(dyn Fn(u32, &str) -> Result<()> + Sync)| -> Result<()> {
         p.total.store(list.len(), Relaxed);
-        rayon::ThreadPoolBuilder::new().num_threads(threads).build()?.install(|| {
+        crate::sys::pool(rayon::ThreadPoolBuilder::new().num_threads(threads))?.install(|| {
             list.par_iter().for_each(|(id, name)| {
                 if p.cancel.load(Relaxed) {
                     return;
@@ -178,7 +181,7 @@ pub fn run(c: &Cache, what: What, ids: Option<Vec<u32>>, dir: &Path, p: &Progres
         Ok(())
     };
     let keep = |id: u32| ids.as_ref().is_none_or(|l| l.contains(&id));
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let cores = crate::sys::thread::available_parallelism().map_or(2, |n| n.get());
     let threads = (cores / 2).max(1);
     let listed = |index: u8| -> Result<Vec<(u32, String)>> {
         Ok(c.index_rows(index)?.into_iter().filter(|r| keep(r.id)).map(|r| (r.id, r.internal)).collect())

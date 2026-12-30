@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use rayon::prelude::*;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 /// Where it comes from and what may be done with it.
@@ -43,14 +44,22 @@ pub struct Key {
     pub y: u16,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type Agent = ureq::Agent;
+#[cfg(target_arch = "wasm32")]
+type Agent = ();
+
 pub struct WikiMap {
     dir: PathBuf,
-    agent: ureq::Agent,
+    agent: Agent,
 }
 impl WikiMap {
     /// Asks the wiki for its newest map. Without a connection the one used last does.
     pub fn new(dir: PathBuf) -> Result<Self> {
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).user_agent("runescape-cache-studio").build().into();
+        #[cfg(target_arch = "wasm32")]
+        let agent = ();
+        #[cfg(not(target_arch = "wasm32"))]
+        let agent: Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).user_agent("runescape-cache-studio").build().into();
         let have: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| version_in(&format!("/rs/versions/{n}/")).is_some()).collect();
         let asked = get(&agent, ASK).and_then(|d| version_in(&String::from_utf8_lossy(&d.unwrap_or_default())).map(str::to_string).context("the wiki did not say where its map is"));
         let version = match (asked, have.iter().max()) {
@@ -117,7 +126,14 @@ fn read(d: &[u8]) -> Result<Img> {
     ensure!(i.dimensions() == (SIZE as u32, SIZE as u32), "a map picture has an unknown size");
     Ok(Img { w: SIZE, h: SIZE, px: i.into_raw() })
 }
+#[cfg(target_arch = "wasm32")]
+fn get(_: &Agent, url: &str) -> Result<Option<Vec<u8>>> {
+    // The wiki answers other sites only when they ask for it like this.
+    let origin = if url.contains("api.php") { "&origin=*" } else { "" };
+    crate::sys::web::get(&format!("{url}{origin}"))
+}
 /// None when there is no such file.
+#[cfg(not(target_arch = "wasm32"))]
 fn get(agent: &ureq::Agent, url: &str) -> Result<Option<Vec<u8>>> {
     match agent.get(url).call() {
         Ok(mut r) => Ok(Some(r.body_mut().with_config().limit(8 << 20).read_to_vec()?)),
@@ -145,7 +161,7 @@ mod tests {
     /// Pictures on the disk are enough, and they are put together at the right places.
     #[test]
     fn from_the_disk() {
-        let dir = std::env::temp_dir().join(format!("rsct-wikimap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rsct-wikimap-{}", crate::sys::pid()));
         for (x, y) in [(100u16, 100u16), (101, 100), (100, 101), (101, 101)] {
             let mut i = Img::new(SIZE, SIZE);
             i.px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| *p = [x as u8, y as u8, 7, 255]);
@@ -162,7 +178,7 @@ mod tests {
     #[test]
     #[ignore = "asks the RuneScape Wiki"]
     fn asks() {
-        let dir = std::env::temp_dir().join(format!("rsct-wikimap-net-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rsct-wikimap-net-{}", crate::sys::pid()));
         let m = WikiMap::new(dir.clone()).unwrap();
         let k = Key { zoom: 3, level: 0, x: 100, y: 100 };
         let i = m.draw(k).unwrap();

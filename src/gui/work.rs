@@ -23,7 +23,7 @@ impl<T: Send + 'static> Task<T> {
     pub fn new(ctx: &egui::Context, f: impl FnOnce() -> T + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        crate::sys::thread::spawn(move || {
             // Also when it dies: the window must notice that nothing comes. The sender goes first.
             let _wake = Wake(ctx);
             let tx = tx;
@@ -113,7 +113,7 @@ impl<K: Copy + Eq + Hash + Send + 'static> Loader<K> {
         let (tx, rx) = mpsc::channel();
         for _ in 0..threads {
             let (shared, tx, ctx, draw) = (shared.clone(), tx.clone(), ctx.clone(), draw.clone());
-            std::thread::spawn(move || {
+            crate::sys::thread::spawn(move || {
                 loop {
                     let mut q = shared.0.lock().unwrap();
                     let key = loop {
@@ -193,10 +193,13 @@ impl<K> Drop for Loader<K> {
 
 /// Opens a folder in the system's file manager.
 pub fn open_folder(p: &std::path::Path) {
+    if crate::sys::WEB {
+        return;
+    }
     let p = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
     let cmd = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     if let Ok(mut c) = std::process::Command::new(cmd).arg(p).spawn() {
-        std::thread::spawn(move || c.wait());
+        crate::sys::thread::spawn(move || c.wait());
     }
 }
 

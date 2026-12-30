@@ -1,7 +1,11 @@
 //! Looks on GitHub for a newer version of this program.
-use anyhow::{Context, Result};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 const LATEST: &str = "https://api.github.com/repos/MrGoodGuy2144/runescape-cache-studio/releases/latest";
 /// The project itself.
 pub const HOME: &str = "https://github.com/MrGoodGuy2144/runescape-cache-studio";
@@ -9,6 +13,7 @@ pub const HOME: &str = "https://github.com/MrGoodGuy2144/runescape-cache-studio"
 pub const PAGE: &str = "https://github.com/MrGoodGuy2144/runescape-cache-studio/releases/latest";
 
 /// The number of the newest version when it is newer than this one.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn newer() -> Result<Option<String>> {
     let agent = ureq::get(LATEST).config().timeout_global(Some(Duration::from_secs(20))).build();
     let mut r = agent.header("User-Agent", "runescape-cache-studio").call()?;
@@ -16,6 +21,12 @@ pub fn newer() -> Result<Option<String>> {
     let tag = v["tag_name"].as_str().context("no version in the answer")?;
     Ok(is_newer(tag, env!("CARGO_PKG_VERSION")).then(|| tag.trim_start_matches('v').to_string()))
 }
+/// The website is always the newest one.
+#[cfg(target_arch = "wasm32")]
+pub fn newer() -> Result<Option<String>> {
+    Ok(None)
+}
+#[cfg(not(target_arch = "wasm32"))]
 fn is_newer(tag: &str, own: &str) -> bool {
     let parse = |s: &str| s.trim_start_matches('v').split('.').map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>();
     matches!((parse(tag), parse(own)), (Some(a), Some(b)) if a > b)

@@ -1244,7 +1244,8 @@ mod tests {
     use crate::image2d::Img;
     use crate::kit::{Health, Overhead, Source, Text};
     use eframe::egui::{Event, Modifiers, epaint};
-    use std::time::{Duration, Instant};
+    use crate::sys::Instant;
+use std::time::Duration;
 
     fn kit(keys: &[(u32, Track, f64)]) -> Kit {
         let mut k = Kit::default();

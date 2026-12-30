@@ -127,6 +127,13 @@ impl App {
             _ => {}
         }
         let Some(cache) = self.cache.clone() else { return self.home(ui) };
+        if self.page.desktop_only() {
+            ui.horizontal(|ui| self.header(ui));
+            ui.add_space(8.0);
+            ui.label("This part needs the program on your computer, because it works with folders there.");
+            ui.hyperlink_to("Download it from GitHub", crate::update::PAGE);
+            return;
+        }
         match self.page {
             Page::Compare => self.compare(ui, cache),
             Page::Export => self.export_page(ui, cache),
@@ -809,7 +816,7 @@ impl App {
                     ui.label(RichText::new("The game's own files are only read, never changed. It can stay open while you use this.").weak());
                 } else if let Some(e) = &self.cache_error {
                     ui.colored_label(ui.visuals().error_fg_color, e);
-                    ui.label("Choose the folder yourself, or read everything live from Jagex.");
+                    ui.label(if crate::sys::WEB { "Choose the folder of the game." } else { "Choose the folder yourself, or read everything live from Jagex." });
                 } else {
                     ui.spinner();
                 }
@@ -821,7 +828,7 @@ impl App {
                         open = Some(f.clone());
                     }
                 }
-                if ui.radio(self.settings.live, "Live from Jagex (downloads what you look at)").clicked() && !self.settings.live {
+                if !crate::sys::WEB && ui.radio(self.settings.live, "Live from Jagex (downloads what you look at)").clicked() && !self.settings.live {
                     self.settings.live = true;
                     self.open_cache();
                 }
@@ -831,7 +838,7 @@ impl App {
                     self.open_cache();
                 }
                 if ui.button("Choose another folder...").clicked() && self.folder_task.is_none() {
-                    self.folder_task = Some((Folder::Cache, work::dialog(ui.ctx(), || rfd::FileDialog::new().pick_folder())));
+                    self.folder_task = Some((Folder::Cache, work::dialog(ui.ctx(), crate::sys::dialog::folder)));
                 }
             });
             ui.add_space(10.0);
@@ -953,7 +960,7 @@ impl App {
                     }
                 });
                 if ui.button("Folder...").clicked() && self.folder_task.is_none() {
-                    self.folder_task = Some((Folder::Old, work::dialog(ui.ctx(), || rfd::FileDialog::new().pick_folder())));
+                    self.folder_task = Some((Folder::Old, work::dialog(ui.ctx(), crate::sys::dialog::folder)));
                 }
                 let ready = self.old.is_some() && self.report_task.is_none();
                 if ui.add_enabled(ready, egui::Button::new(RichText::new("Compare").strong())).clicked() {
@@ -1303,7 +1310,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(self.settings.out.display().to_string());
                     if ui.button("Change...").clicked() && self.folder_task.is_none() {
-                        self.folder_task = Some((Folder::Export, work::dialog(ui.ctx(), || rfd::FileDialog::new().pick_folder())));
+                        self.folder_task = Some((Folder::Export, work::dialog(ui.ctx(), crate::sys::dialog::folder)));
                     }
                 });
             });

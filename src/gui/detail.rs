@@ -668,10 +668,10 @@ impl View {
                 } else {
                     vec![]
                 };
-                let begin = std::time::Instant::now();
+                let begin = crate::sys::Instant::now();
                 let pose = anim.as_ref().map(|a| a.pose(&s.scene.model, &s.rest, time));
                 if on_card {
-                    return Ok(Picture::Card(Arc::new(Frame::new(s.scene.clone(), px, cam, aa as i32, pose.as_deref(), &dots, around.as_ref().clone()))));
+                    return Ok(Picture::Card(Arc::new(Frame::new(s.scene.clone(), crate::gpu::within(px), cam, aa as i32, pose.as_deref(), &dots, around.as_ref().clone()))));
                 }
                 let mut img = s.scene.render_posed(px[0], px[1], &cam, aa, pose.as_deref(), &dots);
                 around.paint_blocks(&mut img, &s.scene, &cam, if fast && quality != Quality::Best { 2 } else { 1 });

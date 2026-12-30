@@ -10,7 +10,7 @@ use eframe::egui::{self, RichText, Sense, vec2};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Instant;
+use crate::sys::Instant;
 
 #[derive(Default)]
 pub struct Users {

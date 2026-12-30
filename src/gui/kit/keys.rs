@@ -1244,7 +1244,7 @@ mod tests {
             assert!(p.idle.is_some() && p.walk.is_some());
         }
         let ctx = egui::Context::default();
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         let rows = loop {
             if let Some(r) = animations(&ctx, &c) {
                 break r;

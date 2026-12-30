@@ -1023,10 +1023,10 @@ mod tests {
         let mut s = crowd(100);
         s.actors.iter_mut().for_each(|a| drop(a.tracks.remove(&Track::Show)));
         let mut p = Play::default();
-        let start = std::time::Instant::now();
+        let start = crate::sys::Instant::now();
         p.at(&s, 0.0, &Fake);
         let first = start.elapsed();
-        let start = std::time::Instant::now();
+        let start = crate::sys::Instant::now();
         let n = (0..1000).map(|i| p.at(&s, i as f64 * 0.12, &Fake).actors.len()).sum::<usize>();
         let each = start.elapsed() / 1000;
         println!("100 actors: first {first:?}, then {each:?} for each picture, {} shown", n / 1000);

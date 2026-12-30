@@ -727,7 +727,7 @@ mod tests {
     fn all_interfaces() {
         let dir = std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE");
         let c = Cache::new(crate::source::open_dir(std::path::Path::new(&dir)).unwrap(), None);
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         let r = rows(&c).unwrap();
         let named = r.iter().filter(|r| !r.name.is_empty()).count();
         println!("{} interfaces, {named} with a name, {} ms", r.len(), t.elapsed().as_millis());
@@ -743,12 +743,12 @@ mod tests {
         println!("{} fonts, odd ones: {odd:?}", all.len());
         assert!(odd.len() < 4, "letters are mixed up");
         // Every one can be read and laid out, and a part of them drawn.
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         let ids: Vec<u32> = r.iter().filter(|r| r.note != "not downloaded").map(|r| r.id).collect();
         let bad: usize = ids.par_iter().map(|id| Interface::once(&c, *id).map_or(1, |i| i.bad)).sum();
         assert_eq!(bad, 0);
         let times: Vec<(u128, u32)> = ids.iter().step_by(16).map(|id| {
-            let t = std::time::Instant::now();
+            let t = crate::sys::Instant::now();
             let d = Interface::once(&c, *id).unwrap().draw(&c, true);
             assert!(d.places.iter().all(|(_, a)| a[0] >= 0 && a[1] >= 0 && a[2] <= d.img.w as i32 && a[3] <= d.img.h as i32));
             (t.elapsed().as_millis(), *id)

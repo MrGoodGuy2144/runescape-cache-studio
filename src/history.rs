@@ -107,7 +107,7 @@ pub fn remember(src: &dyn Source, root: &Path) -> Result<Option<PathBuf>> {
         }
     }
     // Under another name until it is complete.
-    let part = root.join(format!("unfinished-{}", std::process::id()));
+    let part = root.join(format!("unfinished-{}", crate::sys::pid()));
     let done = Snapshot::save(src, &part, true).and_then(|_| Ok(std::fs::rename(&part, free(root, &stamp()))?));
     if done.is_err() {
         let _ = std::fs::remove_dir_all(&part);
@@ -121,7 +121,7 @@ pub fn remember(src: &dyn Source, root: &Path) -> Result<Option<PathBuf>> {
 }
 /// The time now as a name for a folder that sorts by time.
 pub fn stamp() -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let t = crate::sys::SystemTime::now().duration_since(crate::sys::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let ([y, m, d], s) = (civil(t as u32), t % 86400);
     format!("{y:04}-{m:02}-{d:02} {:02}.{:02}.{:02}", s / 3600, s / 60 % 60, s % 60)
 }
@@ -308,7 +308,7 @@ pub(crate) mod tests {
     #[ignore = "needs a game cache: set RSCT_CACHE"]
     fn remembers_updates() {
         let now = crate::source::open_dir(Path::new(&std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE"))).unwrap();
-        let root = std::env::temp_dir().join(format!("rsct-remember-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rsct-remember-{}", crate::sys::pid()));
         assert_eq!(remember(&Halfway(Older(now.clone())), &root).unwrap(), None);
         assert!(snapshots(&root).is_empty(), "nothing is saved in the middle of an update");
         let old = Older(now.clone());

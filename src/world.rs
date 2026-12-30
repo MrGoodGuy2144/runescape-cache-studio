@@ -602,7 +602,7 @@ pub fn give_back() {
 /// Drops something big without holding up the window.
 pub fn forget(ctx: &eframe::egui::Context, what: impl Send + 'static) {
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    crate::sys::thread::spawn(move || {
         drop(what);
         give_back();
         // The card is tidied up with the next picture.
@@ -737,8 +737,8 @@ impl World {
         for l in under.values_mut().chain(over.values_mut()) {
             l.water = l.material >= 0 && c.internal("material", l.material as u32).is_some_and(|n| n.to_uppercase().contains("WATER"));
         }
-        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = rayon::ThreadPoolBuilder::new().num_threads((cores * 2 / 3).max(2)).thread_name(|i| format!("world {i}")).build()?;
+        let cores = crate::sys::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = crate::sys::pool(rayon::ThreadPoolBuilder::new().num_threads((cores * 2 / 3).max(2)).thread_name(|i| format!("world {i}")))?;
         Ok(Self { c, under, over, grounds: Default::default(), things: Default::default(), forms: Default::default(), surfaces: Default::default(), dust: Default::default(), bodies: Default::default(), folk, stages, fine, grass: Default::default(), models: Default::default(), workers })
     }
 
@@ -1651,7 +1651,7 @@ mod tests {
         let bad: Vec<String> = list.par_iter().filter_map(|k| w.read(((k & 127) as u8, (k >> 7) as u8)).err().map(|e| format!("{},{}: {e:#}", k & 127, k >> 7))).collect();
         println!("{} of {} squares cannot be read: {:?}", bad.len(), list.len(), &bad[..bad.len().min(12)]);
         for (at, name) in [((50, 50), "Lumbridge"), ((50, 53), "Varrock"), ((46, 52), "Falador")] {
-            let t = std::time::Instant::now();
+            let t = crate::sys::Instant::now();
             let b = w.block(at).unwrap();
             let first = t.elapsed();
             let forms: std::collections::HashMap<_, _> = b.spots.iter().map(|s| (Arc::as_ptr(&s.form), s.form.mesh.index.len() / 3)).collect();

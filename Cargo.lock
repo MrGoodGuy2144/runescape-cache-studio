@@ -847,6 +847,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eframe-stand-in"
+version = "0.0.0"
+dependencies = [
+ "egui",
+ "egui_glow",
+ "glow",
+]
+
+[[package]]
 name = "egui"
 version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2910,6 +2919,7 @@ dependencies = [
  "crc32fast",
  "dirs",
  "eframe",
+ "eframe-stand-in",
  "egui",
  "flacenc",
  "flate2",
@@ -2919,9 +2929,11 @@ dependencies = [
  "gilrs",
  "glutin",
  "image",
+ "js-sys",
  "lewton",
  "lzma-rust2",
  "ogg 0.9.2",
+ "parking_lot",
  "rayon",
  "rfd",
  "rusqlite",
@@ -2929,6 +2941,9 @@ dependencies = [
  "serde_json",
  "ureq",
  "vorbis_rs",
+ "wasm-bindgen",
+ "web-sys",
+ "web-time",
  "winresource",
 ]
 

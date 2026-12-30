@@ -673,7 +673,7 @@ impl App {
             }
             None => {
                 let name = self.kit.file.as_ref().and_then(|f| Some(f.file_name()?.to_string_lossy().into_owned())).unwrap_or(format!("scene.{SCENE}"));
-                self.kit.scene.wanted = Some((Wanted::Save, dialog(&self.ctx, move || rfd::FileDialog::new().add_filter("Scene", &[SCENE]).set_file_name(name).save_file())));
+                self.kit.scene.wanted = Some((Wanted::Save, dialog(&self.ctx, move || crate::sys::dialog::save(&name, Some(("Scene", SCENE))))));
             }
         }
         true
@@ -710,7 +710,7 @@ impl App {
             Next::Open(Some(p)) => self.kit.scene.read(&self.ctx, p),
             Next::Open(None) if !self.persist => self.say("Would ask which scene to open", false),
             Next::Open(None) if self.kit.scene.wanted.is_some() => {}
-            Next::Open(None) => self.kit.scene.wanted = Some((Wanted::Open, dialog(&self.ctx, || rfd::FileDialog::new().add_filter("Scene", &[SCENE]).pick_file()))),
+            Next::Open(None) => self.kit.scene.wanted = Some((Wanted::Open, dialog(&self.ctx, || crate::sys::dialog::open(Some(("Scene", SCENE)))))),
         }
     }
     /// Closing the window: asks first about what would be lost. Trying it again closes it anyway.
@@ -1045,7 +1045,7 @@ impl App {
         };
         self.kit.scene.blind = self.card.is_none() || !self.kit.scene.land.card.works();
         if self.card.is_none() {
-            return message("The scene maker needs a graphics card with OpenGL 3.3");
+            return message(if crate::sys::WEB { "This browser cannot draw the scene maker. Its console (F12) says why" } else { "The scene maker needs a graphics card with OpenGL 3.3" });
         }
         if !self.kit.scene.land.card.works() {
             if self.kit.scene.film.is_some() {
@@ -1112,7 +1112,7 @@ impl App {
         ready &= !s.stale && s.stock.as_ref().is_some_and(|t| !t.busy()) && !s.woke.load(Relaxed);
         let fast = quality == Quality::Fast && !film;
         let k = ctx.pixels_per_point() * if fast { 0.6 } else { 1.0 };
-        let size = if film { shape.map(|v| v as usize) } else { [r.width(), r.height()].map(|v| ((v * k) as usize).max(1)) };
+        let size = if film { shape.map(|v| v as usize) } else { crate::gpu::within([r.width(), r.height()].map(|v| ((v * k) as usize).max(1))) };
         let marks = s.marks.clone();
         let keep = if film {
             // The signs of the same moment.

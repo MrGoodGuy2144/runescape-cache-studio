@@ -655,7 +655,7 @@ impl App {
                 }
                 let kind = what.to_string();
                 a.file = Some(dialog(&ctx, move || {
-                    let Some(files) = rfd::FileDialog::new().add_filter(kind, &[ext]).pick_files() else { return Ok(None) };
+                    let Some(files) = crate::sys::dialog::open_many(Some((&kind, ext))) else { return Ok(None) };
                     let mut all = vec![];
                     for p in &files {
                         let name = p.file_stem().unwrap_or_default().to_string_lossy();
@@ -1435,7 +1435,8 @@ mod tests {
     use crate::gui::Settings;
     use crate::kit::{Actor, Raw};
     use eframe::egui::{Event, PointerButton, Pos2, pos2};
-    use std::time::{Duration, Instant};
+    use crate::sys::Instant;
+use std::time::Duration;
 
     fn part(name: &str) -> Part {
         Part { name: name.into(), ..Default::default() }

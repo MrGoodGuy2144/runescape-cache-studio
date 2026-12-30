@@ -388,7 +388,7 @@ impl Land {
             let old: Vec<_> = lost.iter().filter_map(|at| self.spare.remove(at)).collect();
             self.since.retain(|at, _| self.blocks.contains_key(at) || self.spare.contains_key(at));
             let w = world.clone();
-            std::thread::spawn(move || {
+            crate::sys::thread::spawn(move || {
                 drop(old);
                 w.tidy();
             });
@@ -851,7 +851,7 @@ impl App {
         };
         if self.card.is_none() || !s.card.works() {
             s.goto = false;
-            message("Street view needs a graphics card with OpenGL 3.3".into());
+            message(if crate::sys::WEB { "This browser cannot draw the street view. Its console (F12) says why" } else { "Street view needs a graphics card with OpenGL 3.3" }.into());
             m.street = Some(s);
             return;
         }
@@ -1234,7 +1234,7 @@ impl App {
                 sky: s.heaven(),
                 far: sight,
                 mid: eye,
-                size: [r.width(), r.height()].map(|v| ((v * px) as usize).max(1)),
+                size: crate::gpu::within([r.width(), r.height()].map(|v| ((v * px) as usize).max(1))),
                 samples: if fast { 1 } else if best { 8 } else { 4 },
                 shadows: look.shadows,
                 shade: look.shade.clamp(*SHADE.start(), *SHADE.end()) as f32 * TILE,
@@ -1444,7 +1444,8 @@ impl App {
 #[cfg(all(test, target_os = "linux"))]
 mod journey {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::sys::Instant;
+use std::time::Duration;
     /// Runs through the world at 60 pictures a second and measures every one of them.
     /// RSCT_WAY="x,y;x,y;…" RSCT_PACE=tiles per second RSCT_DIST=tiles
     #[test]

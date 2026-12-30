@@ -2,12 +2,13 @@
 //! Jagex's own content server. Game folders are only ever opened for reading.
 use crate::core::*;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 pub trait Source: Send + Sync {
@@ -28,6 +29,12 @@ pub trait Source: Send + Sync {
 }
 
 // ---------------------------------------------------------------- NXT client
+#[cfg(not(target_arch = "wasm32"))]
+pub use nxt::NxtSource;
+#[cfg(not(target_arch = "wasm32"))]
+mod nxt {
+use super::*;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 pub struct NxtSource {
     dir: PathBuf,
@@ -102,6 +109,7 @@ impl Source for NxtSource {
         let have = q.query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u32)))?.collect::<Result<HashMap<_, _>, _>>()?;
         Ok(t.files.iter().all(|(k, f)| have.get(k) == Some(&f.version)))
     }
+}
 }
 
 // --------------------------------------------------------------- Java client
@@ -190,6 +198,7 @@ pub struct LiveSource {
     master: Mutex<Option<Arc<Vec<(u32, u32, u32)>>>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The first address that answers, without waiting minutes for one that does not.
 fn connect(host: &str) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::other("it has no address");
@@ -202,11 +211,13 @@ fn connect(host: &str) -> std::io::Result<TcpStream> {
     Err(last)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct Conn {
     s: TcpStream,
     version: u16,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Conn {
     fn open() -> Result<Self> {
         let body = ureq::get(CONFIG_URL)
@@ -289,6 +300,19 @@ impl Conn {
     }
 }
 
+/// Browsers cannot talk to that server.
+#[cfg(target_arch = "wasm32")]
+struct Conn;
+#[cfg(target_arch = "wasm32")]
+impl Conn {
+    fn open() -> Result<Self> {
+        bail!("this file is not in the cache, and the website cannot download from Jagex")
+    }
+    fn get(&mut self, _: u8, _: u32) -> Result<Vec<u8>> {
+        Self::open().map(|_| vec![])
+    }
+}
+
 impl LiveSource {
     pub fn new(store: PathBuf) -> Self {
         Self { store, conn: Mutex::new(None), master: Mutex::new(None) }
@@ -313,6 +337,11 @@ impl LiveSource {
         }
         unreachable!()
     }
+    #[cfg(target_arch = "wasm32")]
+    fn fetch_http(&self, index: u8, id: u32, _: u32, _: u32) -> Result<Vec<u8>> {
+        self.fetch(index, id)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     /// Music is only served over HTTP.
     fn fetch_http(&self, index: u8, id: u32, crc: u32, version: u32) -> Result<Vec<u8>> {
         let build = {
@@ -438,12 +467,17 @@ impl Source for LiveSource {
 
 /// Opens a folder, whichever of the two client formats it holds.
 pub fn open_dir(dir: &Path) -> Result<Arc<dyn Source>> {
-    if dir.join("main_file_cache.dat2").is_file() {
-        Ok(Arc::new(JavaSource::open(dir)?))
-    } else if crate::history::Snapshot::is_one(dir) {
-        Ok(Arc::new(crate::history::Snapshot::open(dir)?))
-    } else {
-        Ok(Arc::new(NxtSource::open(dir)?))
+    #[cfg(target_arch = "wasm32")]
+    return crate::sys::web::WebSource::open().map(|s| Arc::new(s) as _).with_context(|| dir.display().to_string());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if dir.join("main_file_cache.dat2").is_file() {
+            Ok(Arc::new(JavaSource::open(dir)?))
+        } else if crate::history::Snapshot::is_one(dir) {
+            Ok(Arc::new(crate::history::Snapshot::open(dir)?))
+        } else {
+            Ok(Arc::new(NxtSource::open(dir)?))
+        }
     }
 }
 
@@ -453,6 +487,13 @@ pub fn is_cache_dir(d: &Path) -> bool {
 
 /// All cache folders found in the usual places on Linux, Windows and macOS.
 pub fn find_caches() -> Vec<PathBuf> {
+    #[cfg(target_arch = "wasm32")]
+    return crate::sys::web::folder().into_iter().map(PathBuf::from).collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    find_on_disk()
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn find_on_disk() -> Vec<PathBuf> {
     let mut c: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::var_os("ProgramData") {
         c.push(PathBuf::from(d).join("Jagex/RuneScape"));
@@ -488,16 +529,17 @@ pub fn find_caches() -> Vec<PathBuf> {
 
 /// Our own data folder (downloads and settings).
 pub fn data_dir() -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("runescape-cache-studio")
+    dirs::data_local_dir().unwrap_or_else(|| if crate::sys::WEB { PathBuf::new() } else { std::env::temp_dir() }).join("runescape-cache-studio")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
 
     #[test]
     fn an_empty_index_spoils_nothing() {
-        let dir = std::env::temp_dir().join(format!("rsct-empty-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rsct-empty-{}", crate::sys::pid()));
         std::fs::create_dir_all(&dir).unwrap();
         for (i, tables, row) in [(2, true, true), (3, true, false), (4, false, false)] {
             let db = Connection::open(dir.join(format!("js5-{i}.jcache"))).unwrap();
@@ -515,7 +557,7 @@ mod tests {
     }
     #[test]
     fn java_cache() {
-        let dir = std::env::temp_dir().join(format!("rsct-java-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rsct-java-{}", crate::sys::pid()));
         std::fs::create_dir_all(&dir).unwrap();
         // One file of 700 bytes in sectors 1 and 2, stored as index 7, file 1.
         let body: Vec<u8> = (0..700).map(|i| i as u8).collect();

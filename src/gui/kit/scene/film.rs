@@ -9,7 +9,8 @@ use anyhow::{bail, ensure};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::{Duration, Instant};
+use crate::sys::Instant;
+use std::time::Duration;
 
 type Signs = Vec<(Sign, [f32; 2])>;
 /// So many finished pictures may wait for the writer.
@@ -273,7 +274,7 @@ impl App {
                 return self.say("Would ask where to save the film", false);
             }
             let name = self.kit.file.as_ref().and_then(|f| Some(f.file_stem()?.to_string_lossy().into_owned())).unwrap_or("scene".into());
-            self.kit.scene.wanted = Some((Wanted::Film, dialog(&self.ctx, move || rfd::FileDialog::new().add_filter("Film", &[kind.ext()]).set_file_name(format!("{name}.{}", kind.ext())).save_file())));
+            self.kit.scene.wanted = Some((Wanted::Film, dialog(&self.ctx, move || crate::sys::dialog::save(&format!("{name}.{}", kind.ext()), Some(("Film", kind.ext()))))));
         }
     }
 }
@@ -289,7 +290,7 @@ mod tests {
     }
     #[test]
     fn stops_without_a_file() {
-        let dir = std::env::temp_dir().join(format!("rsct-film-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rsct-film-{}", crate::sys::pid()));
         std::fs::create_dir_all(&dir).unwrap();
         let how = FilmLook { kind: Kind::Gif, size: [16, 16], fps: 10, quality: 1 };
         let run = |n: usize, stop: bool| {

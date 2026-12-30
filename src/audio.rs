@@ -122,6 +122,11 @@ fn retag(piece: &[u8], tags: Tags) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn encode_ogg(_: &Pcm, _: Tags) -> Result<Vec<u8>> {
+    anyhow::bail!("the website cannot write OGG yet, choose FLAC or WAV")
+}
+#[cfg(not(target_arch = "wasm32"))]
 fn encode_ogg(p: &Pcm, tags: Tags) -> Result<Vec<u8>> {
     use vorbis_rs::{VorbisBitrateManagementStrategy::QualityVbr, VorbisEncoderBuilder};
     let (rate, ch) = (p.rate.try_into()?, u8::try_from(p.channels)?.try_into()?);
@@ -189,9 +194,12 @@ struct Shared {
 }
 pub struct Player {
     shared: Arc<Shared>,
+    #[cfg(not(target_arch = "wasm32"))]
     stream: Option<cpal::Stream>,
+    #[cfg(target_arch = "wasm32")]
+    stream: Option<()>,
     /// The last time another output was looked for.
-    tried: Option<std::time::Instant>,
+    tried: Option<crate::sys::Instant>,
 }
 
 impl Default for Player {
@@ -242,6 +250,11 @@ impl Shared {
 }
 
 impl Player {
+    #[cfg(target_arch = "wasm32")]
+    fn open(&mut self) -> Result<()> {
+        anyhow::bail!("the website has no sound yet")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     fn open(&mut self) -> Result<()> {
         use cpal::traits::*;
         if self.stream.is_some() && !self.shared.broken.load(Relaxed) {
@@ -325,7 +338,7 @@ impl Player {
         if !self.playing() || !self.shared.broken.load(Relaxed) || self.tried.is_some_and(|t| t.elapsed().as_secs() < 1) {
             return Ok(());
         }
-        self.tried = Some(std::time::Instant::now());
+        self.tried = Some(crate::sys::Instant::now());
         self.open().inspect_err(|_| self.shared.playing.store(false, Relaxed))
     }
     /// Counted in samples: seconds are too coarse for that in long tracks.

@@ -8,7 +8,8 @@ use crate::kit::film::Kind;
 use crate::kit::{Follow, Forged, Key as Frame, Shot, Walk};
 use eframe::egui::Event;
 use eframe::egui_glow::Painter;
-use std::time::{Duration, Instant};
+use crate::sys::Instant;
+use std::time::Duration;
 
 struct Hand {
     app: App,

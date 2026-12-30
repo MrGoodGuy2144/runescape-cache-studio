@@ -199,7 +199,7 @@ mod tests {
     fn used_by() {
         let dir = std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE");
         let c = Cache::new(crate::source::open_dir(std::path::Path::new(&dir)).unwrap(), None);
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         let u = Used::new(&c).unwrap();
         println!("{} things are used {} times, {} ms", u.of.len(), u.of.values().map(Vec::len).sum::<usize>(), t.elapsed().as_millis());
         // The abyssal whip and its worn model.
@@ -223,7 +223,7 @@ mod tests {
     fn texture_users() {
         let dir = std::env::var_os("RSCT_CACHE").expect("RSCT_CACHE");
         let c = Cache::new(crate::source::open_dir(std::path::Path::new(&dir)).unwrap(), None);
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         let u = textures(&c, &Progress::default()).unwrap();
         println!("{} textures on {} models, {} ms", u.len(), u.values().map(Vec::len).sum::<usize>(), t.elapsed().as_millis());
         assert!(u.len() > 1000);

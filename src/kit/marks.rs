@@ -645,7 +645,7 @@ mod tests {
     #[ignore = "needs a game cache: set RSCT_CACHE"]
     fn sheet_of_marks() {
         let c = cache();
-        let t = std::time::Instant::now();
+        let t = crate::sys::Instant::now();
         let m = Marks::load(&c).unwrap();
         println!("{} skulls, {} prayers, {} bars, {} hitsplats in {} ms", m.skulls.len(), m.prayers.len(), m.bars.len(), m.hits.len(), t.elapsed().as_millis());
         assert_eq!((m.skulls.len(), m.prayers.len(), m.bars.len(), m.hits.len()), (SKULL_NAMES.len(), PRAYER_NAMES.len(), BAR_NAMES.len(), HIT_NAMES.len()));
