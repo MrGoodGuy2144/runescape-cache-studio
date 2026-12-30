@@ -19,7 +19,7 @@ use crate::kit::film::FilmLook;
 use crate::kit::path::Going;
 use crate::kit::play::{Facts, Play, State};
 use crate::kit::{Act, Actor, Place, SCENE, Setup, Source, Stage, TICK, Track, View, marks::Marks, stock::Stock};
-use crate::source::write_file;
+use crate::source::write_safely;
 use crate::world::{Air, Block, Hit, Show, TILE, World, hit, horizon};
 use anyhow::{Context, Result};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, RichText, Sense, vec2};
@@ -656,7 +656,7 @@ impl App {
         let s = k.setup.clone();
         let no = k.no;
         k.scene.write_task = Some(Task::new(&self.ctx, move || {
-            (no, s.save().and_then(|d| write_file(&file, &d)).map(|_| (s, file)))
+            (no, s.save().and_then(|d| write_safely(&file, &d)).map(|_| (s, file)))
         }));
     }
     /// Saves into its file, or asks for one. False when that is not possible now.

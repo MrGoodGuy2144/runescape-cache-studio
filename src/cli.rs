@@ -3,7 +3,7 @@ use crate::cache::{Cache, Kind};
 use crate::export::{self, Progress, Sound, What};
 use crate::history::{self, Snapshot};
 use crate::source::*;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -134,7 +134,21 @@ pub fn open(a: &Args) -> Result<Cache> {
     Ok(c)
 }
 
+/// Ends quietly when the program that reads our output has enough, as `head` does.
+#[cfg(unix)]
+fn end_with_the_reader() {
+    unsafe extern "C" {
+        fn signal(which: i32, what: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    // SAFETY: 0 is the default action, so no code of ours runs in a signal handler.
+    unsafe { signal(SIGPIPE, 0) };
+}
+#[cfg(not(unix))]
+fn end_with_the_reader() {}
+
 pub fn run(a: Args) -> Result<()> {
+    end_with_the_reader();
     let c = open(&a)?;
     match a.command.unwrap() {
         Command::Shot { .. } => unreachable!(),
@@ -219,6 +233,8 @@ pub fn run(a: Args) -> Result<()> {
         Command::Map { out, at, tiles, floor, scale, wiki } => {
             let two = |v: Vec<u32>| <[u32; 2]>::try_from(v).map_err(|_| anyhow!("two numbers are needed, such as 3222,3240"));
             let (at, tiles) = (two(at)?, two(tiles)?);
+            ensure!(at[0] < 8192 && at[1] < 16384, "{},{} is not on the map, which ends at 8191,16383", at[0], at[1]);
+            ensure!(tiles.iter().all(|t| (1..=8192).contains(t)), "a picture shows between 1 and 8192 tiles each way");
             let from = [0, 1].map(|k| at[k].saturating_sub(tiles[k] / 2));
             let i = if wiki {
                 crate::wikimap::WikiMap::new(data_dir().join("wiki map"))?.picture(from, tiles, floor, scale, &Progress::default())?

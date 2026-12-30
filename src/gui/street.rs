@@ -919,6 +919,8 @@ impl App {
                 }
                 None if s.feet == [0.0; 3] => {
                     self.say("There is nothing to stand on here", true);
+                    // The world that was read is still good for another place.
+                    m.rest = Some((s, f64::MAX));
                     return;
                 }
                 None => self.say("There is nothing to stand on there", true),

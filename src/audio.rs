@@ -190,6 +190,8 @@ struct Shared {
 pub struct Player {
     shared: Arc<Shared>,
     stream: Option<cpal::Stream>,
+    /// The last time another output was looked for.
+    tried: Option<std::time::Instant>,
 }
 
 impl Default for Player {
@@ -202,7 +204,7 @@ impl Default for Player {
             ended: AtomicBool::new(false),
             broken: AtomicBool::new(false),
         };
-        Self { shared: Arc::new(shared), stream: None }
+        Self { shared: Arc::new(shared), stream: None, tried: None }
     }
 }
 
@@ -242,16 +244,22 @@ impl Shared {
 impl Player {
     fn open(&mut self) -> Result<()> {
         use cpal::traits::*;
-        if self.stream.is_some() && !self.shared.broken.swap(false, Relaxed) {
+        if self.stream.is_some() && !self.shared.broken.load(Relaxed) {
             return Ok(());
         }
         self.stream = None;
+        self.shared.broken.store(false, Relaxed);
         let dev = cpal::default_host().default_output_device().ok_or_else(|| anyhow!("no sound output found"))?;
         let cfg = dev.default_output_config().context("sound output")?;
         let (ch, rate) = (cfg.channels() as usize, cfg.sample_rate());
         let sc: cpal::StreamConfig = cfg.config();
         let (s, bad) = (self.shared.clone(), self.shared.clone());
-        let on_err = move |_| bad.broken.store(true, Relaxed);
+        let on_err = move |e| {
+            // A short gap is no reason to begin again.
+            if !matches!(e, cpal::StreamError::BufferUnderrun) {
+                bad.broken.store(true, Relaxed);
+            }
+        };
         macro_rules! build {
             ($t:ty, $conv:expr) => {{
                 let mut buf = Vec::new();
@@ -293,7 +301,7 @@ impl Player {
     pub fn set_playing(&mut self, on: bool) -> Result<()> {
         if on {
             self.open()?;
-            if self.position() >= self.length() {
+            if self.at_end() {
                 self.seek(0.0);
             }
         }
@@ -310,6 +318,20 @@ impl Player {
     /// True once after a track reached its end.
     pub fn take_ended(&self) -> bool {
         self.shared.ended.swap(false, Relaxed)
+    }
+    /// Goes on with another output when the one in use went away, such as headphones that were
+    /// unplugged. Without any other it stops.
+    pub fn mend(&mut self) -> Result<()> {
+        if !self.playing() || !self.shared.broken.load(Relaxed) || self.tried.is_some_and(|t| t.elapsed().as_secs() < 1) {
+            return Ok(());
+        }
+        self.tried = Some(std::time::Instant::now());
+        self.open().inspect_err(|_| self.shared.playing.store(false, Relaxed))
+    }
+    /// Counted in samples: seconds are too coarse for that in long tracks.
+    fn at_end(&self) -> bool {
+        let n = self.shared.pcm.lock().unwrap_or_else(|e| e.into_inner()).frames();
+        f64::from_bits(self.shared.pos.load(Relaxed)) >= n as f64
     }
     fn rate(&self) -> f64 {
         self.shared.pcm.lock().unwrap_or_else(|e| e.into_inner()).rate.max(1) as f64
@@ -345,6 +367,19 @@ mod tests {
         p.shared.fill(&mut out, 2, 200);
         assert!(!p.playing() && p.take_ended() && !p.take_ended());
         assert_eq!(out[99], 0.0);
+    }
+    #[test]
+    fn long_tracks_begin_again() {
+        // Whatever the length is, a finished track is at its end.
+        for n in (16_780_000..16_900_000).step_by(9_973) {
+            let p = Player::default();
+            *p.shared.pcm.lock().unwrap() = Arc::new(Pcm { rate: 44100, channels: 1, samples: vec![0; n] });
+            p.shared.playing.store(true, Relaxed);
+            p.shared.pos.store((n as f64 - 3.0).to_bits(), Relaxed);
+            assert!(!p.at_end());
+            p.shared.fill(&mut [0f32; 32], 2, 48000);
+            assert!(p.take_ended() && p.at_end(), "{n}");
+        }
     }
     #[test]
     fn wav_header() {

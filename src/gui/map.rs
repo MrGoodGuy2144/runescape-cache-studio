@@ -495,7 +495,9 @@ impl App {
                 } else {
                     self.map_view(ui, &mut m, &mut open)
                 };
-                if let (true, Some(map)) = (save, m.map().cloned()) {
+                if save && self.settings.wiki_map && m.wiki.is_none() {
+                    self.say("The map of the wiki is still loading", true);
+                } else if let (true, Some(map)) = (save, m.map().cloned()) {
                     let half = [size.x / m.zoom / 2.0, size.y / m.zoom / 2.0];
                     let from = [0, 1].map(|i| (m.mid[i] - half[i]).max(0.0) as u32);
                     let tiles = [0, 1].map(|i| (half[i] * 2.0).ceil().max(1.0) as u32);

@@ -257,7 +257,36 @@ impl Settings {
         data_dir().join("settings.json")
     }
     pub fn load() -> Self {
-        std::fs::read(Self::path()).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+        Self::load_from(&Self::path())
+    }
+    fn load_from(path: &std::path::Path) -> Self {
+        let Ok(d) = std::fs::read(path) else { return Self::default() };
+        let (s, whole) = Self::read(&d);
+        if !whole {
+            // Nothing is lost for good: the file stays under another name.
+            let old = path.with_file_name(format!("settings unreadable {}.json", crate::history::stamp()));
+            if write_safely(&old, &d).is_ok() {
+                let _ = serde_json::to_vec_pretty(&s).map_err(anyhow::Error::from).and_then(|d| write_safely(path, &d));
+            }
+        }
+        s
+    }
+    /// The settings of a file, and whether all of them could be read. One from a newer version or
+    /// a damaged one costs only what is wrong in it, not the favorites and playlists as well.
+    fn read(d: &[u8]) -> (Self, bool) {
+        if let Ok(s) = serde_json::from_slice(d) {
+            return (s, true);
+        }
+        let mut good = serde_json::Map::new();
+        if let Ok(serde_json::Value::Object(all)) = serde_json::from_slice(d) {
+            for (k, v) in all {
+                let one = serde_json::Value::Object([(k.clone(), v.clone())].into_iter().collect());
+                if serde_json::from_value::<Self>(one).is_ok() {
+                    good.insert(k, v);
+                }
+            }
+        }
+        (serde_json::from_value(serde_json::Value::Object(good)).unwrap_or_default(), false)
     }
     fn sound(&self) -> Sound {
         Sound::ALL.into_iter().find(|s| s.ext() == self.sound).unwrap_or(Sound::Ogg)
@@ -307,6 +336,14 @@ struct List {
     jump: bool,
 }
 
+/// What a folder is chosen for.
+#[derive(Clone, Copy, PartialEq)]
+enum Folder {
+    Cache,
+    /// To compare with.
+    Old,
+    Export,
+}
 struct Job {
     title: String,
     progress: Arc<Progress>,
@@ -377,7 +414,7 @@ pub struct App {
     job_task: Option<Task<Result<PathBuf>>>,
     save_task: Option<Task<Result<Option<PathBuf>>>>,
     saving: Option<Saving>,
-    folder_task: Option<(bool, Task<Option<PathBuf>>)>,
+    folder_task: Option<(Folder, Task<Option<PathBuf>>)>,
     old: Option<PathBuf>,
     snaps: Vec<PathBuf>,
     snap_task: Option<Task<Result<PathBuf>>>,
@@ -541,6 +578,8 @@ impl App {
         self.detail = None;
         self.thumbs = None;
         self.report = None;
+        self.report_task = None;
+        self.report_kind = None;
         self.before = None;
         self.before_task = None;
         self.back.clear();
@@ -732,7 +771,10 @@ impl App {
                     let mut v = v.clone();
                     self.count_task = Some(Task::new(&ctx, move || {
                         for (i, have, all) in &mut v {
-                            let t = c.table(*i)?;
+                            let Ok(t) = c.table(*i) else {
+                                *have = Some(0);
+                                continue;
+                            };
                             *have = Some(c.src.present(*i).ok().flatten().map_or(*all, |p| t.files.keys().filter(|k| p.contains(k)).count()));
                         }
                         Ok(v)
@@ -786,6 +828,9 @@ impl App {
                 }
             }
         }
+        if let Err(e) = self.player.mend() {
+            self.say(format!("The sound stopped: {e:#}"), true);
+        }
         if self.player.take_ended() && self.now.as_ref().is_some_and(|n| n.0 == Page::Music) {
             if self.settings.repeat { self.player.set_playing(true).ok(); } else { self.skip(1) }
         }
@@ -804,12 +849,12 @@ impl App {
                 Err(e) => self.say(format!("Not saved: {e:#}"), true),
             }
         }
-        if let Some((for_cache, t)) = &self.folder_task {
+        if let Some((to, t)) = &self.folder_task {
             if let Some(r) = t.poll() {
-                let for_cache = *for_cache;
+                let to = *to;
                 self.folder_task = None;
-                match (r.ok().flatten(), for_cache) {
-                    (Some(p), true) => match open_dir(&p) {
+                match (r.ok().flatten(), to) {
+                    (Some(p), Folder::Cache) => match open_dir(&p) {
                         Ok(_) => {
                             self.settings.cache = Some(p);
                             self.settings.live = false;
@@ -817,8 +862,8 @@ impl App {
                         }
                         Err(e) => self.say(format!("{e:#}"), true),
                     },
-                    (Some(p), false) if self.page == Page::Compare => self.old = Some(p),
-                    (Some(p), false) => self.settings.out = p,
+                    (Some(p), Folder::Old) => self.old = Some(p),
+                    (Some(p), Folder::Export) => self.settings.out = p,
                     _ => {}
                 }
             }
@@ -849,7 +894,7 @@ impl App {
         }
         if self.persist && self.settings != self.saved && !ctx.input(|i| i.pointer.any_down()) {
             self.saved = self.settings.clone();
-            if let Err(e) = serde_json::to_vec_pretty(&self.settings).map_err(anyhow::Error::from).and_then(|d| write_file(&Settings::path(), &d)) {
+            if let Err(e) = serde_json::to_vec_pretty(&self.settings).map_err(anyhow::Error::from).and_then(|d| write_safely(&Settings::path(), &d)) {
                 self.say(format!("Settings could not be saved: {e:#}"), true);
             }
         }
@@ -961,7 +1006,8 @@ impl App {
         }
         if back { self.step(true, 1) }
         if fwd { self.step(false, 1) }
-        if space && self.now.is_some() {
+        // While the next track is read, the one before must not start again.
+        if space && self.now.is_some() && self.loading.is_none() {
             let on = !self.player.playing();
             let _ = self.player.set_playing(on);
         }
@@ -1222,4 +1268,37 @@ pub fn run(cache: Option<PathBuf>, live: bool) -> Result<()> {
         Ok(Box::new(app))
     }))
         .map_err(|e| anyhow!("the window could not be opened: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unreadable_settings_cost_only_themselves() {
+        let mut s = Settings::default();
+        s.favorites.toggle("items", 4151, "Abyssal whip");
+        s.outfits.push(("Mine".into(), vec![1, 2]));
+        s.volume = 0.25;
+        let good = serde_json::to_string(&s).unwrap();
+        assert!(Settings::read(good.as_bytes()) == (s.clone(), true));
+        // Written by a newer version that knows more qualities.
+        let quality = format!("\"quality\":{}", serde_json::to_string(&s.quality).unwrap());
+        let newer = good.replace(&quality, "\"quality\":\"Ultra\"");
+        assert!(newer != good && Settings::read(newer.as_bytes()) == (s.clone(), false));
+        assert!(Settings::read(b"\0\0\0\0") == (Settings::default(), false));
+
+        let dir = std::env::temp_dir().join(format!("rsct-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        assert!(Settings::load_from(&file) == Settings::default() && !file.exists());
+        std::fs::write(&file, &newer).unwrap();
+        for _ in 0..2 {
+            assert!(Settings::load_from(&file) == s);
+            // The old one is kept, once.
+            let all: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).collect();
+            assert_eq!(all.len(), 2);
+            assert!(all.iter().any(|f| std::fs::read_to_string(f).unwrap() == newer));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

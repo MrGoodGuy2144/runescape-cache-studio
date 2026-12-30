@@ -1,7 +1,7 @@
 //! What each page shows.
 use super::detail::{self, Data, Detail};
 use super::work::{self, Task};
-use super::{ACCENT, App, List, Order, Page, stage};
+use super::{ACCENT, App, Folder, List, Order, Page, stage};
 use crate::cache::{Cache, Kind, Row, groups};
 use crate::core::{guess_ext, index_name};
 use crate::export::{self, Behind, GifLook, GifQuality, PictureKind, PictureLook, Sound, What};
@@ -831,7 +831,7 @@ impl App {
                     self.open_cache();
                 }
                 if ui.button("Choose another folder...").clicked() && self.folder_task.is_none() {
-                    self.folder_task = Some((true, work::dialog(ui.ctx(), || rfd::FileDialog::new().pick_folder())));
+                    self.folder_task = Some((Folder::Cache, work::dialog(ui.ctx(), || rfd::FileDialog::new().pick_folder())));
                 }
             });
             ui.add_space(10.0);
@@ -953,7 +953,7 @@ impl App {
                     }
                 });
                 if ui.button("Folder...").clicked() && self.folder_task.is_none() {
-                    self.folder_task = Some((false, work::dialog(ui.ctx(), || rfd::FileDialog::new().pick_folder())));
+                    self.folder_task = Some((Folder::Old, work::dialog(ui.ctx(), || rfd::FileDialog::new().pick_folder())));
                 }
                 let ready = self.old.is_some() && self.report_task.is_none();
                 if ui.add_enabled(ready, egui::Button::new(RichText::new("Compare").strong())).clicked() {
@@ -1303,7 +1303,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(self.settings.out.display().to_string());
                     if ui.button("Change...").clicked() && self.folder_task.is_none() {
-                        self.folder_task = Some((false, work::dialog(ui.ctx(), || rfd::FileDialog::new().pick_folder())));
+                        self.folder_task = Some((Folder::Export, work::dialog(ui.ctx(), || rfd::FileDialog::new().pick_folder())));
                     }
                 });
             });

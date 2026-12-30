@@ -222,7 +222,13 @@ pub fn run(c: &Cache, what: What, ids: Option<Vec<u32>>, dir: &Path, p: &Progres
                 .all_raw(k)?
                 .into_par_iter()
                 .filter(|(id, _)| keep(*id))
-                .filter_map(|(id, d)| Some((id, c.readable(k, k.schema().decode(&d).ok()?))))
+                .filter_map(|(id, d)| match k.schema().decode(&d) {
+                    Ok(m) => Some((id, c.readable(k, m))),
+                    Err(e) => {
+                        p.errors.lock().unwrap().push(format!("{id}: {e:#}"));
+                        None
+                    }
+                })
                 .collect();
             let mut cols: Vec<&str> = vec![];
             let mut known = std::collections::HashSet::new();

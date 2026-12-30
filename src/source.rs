@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -67,7 +67,13 @@ impl Source for NxtSource {
         true
     }
     fn indexes(&self) -> Result<Vec<u8>> {
-        let mut v: Vec<u8> = self.dbs.keys().copied().collect();
+        // The game makes some files long before it puts anything into them.
+        let empty = |i: u8| match self.db(i).map(|d| d.query_row("SELECT 1 FROM cache_index LIMIT 1", [], |_| Ok(()))) {
+            Ok(Err(rusqlite::Error::QueryReturnedNoRows)) => true,
+            Ok(Err(e)) => e.to_string().contains("no such table"),
+            _ => false,
+        };
+        let mut v: Vec<u8> = self.dbs.keys().copied().filter(|i| !empty(*i)).collect();
         v.sort();
         Ok(v)
     }
@@ -184,6 +190,18 @@ pub struct LiveSource {
     master: Mutex<Option<Arc<Vec<(u32, u32, u32)>>>>,
 }
 
+/// The first address that answers, without waiting minutes for one that does not.
+fn connect(host: &str) -> std::io::Result<TcpStream> {
+    let mut last = std::io::Error::other("it has no address");
+    for a in host.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&a, Duration::from_secs(10)) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 struct Conn {
     s: TcpStream,
     version: u16,
@@ -213,7 +231,7 @@ impl Conn {
         let mut major = version.ok_or_else(|| anyhow!("the server did not tell its version"))?;
         let key = key.ok_or_else(|| anyhow!("the server did not give a download key"))?;
         for _ in 0..5 {
-            let mut s = TcpStream::connect(HOST).context("cannot reach the content server")?;
+            let mut s = connect(HOST).context("cannot reach the content server")?;
             s.set_read_timeout(Some(Duration::from_secs(20)))?;
             s.set_write_timeout(Some(Duration::from_secs(20)))?;
             s.set_nodelay(true)?;
@@ -341,7 +359,11 @@ impl LiveSource {
             _ => self.fetch(index, id)?,
         };
         let got = crc32fast::hash(&d);
-        ensure!(got == crc, "download of {index}/{id} is damaged (checksum {got:08x}, expected {crc:08x})");
+        if got != crc {
+            // Most often the game was updated since the list of all files was read.
+            *self.master.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            bail!("Jagex has another version of {index}/{id} now (checksum {got:08x}, expected {crc:08x}). The game was probably updated: start it once if you use its folder, then open this program again");
+        }
         write_file(&path, &d)?;
         Ok(d)
     }
@@ -349,13 +371,26 @@ impl LiveSource {
 
 /// Writes through a temporary file, so an interrupted write never leaves half a file.
 pub fn write_file(path: &Path, data: &[u8]) -> Result<()> {
+    write(path, data, false)
+}
+/// The same for what cannot be made again: on the disk before it takes the place of the old file,
+/// so that not even a power cut leaves an empty one.
+pub fn write_safely(path: &Path, data: &[u8]) -> Result<()> {
+    write(path, data, true)
+}
+fn write(path: &Path, data: &[u8], sync: bool) -> Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).with_context(|| format!("cannot create {}", p.display()))?;
     }
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{:?}.part", std::thread::current().id()).replace(['(', ')'], ""));
     let tmp = path.with_file_name(name);
-    let done = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path));
+    let put = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        if sync { f.sync_all() } else { Ok(()) }
+    };
+    let done = put().and_then(|_| std::fs::rename(&tmp, path));
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -373,9 +408,20 @@ impl Source for LiveSource {
         Ok(self.master()?.iter().enumerate().filter(|(_, x)| x.2 > 0).map(|(i, _)| i as u8).collect())
     }
     fn table(&self, index: u8) -> Result<Vec<u8>> {
-        let m = self.master()?;
-        let x = m.get(index as usize).filter(|x| x.2 > 0).ok_or_else(|| anyhow!("index {index} does not exist"))?;
-        self.cached(255, index as u32, x.0, None)
+        let get = |m: &[(u32, u32, u32)]| {
+            let x = m.get(index as usize).filter(|x| x.2 > 0).ok_or_else(|| anyhow!("index {index} does not exist"))?;
+            self.cached(255, index as u32, x.0, None)
+        };
+        let known = self.master()?;
+        let e = match get(&known) {
+            Ok(d) => return Ok(d),
+            Err(e) => e,
+        };
+        // The list of all of them is forgotten when the game was updated since it was read.
+        if self.master.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Err(e);
+        }
+        get(&self.master()?)
     }
     fn file(&self, index: u8, id: u32, info: Option<&FileInfo>) -> Result<Option<Vec<u8>>> {
         match info {
@@ -449,6 +495,24 @@ pub fn data_dir() -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_empty_index_spoils_nothing() {
+        let dir = std::env::temp_dir().join(format!("rsct-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, tables, row) in [(2, true, true), (3, true, false), (4, false, false)] {
+            let db = Connection::open(dir.join(format!("js5-{i}.jcache"))).unwrap();
+            if tables {
+                db.execute_batch("CREATE TABLE cache_index (KEY INTEGER PRIMARY KEY, DATA BLOB); CREATE TABLE cache (KEY INTEGER PRIMARY KEY, DATA BLOB);").unwrap();
+            }
+            if row {
+                db.execute("INSERT INTO cache_index VALUES (1, x'00')", []).unwrap();
+            }
+        }
+        let s = NxtSource::open(&dir).unwrap();
+        assert_eq!(s.indexes().unwrap(), [2]);
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn java_cache() {
         let dir = std::env::temp_dir().join(format!("rsct-java-{}", std::process::id()));

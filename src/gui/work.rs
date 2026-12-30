@@ -9,6 +9,14 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
+/// Asks for a new picture of the window when it goes away.
+struct Wake(egui::Context);
+impl Drop for Wake {
+    fn drop(&mut self) {
+        self.0.request_repaint();
+    }
+}
+
 /// Something being computed on another thread.
 pub struct Task<T>(mpsc::Receiver<T>);
 impl<T: Send + 'static> Task<T> {
@@ -16,8 +24,10 @@ impl<T: Send + 'static> Task<T> {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            // Also when it dies: the window must notice that nothing comes. The sender goes first.
+            let _wake = Wake(ctx);
+            let tx = tx;
             let _ = tx.send(f());
-            ctx.request_repaint();
         });
         Self(rx)
     }
@@ -199,5 +209,19 @@ pub fn dialog<T: Send + 'static>(ctx: &egui::Context, f: impl FnOnce() -> T + Se
         Task(rx)
     } else {
         Task::new(ctx, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_dead_thread_is_noticed() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |_| _ = tx.send(()));
+        let mut t: Option<Task<Result<()>>> = Some(Task::new(&ctx, || panic!("on purpose")));
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        assert!(take(&mut t).unwrap().is_err());
     }
 }
