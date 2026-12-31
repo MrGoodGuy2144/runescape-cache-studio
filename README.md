@@ -1,6 +1,6 @@
 # RuneScape Cache Studio
 
-**[Try the demo in your browser: rs3.qzz.io](https://rs3.qzz.io)** (nothing to install; it opens the RuneScape folder on your own computer)
+**[Try the demo in your browser](https://rs3.qzz.io)** (nothing to install; it opens the RuneScape folder on your own computer)
 
 Look inside the RuneScape 3 cache: browse items, NPCs and objects in 3D, play and save the
 soundtrack, export sprites, textures and models, and see what a game update changed.
